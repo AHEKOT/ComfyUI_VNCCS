@@ -573,7 +573,7 @@ export class BackgroundCreatorWidget {
                 const actions = document.createElement("div"); actions.className = "vnccs-common-creator-model-card-actions";
                 const download = document.createElement("button"); download.type = "button"; download.className = "vnccs-common-creator-model-card-download";
                 download.textContent = "Download"; download.dataset.downloadModel = entry.name; download.disabled = pending;
-                download.toggleAttribute("data-download-pending", pending);
+                if (pending) download.setAttribute("data-download-pending", "");
                 actions.appendChild(download); card.appendChild(actions);
             }
             return card;
