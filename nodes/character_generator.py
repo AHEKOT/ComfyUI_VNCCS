@@ -55,6 +55,7 @@ except Exception:  # pragma: no cover
     model_management = None
 
 from .runtime_cleanup import inference_stage
+from .runtime_model_download import ensure_runtime_model
 from .h3_still import h3_still_samples, require_h3_still_support
 from .vnccs_pipe import VNCCS_Pipe
 from .vnccs_flux_klein_encoder import VNCCS_Flux_Klein_Encoder, _image_dimensions
@@ -66,6 +67,7 @@ from .vnccs_control_center import (
     _resolve_model_download_path,
     _validate_downloaded_model_file,
     _create_download_staging_file,
+    _download_with_progress,
 )
 from .qi2_viggle import viggle_turbo_sigmas
 from .vnccs_utils import VNCCSChromaKey, VNCCS_MaskExtractor, _flatten_image_tensors, _as_bool
@@ -103,6 +105,8 @@ SEEDVR_MODEL_FILES = (
 SEEDVR_VAE_FILES = ("ema_vae_fp16.safetensors",)
 _SEEDVR_DOWNLOAD_STATUS = {}
 _SEEDVR_DOWNLOAD_LOCK = threading.Lock()
+_DEFAULT_FACE_DETECTOR = "bbox/face_yolov8m.pt"
+_DEFAULT_FACE_SAM = "sam_vit_b_01ec64.pth"
 MAX_SEED = 0xFFFFFFFFFFFFFFFF
 REGENERATE_SEED_SHIFT_MAX = 1_000_000
 UPSCALER_STAGES = {"upscaler", "source_upscaler", "original_upscaler", "naked_upscaler"}
@@ -937,9 +941,9 @@ DEFAULT_WIDGET_DATA = {
         "target_size": 2048,
         "face_denoise": 0.55,
         "use_sam": False,
-        "bbox_model": "bbox/face_yolov8m.pt",
-        "segm_model": "bbox/face_yolov8m.pt",
-        "sam_model": "sam_vit_b_01ec64.pth",
+        "bbox_model": _DEFAULT_FACE_DETECTOR,
+        "segm_model": _DEFAULT_FACE_DETECTOR,
+        "sam_model": _DEFAULT_FACE_SAM,
         "sam_device_mode": "AUTO",
         "guide_size": 1536,
         "guide_size_for": True,
@@ -3720,6 +3724,16 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
             raise
 
 
+def _face_detector_name(name):
+    if name.replace("\\", "/") != _DEFAULT_FACE_DETECTOR:
+        return name
+    return ensure_runtime_model(
+        "ultralytics", _DEFAULT_FACE_DETECTOR, repo_id="Bingsu/adetailer", filename="face_yolov8m.pt",
+        revision="53cc19de382014514d9d4038601d261a7faa9b7b",
+        sha256="717923c19b3f4bbf5250b728f1fa6b2cb72a33aed1d236ea9caf0e21ad943e5f",
+    )
+
+
 class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
     OUTPUT_NODE = True
     INPUT_IS_LIST = True
@@ -4513,7 +4527,7 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
 
         bbox_detector = _call_comfy_node(
             "UltralyticsDetectorProvider",
-            model_name=str(configured.get("bbox_model", "bbox/face_yolov8m.pt")),
+            model_name=_face_detector_name(str(configured.get("bbox_model", _DEFAULT_FACE_DETECTOR))),
         )[0]
 
         if is_qi2:
@@ -4532,14 +4546,21 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
         sam_model = None
         segm_detector = None
         if _as_bool(use_sam, False):
+            sam_name = str(configured.get("sam_model", _DEFAULT_FACE_SAM))
+            if sam_name == _DEFAULT_FACE_SAM:
+                sam_name = ensure_runtime_model(
+                    "sams", sam_name, repo_id="andzhang01/segment_anything", filename=sam_name,
+                    revision="c862f42541f40f5a5830d8d2551199e7d9358297",
+                    sha256="ec2df62732614e57411cdcf32a23ffdf28910380d03139ee0f4fcbe91eb8c912",
+                )
             sam_model = _call_comfy_node(
                 "SAMLoader",
-                model_name=str(configured.get("sam_model", "sam_vit_b_01ec64.pth")),
+                model_name=sam_name,
                 device_mode=str(configured.get("sam_device_mode", "AUTO")),
             )[0]
             segm_detector = _call_comfy_node(
                 "UltralyticsDetectorProvider",
-                model_name=str(configured.get("segm_model", "bbox/face_yolov8m.pt")),
+                model_name=_face_detector_name(str(configured.get("segm_model", _DEFAULT_FACE_DETECTOR))),
             )[1]
 
         detailed = _call_comfy_node(
@@ -5114,8 +5135,6 @@ def _seedvr_catalog():
 
 
 def _download_seedvr_file(category, name):
-    from huggingface_hub import hf_hub_download
-
     folder = "diffusion_models" if category == "models" else "vae"
     final_path = _resolve_model_download_path(f"models/{folder}/{name}")
     with character_storage_lock(final_path):
@@ -5123,11 +5142,12 @@ def _download_seedvr_file(category, name):
         if installed:
             _validate_downloaded_model_file(existing, name)
             return existing
-        downloaded = hf_hub_download(
+        downloaded = _download_with_progress(
+            f"{category}:{name}",
             repo_id=SEEDVR_HF_REPO,
             filename=f"{folder}/{name}",
             revision=SEEDVR_HF_REVISION,
-            token=False,
+            statuses=_SEEDVR_DOWNLOAD_STATUS,
         )
         descriptor, temporary = _create_download_staging_file(final_path, name)
         os.close(descriptor)

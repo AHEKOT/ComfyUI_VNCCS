@@ -315,3 +315,19 @@ def test_node_card_download_never_replaces_an_existing_file(monkeypatch, tmp_pat
     assert target.read_bytes() == original
     assert cc._DOWNLOAD_STATUS["model"]["status"] == ("error" if created_during_download else "success")
     assert set(tmp_path.iterdir()) == {target, cached}
+
+def test_download_can_publish_bytes_to_the_seedvr_status_table(monkeypatch, hub_progress):
+    statuses = {}
+    key = 'models:seedvr.safetensors'
+
+    def transfer(*, tqdm_class, **kwargs):
+        with tqdm_class(unit='B', total=100, initial=20, disable=True) as bar:
+            bar.update(30)
+            assert statuses[key]['downloaded_bytes'] == 50
+            assert statuses[key]['total_bytes'] == 100
+        return '/cache/seedvr.safetensors'
+
+    monkeypatch.setattr(cc, 'hf_hub_download', transfer)
+    assert cc._download_with_progress(key, 'public/models', 'seedvr.safetensors',
+                                      statuses=statuses) == '/cache/seedvr.safetensors'
+    assert cc._DOWNLOAD_STATUS == {}

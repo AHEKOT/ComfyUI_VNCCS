@@ -32,7 +32,11 @@ for (const image of document.images) image.url = `${base}/backgrounds/${document
 const catalog = JSON.parse(await readFile(join(project, "control_center.json"), "utf8"));
 for (const category of ["models", "clip", "vae", "lora"]) for (const entry of catalog[category] || []) entry.status = "installed";
 const config = { installed: true, assets: [], diffusion_models: ["qwen_image_2.1_int8_convrot.safetensors", "user/Scenery.safetensors", "moss_image_sft_int8_convrot.safetensors"],
-    model_types: { moss: { installed: true, assets: [{ category: "diffusion_models", installed: true }, { category: "text_encoders", installed: true }, { category: "vae", installed: true }] } },
+    model_types: { moss: { installed: true, assets: [
+        { category: "diffusion_models", name: "moss_image_sft_int8_convrot.safetensors", installed: true },
+        { category: "text_encoders", name: "qwen3.5_9b_w4a8_gptq.safetensors", installed: true },
+        { category: "vae", name: "flux2-vae_small.safetensors", installed: true },
+    ] } },
     loras: ["scenery/Painted_Backgrounds.safetensors", "scenery/Warm_Light.safetensors"], samplers: ["euler", "er_sde", "dpmpp_2m"], schedulers: ["simple", "normal"] };
 const creatorSource = await readFile(join(project, "web/vnccs_character_creator_v2.js"), "utf8");
 const { STYLE_PICKER_CSS } = await import("../../web/character_styles.mjs?v=style-mix-9");
@@ -1019,6 +1023,39 @@ try {
     assert.deepEqual(await page.evaluate(()=>({resolution:widget.state.editor.generation.resolution_mp,steps:widget.state.editor.generation.steps,sampler:widget.state.editor.generation.sampler,cfg:widget.state.editor.generation.cfg,scheduler:widget.state.editor.generation.scheduler,seed:widget.state.editor.generation.seed})),
         {resolution:2.7,steps:19,sampler:'er_sde',cfg:3.1,scheduler:'normal',seed:31337},'The inactive MOSS profile also returns after reload');
     report.generationReload={hardReload:true,activeModel:true,activeSettings:true,inactiveProfile:true,serverAcknowledged:true};
+    const downloadRoute = `**${base}/moss-download`;
+    const mossDownloads = [];
+    await page.route(downloadRoute, route => {
+        const starting = route.request().method() === 'POST';
+        if (starting) mossDownloads.push(route.request().postDataJSON().categories);
+        const status = starting ? 'downloading' : 'installed';
+        return route.fulfill({ json: Object.fromEntries(mossDownloads.at(-1).map(category => [category, { status }])) });
+    });
+    const modelCard = page.locator('[data-model-toggle]');
+    for (const missing of [['diffusion_models', 'text_encoders', 'vae'], ['vae']]) {
+        await page.evaluate(categories => {
+            const filename = 'moss_image_sft_int8_convrot.safetensors';
+            widget.config.diffusion_models = widget.config.diffusion_models.filter(item => item !== filename);
+            if (!categories.includes('diffusion_models')) widget.config.diffusion_models.push(filename);
+            for (const asset of widget.config.model_types.moss.assets) asset.installed = !categories.includes(asset.category);
+            widget.renderModelPicker();
+            widget.updateControls();
+        }, missing);
+        const button = modelCard.getByRole('button', { name: 'Download', exact: true });
+        assert.match(await modelCard.textContent(), /Missing/);
+        const [bounds, action] = await Promise.all([modelCard.boundingBox(), button.boundingBox()]);
+        assert.ok(action.x >= bounds.x && action.y >= bounds.y && action.x + action.width <= bounds.x + bounds.width && action.y + action.height <= bounds.y + bounds.height);
+        await capture(`moss-missing-${missing.length}`);
+        const response = page.waitForResponse(result => result.url().endsWith('/moss-download') && result.request().method() === 'POST');
+        await Promise.all([response, button.click()]);
+        assert.deepEqual(mossDownloads.at(-1), missing);
+        assert.match(await modelCard.textContent(), /Downloading/);
+        assert.equal(await button.isDisabled(), true);
+        await button.waitFor({ state: 'hidden' });
+        assert.match(await modelCard.textContent(), /Installed/);
+    }
+    report.mossDownloadCategories = mossDownloads;
+    await page.unroute(downloadRoute);
     assert.deepEqual(errors, []); report.errors = errors; report.warnings = warnings; report.fixtureOnlyMutations = mutations.length;
     await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ output, scenarios: report.scenarios.length, retiredModelRequests: retiredRequests.length, errors, warnings }));

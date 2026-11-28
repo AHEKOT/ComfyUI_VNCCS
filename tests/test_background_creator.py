@@ -3,6 +3,7 @@
 import asyncio
 import ast
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -12,7 +13,7 @@ import sys
 import threading
 import types
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
@@ -848,6 +849,39 @@ def test_configuration_reports_moss_assets_independently_of_qwen(monkeypatch):
     assert config["installed"] is True and config["model_types"]["moss"]["installed"] is False
 
 
+@pytest.mark.parametrize("checksum_matches", [True, False])
+def test_runtime_model_installs_a_pinned_file_once(monkeypatch, tmp_path, checksum_matches):
+    downloader = _preload_node("runtime_model_download")
+    name = "bbox/detector.pt"
+    root = tmp_path / "ultralytics"
+    target = root / name
+    cached = tmp_path / "cache.pt"
+    content = b"PK\x03\x04" + b"weights" * 256
+    cached.write_bytes(content)
+    downloads = []
+
+    def download(**kwargs):
+        downloads.append(kwargs)
+        assert not target.exists()
+        return str(cached)
+
+    monkeypatch.setattr(downloader, "_safe_get_model_folder_paths", lambda *args: [str(root)])
+    monkeypatch.setattr(downloader, "get_full_path_agnostic", lambda *args, **kwargs: None)
+    monkeypatch.setattr(downloader, "hf_hub_download", download)
+    source = {"repo_id": "public/models", "filename": "detector.pt", "revision": "pinned"}
+    checksum = hashlib.sha256(content).hexdigest() if checksum_matches else "0" * 64
+    if checksum_matches:
+        assert downloader.ensure_runtime_model("ultralytics", name, **source, sha256=checksum) == name
+        assert downloader.ensure_runtime_model("ultralytics", name, **source, sha256=checksum) == name
+        assert target.read_bytes() == content
+    else:
+        with pytest.raises(ValueError, match="did not match the pinned file"):
+            downloader.ensure_runtime_model("ultralytics", name, **source, sha256=checksum)
+        assert not target.exists()
+    assert downloads == [{**source, "token": False}]
+    assert not list(root.rglob("*.part"))
+
+
 def png(size=(128, 64), color="red"):
     output = io.BytesIO()
     Image.new("RGB", size, color).save(output, format="PNG")
@@ -1064,6 +1098,21 @@ def routes(workspace, monkeypatch):
 
 def call(routes, method, suffix, request):
     return asyncio.run(routes[(method, service.API_BASE + suffix)](request))
+
+
+def test_moss_download_is_owned_by_background_creator(routes, monkeypatch):
+    future = Future()
+    submit = mock.Mock(return_value=future)
+    monkeypatch.setattr(service, "_MOSS_DOWNLOADS", {})
+    monkeypatch.setattr(service, "_MOSS_DOWNLOAD_EXECUTOR", types.SimpleNamespace(submit=submit))
+    path = "/moss-download"
+    assert call(routes, "POST", path, Request({"categories": ["../vae"]})).status == 400
+    assert call(routes, "POST", path, Request({"categories": ["vae"]}, headers={"X-VNCCS-CSRF": ""})).status == 403
+    for _ in range(2):
+        assert json.loads(call(routes, "POST", path, Request({"categories": ["vae"]})).text) == {"vae": {"status": "downloading"}}
+    submit.assert_called_once_with(service._download_moss_asset, "vae")
+    future.set_result("flux2-vae_small.safetensors")
+    assert json.loads(call(routes, "GET", path, Request()).text) == {"vae": {"status": "installed"}}
 
 
 def test_http_create_load_save_and_delete_ignore_stale_workflow_revision(routes, workspace):

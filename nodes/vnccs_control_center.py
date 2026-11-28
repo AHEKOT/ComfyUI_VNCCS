@@ -73,6 +73,7 @@ _DOWNLOAD_STATUS = {}
 _DOWNLOAD_TARGETS = {}
 _DOWNLOAD_QUEUE = queue.Queue()
 _DOWNLOAD_QUEUE_LOCK = threading.Lock()
+_DOWNLOAD_PROGRESS_LOCK = threading.Lock()
 _CUSTOM_LORAS_FILE = "vnccs_custom_loras.json"
 _PACKAGED_CC_REPO_IDS = {"MIUProject/VNCCS_v3.0"}
 DEFAULT_QI2_MODEL = "Qwen Image 2.1 INT8 ConvRot"
@@ -1531,8 +1532,15 @@ def _apply_loras(model, clip, lora_states, config, model_type, type_settings=Non
     return model, clip
 
 
-def _download_with_progress(model_key, repo_id, filename, revision=None):
+def _download_with_progress(model_key, repo_id, filename, revision=None, *, statuses=None):
     """Use Hub's HTTP download path for regular, measured byte progress."""
+    with _DOWNLOAD_PROGRESS_LOCK:
+        return _download_with_locked_progress(
+            model_key, repo_id, filename, revision, _DOWNLOAD_STATUS if statuses is None else statuses
+        )
+
+
+def _download_with_locked_progress(model_key, repo_id, filename, revision, statuses):
     from huggingface_hub import file_download
 
     supports_progress = "tqdm_class" in inspect.signature(hf_hub_download).parameters
@@ -1611,14 +1619,15 @@ def _download_with_progress(model_key, repo_id, filename, revision=None):
             done = max(0, self.n)
             total = self.total
             message = f"Downloading: {done / (1024 * 1024):.1f} MB"
-            status = {"status": "downloading", "message": message}
+            status = {"status": "downloading", "message": message, "downloaded_bytes": int(done)}
             if total is not None and total > 0:
                 progress = min(100, done / total * 100)
                 status.update(
                     message=f"Downloading: {progress:.0f}% · {done / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB",
                     progress=progress,
+                    total_bytes=int(total),
                 )
-            _DOWNLOAD_STATUS[model_key] = status
+            statuses[model_key] = status
 
         def update(self, n=1):
             # Disabled terminal bars skip tqdm's counter, but GUI reporting must

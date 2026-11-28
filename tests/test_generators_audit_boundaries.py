@@ -528,6 +528,7 @@ def test_emotion_execution_seed_reaches_pipe_sampler_and_cache(
         return (name,)
 
     monkeypatch.setattr(generator_module, "_call_comfy_node", call)
+    monkeypatch.setattr(generator_module, "ensure_runtime_model", lambda category, name, **source: name)
     node = generator_module.VNCCS_EmotionsGenerator()
     with pytest.raises(SampleReached):
         if mode == "QI2":
@@ -656,7 +657,6 @@ def test_seedvr_download_publishes_valid_weights_to_the_configured_folder(
     generator_module, monkeypatch, tmp_path, valid,
 ):
     import folder_paths
-    import huggingface_hub
     from nodes import vnccs_control_center as cc
     installed = tmp_path / "external" / "diffusion_models"
     monkeypatch.setattr(folder_paths, "get_folder_paths", lambda category: [str(installed)])
@@ -669,13 +669,14 @@ def test_seedvr_download_publishes_valid_weights_to_the_configured_folder(
     contents = len(header).to_bytes(8, "little") + header + b"\0" * 1024
     cache.write_bytes(contents if valid else b"invalid downloaded model")
     calls = []
-    def download(**options):
-        assert options["token"] is False
+    def download(key, **options):
+        assert key == f"models:{name}"
+        assert options["statuses"] is generator_module._SEEDVR_DOWNLOAD_STATUS
         assert options["revision"] == generator_module.SEEDVR_HF_REVISION
         assert options["filename"] == f"diffusion_models/{name}"
         calls.append(options)
         return str(cache)
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    monkeypatch.setattr(generator_module, "_download_with_progress", download)
     if valid:
         assert generator_module._download_seedvr_file("models", name) == str(target)
         assert target.read_bytes() == contents
