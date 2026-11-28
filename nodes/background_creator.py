@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .runtime_cleanup import inference_lock, cleanup_runtime
+from .runtime_model_download import ensure_runtime_model
 from ..operation_logger import log_event
 from ..utils import staged_image_batch
 from . import background_storage
@@ -552,6 +553,16 @@ MOSS_ASSETS = {
     "text_encoders": "qwen3.5_9b_w4a8_gptq.safetensors",
     "vae": "flux2-vae_small.safetensors",
 }
+_MOSS_REPO = "Comfy-Org/MOSS-Image"
+_MOSS_REVISION = "24147db865fcdc207270f844777587223fed8d6e"
+_MOSS_SHA256 = {
+    "diffusion_models": "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f",
+    "text_encoders": "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c",
+    "vae": "d8d52ba036475f5fb07c8b435e176d3d97ebfa82f0d1a1c317f9cc1e25bd013b",
+}
+_MOSS_DOWNLOADS = {}
+_MOSS_DOWNLOAD_LOCK = threading.Lock()
+_MOSS_DOWNLOAD_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vnccs-moss-download")
 MOSS_GENERATION = {"model_type": "moss", "diffusion_model_name": MOSS_ASSETS["diffusion_models"],
                    "steps": 25, "cfg": 2.5, "sampler": "er_sde", "scheduler": "simple", "turbo": False}
 TURBO_LORA = "QI2/Viggle/Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r128.safetensors"
@@ -947,6 +958,41 @@ def _installed(category: str) -> list[str]:
 
 def _asset_name(category: str, name: str) -> str:
     return _resolve_model_name(category, name)
+
+
+def _download_moss_asset(category):
+    name = MOSS_ASSETS[category]
+    try:
+        return _asset_name(category, name)
+    except FileNotFoundError:
+        return ensure_runtime_model(category, name, repo_id=_MOSS_REPO, filename=f"{category}/{name}",
+                                    revision=_MOSS_REVISION, sha256=_MOSS_SHA256[category])
+
+
+def _moss_download_status():
+    with _MOSS_DOWNLOAD_LOCK:
+        downloads = dict(_MOSS_DOWNLOADS)
+    status = {}
+    for category, future in downloads.items():
+        if not future.done():
+            status[category] = {"status": "downloading"}
+        elif error := future.exception():
+            status[category] = {"status": "error", "message": str(error)}
+        else:
+            status[category] = {"status": "installed"}
+    return status
+
+
+def _start_moss_download(categories):
+    if (not isinstance(categories, list) or not 0 < len(categories) <= len(MOSS_ASSETS)
+            or any(not isinstance(category, str) or category not in MOSS_ASSETS for category in categories)):
+        raise ValueError("Select valid MOSS-Image asset categories")
+    with _MOSS_DOWNLOAD_LOCK:
+        for category in dict.fromkeys(categories):
+            future = _MOSS_DOWNLOADS.get(category)
+            if future is None or future.done():
+                _MOSS_DOWNLOADS[category] = _MOSS_DOWNLOAD_EXECUTOR.submit(_download_moss_asset, category)
+    return _moss_download_status()
 
 
 def configuration() -> dict[str, Any]:
@@ -1705,6 +1751,15 @@ def register_routes(routes):
     @routes.get(base + "/config")
     async def config(request):
         return await perform(configuration)
+
+    @routes.get(base + "/moss-download")
+    async def moss_download_status(request):
+        return web.json_response(_moss_download_status())
+
+    @routes.post(base + "/moss-download")
+    @respond
+    def moss_download(_info, payload, _image):
+        return _start_moss_download(payload.get("categories"))
 
     @routes.get(base + "/styles")
     async def styles(request):

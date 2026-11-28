@@ -400,7 +400,8 @@ def test_generator_internal_node_settings_are_forwarded(monkeypatch):
     assert calls["VAEDecodeTiled"]["temporal_overlap"] == 4
 
 
-def test_emotion_detailer_uses_local_denoise_and_forwards_other_controls(monkeypatch):
+@pytest.mark.parametrize("builtin_models", [False, True])
+def test_emotion_detailer_uses_local_denoise_and_forwards_other_controls(monkeypatch, builtin_models):
     torch = pytest.importorskip("torch")
     image = torch.rand(1, 16, 16, 3)
     mask = torch.ones((1, 16, 16), dtype=torch.float32)
@@ -408,6 +409,14 @@ def test_emotion_detailer_uses_local_denoise_and_forwards_other_controls(monkeyp
     bbox_detector = object()
     segm_detector = object()
     sam_model = object()
+    bbox_name = "bbox/face_yolov8m.pt" if builtin_models else "bbox/custom.pt"
+    segm_name = bbox_name if builtin_models else "segm/custom.pt"
+    sam_name = "sam_vit_b_01ec64.pth" if builtin_models else "sam_custom.pth"
+    ensured = []
+
+    def ensure_model(category, name, **source):
+        ensured.append((category, name))
+        return name
 
     class TestGenerator(cg.VNCCS_EmotionsGenerator):
         def _extract_pipe(self, pipe):
@@ -427,8 +436,8 @@ def test_emotion_detailer_uses_local_denoise_and_forwards_other_controls(monkeyp
         if class_name == "CLIPTextEncode":
             return (object(),)
         if class_name == "UltralyticsDetectorProvider":
-            if kwargs["model_name"] == "bbox/custom.pt":
-                return (bbox_detector, object())
+            if kwargs["model_name"] == bbox_name:
+                return (bbox_detector, segm_detector)
             return (object(), segm_detector)
         if class_name == "SAMLoader":
             seen["sam_loader"] = kwargs
@@ -439,6 +448,7 @@ def test_emotion_detailer_uses_local_denoise_and_forwards_other_controls(monkeyp
         raise AssertionError(class_name)
 
     monkeypatch.setattr(cg, "_call_comfy_node", fake_call)
+    monkeypatch.setattr(cg, "ensure_runtime_model", ensure_model)
     TestGenerator()._run_emotion_generation_one(
         image,
         mask,
@@ -448,9 +458,9 @@ def test_emotion_detailer_uses_local_denoise_and_forwards_other_controls(monkeyp
         "",
         123,
         detailer_settings={
-            "bbox_model": "bbox/custom.pt",
-            "segm_model": "segm/custom.pt",
-            "sam_model": "sam_custom.pth",
+            "bbox_model": bbox_name,
+            "segm_model": segm_name,
+            "sam_model": sam_name,
             "sam_device_mode": "CPU",
             "use_sam": True,
             "guide_size": 1024,
@@ -478,7 +488,8 @@ def test_emotion_detailer_uses_local_denoise_and_forwards_other_controls(monkeyp
         },
     )
 
-    assert seen["sam_loader"] == {"model_name": "sam_custom.pth", "device_mode": "CPU"}
+    assert seen["sam_loader"] == {"model_name": sam_name, "device_mode": "CPU"}
+    assert ensured == ([("ultralytics", bbox_name), ("sams", sam_name), ("ultralytics", segm_name)] if builtin_models else [])
     detailer = seen["face_detailer"]
     assert detailer["bbox_detector"] is bbox_detector
     assert detailer["segm_detector_opt"] is segm_detector

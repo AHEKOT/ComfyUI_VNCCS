@@ -1044,7 +1044,8 @@ def test_worldmirror_model_job_saves_native_splats_and_cameras(workspace, monkey
     ])
 
 
-def test_moge_model_job_uses_native_nodes_and_saves_source_camera(workspace, monkeypatch):
+@pytest.mark.parametrize("checkpoint_installed", [True, False])
+def test_moge_model_job_uses_native_nodes_and_saves_source_camera(workspace, monkeypatch, checkpoint_installed):
     torch = pytest.importorskip("torch")
     import numpy as np
 
@@ -1060,8 +1061,10 @@ def test_moge_model_job_uses_native_nodes_and_saves_source_camera(workspace, mon
                         types.SimpleNamespace(throw_exception_if_processing_interrupted=check_interrupt))
     checkpoint = "moge_2_vitl_normal_fp16.safetensors"
     monkeypatch.setattr(service, "_installed", lambda category: {
-        "geometry_estimation": [checkpoint],
+        "geometry_estimation": [checkpoint] if checkpoint_installed else [],
     }.get(category, []))
+    install = mock.Mock(return_value=checkpoint)
+    monkeypatch.setattr(service, "_install_moge_model", install)
     batch = torch.zeros(4, 64, 128, 3)
     multiview = load("nodes.cg_moge_multiview")
     focal = 32 / np.tan(np.deg2rad(47 / 2))
@@ -1081,6 +1084,8 @@ def test_moge_model_job_uses_native_nodes_and_saves_source_camera(workspace, mon
     calls = []
 
     def native(name, **inputs):
+        if name == "LoadMoGeModel":
+            assert install.call_count == int(not checkpoint_installed)
         if name == "MoGeInference":
             assert torch.equal(inputs.pop("image"), batch[1:])
             utils.PROGRESS_BAR_HOOK(1, 1, None, node_id=None)

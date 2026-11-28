@@ -435,7 +435,7 @@ export class BackgroundCreatorWidget {
             card.disabled = locked || (card.hasAttribute("data-model-choice") && !card.classList.contains("is-installed"));
             if (card.getAttribute("role") === "button") { card.setAttribute("aria-disabled", String(card.disabled)); card.tabIndex = card.disabled ? -1 : 0; }
         }
-        for (const button of this.container.querySelectorAll("[data-download-model]")) button.disabled = locked || ["queued", "downloading"].includes(this.ccState.downloadStatus[`cc_models_${button.dataset.downloadModel}`]?.status);
+        for (const button of this.container.querySelectorAll("[data-download-model]")) button.disabled = locked || button.hasAttribute("data-download-pending");
         for (const control of this.container.querySelectorAll("[data-library],[data-new]")) {
             const canRecover = control.hasAttribute("data-library") && this.restoreFailed && Array.isArray(this.catalog);
             control.disabled = this.busy || this.workflowBusy || this.restoring && !canRecover;
@@ -535,11 +535,11 @@ export class BackgroundCreatorWidget {
             const matches = [...local].filter(path => path.split("/").at(-1).toLowerCase() === name.split("/").at(-1).toLowerCase());
             return local.has(name) || matches.length !== 1 ? name : matches[0];
         };
-        const entries = (this.ccState.config?.models || []).filter(entry => String(entry.kind).toLowerCase() === modelType && String(entry.type).toLowerCase() === "unet");
+        const entries = moss ? [] : (this.ccState.config?.models || []).filter(entry => String(entry.kind).toLowerCase() === modelType && String(entry.type).toLowerCase() === "unet");
         if (!entries.length) entries.push({ name: moss ? "MOSS-Image SFT INT8 ConvRot" : "Qwen Image 2.1 INT8 ConvRot",
             local_path: "models/diffusion_models/" + (moss ? MOSS_GENERATION : DEFAULT_EDITOR.generation).diffusion_model_name,
             status: assets.find(asset => asset.category === "diffusion_models")?.installed || (!moss && this.config.installed) ? "installed" : "missing",
-            ...(moss ? { source: "local", description: "MOSS-Image SFT · Qwen3.5 9B · Flux2 VAE" } : {}) });
+            ...(moss ? { source: "moss", description: "MOSS-Image SFT · Qwen3.5 9B · Flux2 VAE" } : {}) });
         this.modelEntries = entries.map(entry => ({ ...entry, local_path: "models/diffusion_models/" + resolve(modelPath(entry)), status: local.has(resolve(modelPath(entry))) ? "installed" : entry.status || "missing" }));
         const known = new Set(this.modelEntries.map(modelPath));
         for (const name of local) if (!known.has(name)) this.modelEntries.push({ name, local_path: `models/diffusion_models/${name}`, status: "installed", source: "local", description: "Local ComfyUI model." });
@@ -547,8 +547,10 @@ export class BackgroundCreatorWidget {
         if (!this.modelEntries.some(entry => modelPath(entry) === selected)) this.modelEntries.push({ name: selected, local_path: `models/diffusion_models/${selected}`, status: "missing", source: "local", description: "Saved model is unavailable. Its selection is retained." });
         const picker = document.createElement("div"); picker.className = "vnccs-common-creator-model-picker"; picker.classList.toggle("is-open", Boolean(this.modelPickerOpen));
         const build = (entry, head = false) => {
-            const status = this.ccState.downloadStatus[`cc_models_${entry.name}`]?.status || entry.status;
-            const installed = status === "installed", pending = ["queued", "downloading"].includes(status);
+            const status = moss ? entry.status : this.ccState.downloadStatus[`cc_models_${entry.name}`]?.status || entry.status;
+            const missing = moss ? this.missingMossAssets(entry) : [];
+            const installed = status === "installed" && !missing.length;
+            const pending = moss ? missing.some(category => this.mossDownload?.has(category)) : ["queued", "downloading"].includes(status);
             const card = document.createElement("div");
             if (installed || head) {
                 card.setAttribute("role", "button"); card.tabIndex = 0;
@@ -567,10 +569,11 @@ export class BackgroundCreatorWidget {
             label.textContent = installed ? "Installed" : pending ? "Downloading" : status === "error" ? "Error" : "Missing";
             top.append(badge, name, label); card.appendChild(top);
             if (entry.description) { const description = document.createElement("span"); description.className = "vnccs-common-creator-model-card-desc"; description.textContent = entry.description; card.appendChild(description); }
-            if (!installed && entry.source !== "local") {
+            if (moss ? missing.length : !installed && entry.source !== "local") {
                 const actions = document.createElement("div"); actions.className = "vnccs-common-creator-model-card-actions";
                 const download = document.createElement("button"); download.type = "button"; download.className = "vnccs-common-creator-model-card-download";
                 download.textContent = "Download"; download.dataset.downloadModel = entry.name; download.disabled = pending;
+                if (pending) download.setAttribute("data-download-pending", "");
                 actions.appendChild(download); card.appendChild(actions);
             }
             return card;
@@ -675,9 +678,40 @@ export class BackgroundCreatorWidget {
         this.cc.startPolling();
     }
 
+    missingMossAssets(entry) {
+        if (entry.source !== "moss" && entry.status !== "installed") return [];
+        const assets = this.config.model_types?.moss?.assets || [];
+        return assets.filter(asset => !asset.installed && (entry.source === "moss" || asset.category !== "diffusion_models"))
+            .map(asset => asset.category);
+    }
+
+    async downloadMoss(entry) {
+        const categories = this.missingMossAssets(entry);
+        if (!categories.length || this.mossDownload) return;
+        this.mossDownload = new Set(categories);
+        this.renderModelPicker(); this.updateControls();
+        try {
+            let status = await this.request("/moss-download", { method: "POST",
+                headers: { "Content-Type": "application/json", "X-VNCCS-CSRF": "1" }, body: JSON.stringify({ categories }) });
+            while (!this.disposed && !categories.every(category => status[category]?.status === "installed")) {
+                const error = categories.map(category => status[category]).find(asset => asset?.status === "error");
+                if (error) throw new Error(error.message || "MOSS-Image download failed");
+                await new Promise(resolve => setTimeout(resolve, 750));
+                if (this.disposed) return;
+                status = await this.request("/moss-download");
+            }
+            if (!this.disposed) this.config = await this.request("/config");
+        } finally {
+            this.mossDownload = null;
+            if (!this.disposed) { this.renderModelPicker(); this.updateControls(); }
+        }
+    }
+
     async downloadModel(name) {
         const entry = this.modelEntries.find(item => item.name === name);
-        if (!entry || entry.source === "local") return;
+        if (!entry) return;
+        if (this.state.editor.generation.model_type === "moss") return this.downloadMoss(entry);
+        if (entry.source === "local") return;
         const bundle = [["models", entry], ...["clip", "vae"].map(category => [category, this.ccState.config?.[category]?.find(item => String(item.kind).toLowerCase() === this.state.editor.generation.model_type)])];
         for (const [category, asset] of bundle) {
             if (!asset || asset.status === "installed" || this.disposed) continue;

@@ -1,3 +1,12 @@
+# VNCCS 3.4.2 Changelog
+
+## Model Downloads
+
+- **CG Creator** automatically downloads MoGe 2 weights when they are first needed for a reconstruction. This applies to both MoGe and WorldMirror scenes.
+- **Background Creator** shows **Missing** and **Download** on the MOSS-Image card when required files are absent. The button downloads only the missing diffusion model, text encoder, or VAE through Background Creator itself, independently of the Control Center catalog.
+- **Emotions Generator** automatically downloads the default YOLOv8 face detector and SAM weights when the selected processing path needs them.
+- **SeedVR2** download dialogs show live progress for the diffusion model and VAE, including the downloaded size and percentage when the total size is available.
+
 # VNCCS 3.4.1 Changelog
 
 ## Saved Selections

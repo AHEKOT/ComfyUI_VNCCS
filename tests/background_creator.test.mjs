@@ -286,7 +286,9 @@ test("Moss inventory and missing-asset messages use its own model family", async
         { category: "text_encoders", installed: false, name: "qwen3.5_9b_w4a8_gptq.safetensors" }] } };
     await h.control('[data-model-type="moss"]').click();
     const card = h.control("[data-model-toggle]");
-    assert.equal(card.classList.contains("is-installed"), true); assert.match(card.textContent, /MOSS-Image/);
+    assert.equal(card.classList.contains("is-installed"), false);
+    assert.match(card.textContent, /MOSS-Image.*Missing/);
+    assert.equal(h.control('[data-download-model="MOSS-Image SFT INT8 ConvRot"]').disabled, false);
     assert.equal(h.widget.modelEntries.some(entry => modelPath(entry) === DEFAULT_EDITOR.generation.diffusion_model_name), false);
     assert.match(h.control("[data-model-picker]").textContent, /Missing: qwen3\.5_9b_w4a8_gptq/);
     await h.control('[data-model-type="qi2"]').click();

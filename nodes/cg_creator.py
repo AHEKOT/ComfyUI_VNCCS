@@ -856,6 +856,7 @@ ASSETS = {
 TURBO_LORA = "QI2/Viggle/Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r128.safetensors"
 TURBO_MODEL = "qwen_image_2.1_turbo_int8_convrot.safetensors"
 CG_LORA_NAME = "VNCCS Lucid Dreams QI2"
+MOGE_MODEL = "moge_2_vitl_normal_fp16.safetensors"
 ANYANGLE_REPO = "lilylilith/QI_2.1_AnyAngle"
 ANYANGLE_REVISION = "35b746e4121e1e9fc6a3e334fd8036ba1a9560d0"
 ANYANGLE_FILENAME = "QI2.1_AnyAngle.safetensors"
@@ -1070,12 +1071,14 @@ def _installed(category: str) -> list[str]:
         return []
 
 
-def _asset_name(category: str, name: str) -> str:
+def _asset_name(category: str, name: str, *, install_missing=None) -> str:
     # Copied from VNCCS Background Creator._resolve_model_name.
     normalized = _model_name(name, "Model name")
     installed = _installed(category)
     exact = [value for value in installed if value.replace("\\", "/") == normalized]
     matches = exact or [value for value in installed if value.replace("\\", "/").rsplit("/", 1)[-1].lower() == normalized.rsplit("/", 1)[-1].lower()]
+    if not matches and install_missing is not None:
+        return install_missing()
     if len(matches) != 1:
         raise FileNotFoundError(f"Install exactly one {name} in ComfyUI models/{category}")
     return matches[0]
@@ -1964,10 +1967,20 @@ def _worldmirror_expansion_cameras(saved, camera, image_shape):
     return cameras
 
 
+def _install_moge_model():
+    from .runtime_model_download import ensure_runtime_model
+
+    return ensure_runtime_model(
+        "geometry_estimation", MOGE_MODEL, repo_id="Comfy-Org/MoGe",
+        filename=f"geometry_estimation/{MOGE_MODEL}", revision="b5b699ce71f3a4a69ac6ecf7795320ecda8494b2",
+        sha256="cb1a692d03235671e959e81360d7b4d9f44aefadb1f852d6ca6aa17799d5e31f",
+    )
+
+
 def _infer_moge(images, fov_x=0.0):
     from .preview_runtime import _run_preview_job
 
-    model_name = _asset_name("geometry_estimation", "moge_2_vitl_normal_fp16.safetensors")
+    model_name = _asset_name("geometry_estimation", MOGE_MODEL, install_missing=_install_moge_model)
     model, = _call_comfy_node("LoadMoGeModel", model_name=model_name)
     geometry, = _run_preview_job(
         _call_comfy_node, "MoGeInference", moge_model=model, image=images, resolution_level=9, fov_x_degrees=fov_x,
