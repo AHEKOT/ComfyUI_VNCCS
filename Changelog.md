@@ -1,3 +1,10 @@
+# VNCCS 3.4.3 Changelog
+
+## CG Creator
+
+- Fixed 3D Factory viewer imports that could resolve to an unrelated ComfyUI extension. CG Creator now serves the installed viewer and its assets through a stable VNCCS route that works with renamed VNCCS Utils folders and preserves reverse-proxy prefixes.
+- **Generate model** loads the 3D Factory viewer before submitting a reconstruction job. If the viewer fails to load, CG Creator displays the error before reconstruction starts.
+
 # VNCCS 3.4.2 Changelog
 
 ## Model Downloads

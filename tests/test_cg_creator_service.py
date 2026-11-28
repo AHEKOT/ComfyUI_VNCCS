@@ -1283,7 +1283,9 @@ def test_http_inventory_has_no_background_authoring_actions(routes):
         ("GET", "/backgrounds/{background_id}/models/{model_id}/expansion/{expansion_id}/frame/{kind}"),
         ("DELETE", "/backgrounds/{background_id}/models/{model_id}/expansion/{expansion_id}/frame"),
         ("GET", "/backgrounds/{background_id}/cg/{cg_id}/{kind}")}
-    assert set(routes) == {(method, service.API_BASE + path) for method, path in expected}
+    assert set(routes) == {(method, service.API_BASE + path) for method, path in expected} | {
+        ("GET", "/extensions/vnccs-cg-factory/{filename:.+}"),
+    }
 
 
 @pytest.mark.parametrize("request_id", ["9" * 32, "plain-http-fallback_request-123"])
@@ -1381,6 +1383,24 @@ def test_http_capture_job_status_and_cancel_use_cg_only_actions(routes, workspac
     assert workspace.run_pending()["status"] == "cancelled"
     response = call(routes, "GET", "/jobs/{job_id}", Request(info={"job_id": "missing"}))
     assert response.status == 404
+
+
+def test_factory_web_route_serves_nested_modules_with_an_explicit_mime_type(routes, monkeypatch, tmp_path):
+    web_root = tmp_path / "renamed-utils" / "web"
+    module = web_root / "vendor" / "spark" / "viewer.mjs"
+    module.parent.mkdir(parents=True)
+    module.write_text("export const fixture = true;", encoding="utf-8")
+    private = tmp_path / "private.mjs"
+    private.touch()
+    (module.parent / "outside.mjs").symlink_to(private)
+    monkeypatch.setattr(service, "provider", lambda: {"web_root": web_root})
+    handler = routes[("GET", "/extensions/vnccs-cg-factory/{filename:.+}")]
+
+    response = asyncio.run(handler(Request(info={"filename": "vendor/spark/viewer.mjs"})))
+    assert response.path == module
+    assert response.headers == {"Content-Type": "text/javascript", "Cache-Control": "no-store"}
+    for filename in ("vendor/../../../private.mjs", "vendor/spark/outside.mjs", "factory3d/unavailable.js", "vnccs_unicanvas.js"):
+        assert asyncio.run(handler(Request(info={"filename": filename}))).status == 404
 
 
 def test_http_owned_assets_are_immutable_and_do_not_expose_model_paths(routes, workspace):
