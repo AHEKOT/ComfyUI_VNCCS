@@ -1439,6 +1439,22 @@ test("first model generation starts directly and uses the calibrated source came
     assert.equal(h.widget.busy, false); assert.equal(h.control("[data-job-progress]"), null); assert.equal(h.control("[data-stop]"), null); assert.deepEqual(h.queued, []);
 });
 
+test("a broken 3D viewer stops model generation before a job is submitted", async () => {
+    const h = harness(JSON.stringify(state({ model_id: "", selected_cg_id: "" })));
+    h.documents.set(A, background(A, { models: [], cgs: [] }));
+    await h.ready();
+    h.context.loadFactoryRuntime = async () => { throw new Error("Cannot load 3D Factory viewer"); };
+    h.api.handle = path => path === `${BASE}/backgrounds/${A}/jobs` ? response({ error: "Job should not start" }, 400) : undefined;
+
+    await h.control('[data-action="model"]').click();
+
+    assert.equal(h.calls.some(call => call.options.method === "POST"), false);
+    assert.equal(h.widget.state.job, undefined);
+    assert.equal(h.widget.busy, false);
+    assert.equal(h.control("[data-job-progress]"), null);
+    assert.match(h.widget.status.textContent, /Cannot load 3D Factory viewer/);
+});
+
 test("generation shows progress in the viewport and clears it on failure", async () => {
     for (const action of ["model", "cg"]) {
         const h = harness(JSON.stringify(state())), completion = deferred(), polled = deferred(); await h.ready();

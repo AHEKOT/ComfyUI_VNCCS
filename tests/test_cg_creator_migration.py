@@ -32,37 +32,58 @@ def test_unavailable_factory_is_reported_without_importing_it(monkeypatch):
         assert "error" in bridge.frontend_configuration()
 
 
-def test_registered_factory_without_cg_provider_reuses_its_loaded_runtime(monkeypatch, tmp_path):
+@pytest.mark.parametrize("has_registration", [False, True])
+def test_registered_factory_without_cg_provider_reuses_its_loaded_runtime(monkeypatch, tmp_path, has_registration):
     import nodes
     package = ModuleType("installed_utils.nodes.factory3d")
     package.runtime = SimpleNamespace(_model_operation_lock=lambda: lock)
     package.storage = SimpleNamespace(_generation_settings=lambda settings: settings)
     module = ModuleType(package.__name__ + ".node")
     module.__package__ = package.__name__
-    module.__file__ = str(tmp_path / "renamed-utils" / "nodes" / "factory3d" / "node.py")
+    extension_root = tmp_path / "renamed-utils"
+    implementation = "backend/runtime" if has_registration else "nodes/factory3d"
+    module.__file__ = str(extension_root / implementation / "node.py")
     factory = type("VNCCS_3DFactory", (), {"__module__": module.__name__})
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(nodes, "NODE_CLASS_MAPPINGS", {"VNCCS_3DFactory": factory}, raising=False)
-    web_root = tmp_path / "renamed-utils" / "web"
-    monkeypatch.setattr(nodes, "EXTENSION_WEB_DIRS", {"Other": tmp_path / "other" / "web", "Installed Utils": web_root}, raising=False)
+    if has_registration:
+        factory.RELATIVE_PYTHON_MODULE = "custom_nodes.renamed-utils"
+    monkeypatch.setattr(nodes, "LOADED_MODULE_DIRS", {"renamed-utils": extension_root}, raising=False)
+    web_root = extension_root / "web"
+    (web_root / "factory3d").mkdir(parents=True)
+    for name in ("viewer.js", "editor_commands.mjs", "styles.css"):
+        (web_root / "factory3d" / name).touch()
+    mounts = {"comfyui-image-compare": tmp_path / "comfyui-image-compare", "Installed Utils": web_root}
+    monkeypatch.setattr(nodes, "EXTENSION_WEB_DIRS", mounts, raising=False)
     lock = object()
     value = bridge.provider()
     assert value["runtime"] is package.runtime
     assert value["storage"] is package.storage
     assert bridge.model_operation_lock() is lock
     assert bridge.model_settings({"provider": "pixal3d"})["provider"] == "worldmirror"
-    assert bridge.frontend_configuration() == {"version": 1, "module_url": "/extensions/Installed%20Utils/factory3d/viewer.js"}
+    expected = {"version": 1, "module_url": "/extensions/vnccs-cg-factory/factory3d/viewer.js"}
+    assert bridge.frontend_configuration() == expected
+    del mounts["Installed Utils"]
+    assert bridge.frontend_configuration() == expected
 
 
 def test_provider_discovery_uses_registered_mount_instead_of_checkout_name(monkeypatch, tmp_path):
     import nodes
     value = {"version": 1, "storage": object(), "runtime": object(), "web_root": tmp_path / "web"}
+    assets = value["web_root"] / "factory3d"
+    assets.mkdir(parents=True)
+    for name in ("viewer.js", "editor_commands.mjs", "styles.css"):
+        (assets / name).touch()
     factory = type("Factory", (), {"cg_provider": classmethod(lambda cls: value)})
     monkeypatch.setattr(nodes, "NODE_CLASS_MAPPINGS", {"VNCCS_3DFactory": factory}, raising=False)
     monkeypatch.setattr(nodes, "EXTENSION_WEB_DIRS", {"Renamed Utils": value["web_root"]}, raising=False)
     assert bridge.provider() is value
-    assert bridge.frontend_configuration() == {"version": 1, "module_url": "/extensions/Renamed%20Utils/factory3d/viewer.js"}
+    assert bridge.frontend_configuration() == {"version": 1, "module_url": "/extensions/vnccs-cg-factory/factory3d/viewer.js"}
+    (assets / "viewer.js").unlink()
+    assert bridge.frontend_configuration() == {
+        "version": 1, "error": "The installed 3D Factory web extension is missing factory3d/viewer.js.",
+    }
     value["version"] = 2
     with pytest.raises(RuntimeError, match="Unsupported"):
         bridge.provider()

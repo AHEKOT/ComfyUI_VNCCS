@@ -25,7 +25,6 @@ from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import quote
 
 from PIL import Image
 
@@ -1629,6 +1628,16 @@ class VNCCS_CGCreator:
 NODE_CLASS_MAPPINGS = {"VNCCS_CGCreator": VNCCS_CGCreator}
 NODE_DISPLAY_NAME_MAPPINGS = {"VNCCS_CGCreator": "VNCCS CG Creator"}
 
+_FACTORY_WEB_URL = "/extensions/vnccs-cg-factory"
+_FACTORY_WEB_FILES = ("factory3d/viewer.js", "factory3d/editor_commands.mjs", "factory3d/styles.css")
+_FACTORY_WEB_DIRECTORIES = {"factory3d", "vendor", "shared", "pose_studio", "camera_control", "config"}
+_FACTORY_WEB_ENTRY_POINTS = {"vnccs_pose_studio.js", "vnccs_config.js"}
+_FACTORY_WEB_MIME = {
+    ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+    ".wasm": "application/wasm", ".json": "application/json", ".png": "image/png",
+    ".svg": "image/svg+xml", ".webp": "image/webp", ".gz": "application/gzip",
+}
+
 
 def provider():
     import nodes as comfy_nodes
@@ -1643,9 +1652,18 @@ def provider():
             raise RuntimeError("The installed 3D Factory runtime is unavailable. Enable 3D Factory and restart ComfyUI")
         # Reuse the registered Factory modules and locks without requiring a new Utils bridge.
         node_file = Path(module.__file__).resolve()
-        for directory in getattr(comfy_nodes, "EXTENSION_WEB_DIRS", {}).values():
-            web_root = Path(directory).resolve()
-            if web_root.parent in node_file.parents:
+        registration = getattr(factory, "RELATIVE_PYTHON_MODULE", "").partition(".")[2]
+        registered_root = getattr(comfy_nodes, "LOADED_MODULE_DIRS", {}).get(registration)
+        factory_root = Path(registered_root).resolve() if registered_root else None
+        if factory_root not in node_file.parents and node_file.parent.parts[-2:] == ("nodes", "factory3d"):
+            factory_root = node_file.parents[2]
+        if factory_root in node_file.parents:
+            registered_web = getattr(comfy_nodes, "EXTENSION_WEB_DIRS", {}).values()
+            candidates = [Path(directory).resolve() for directory in (factory_root / "web", *registered_web)]
+            owned = [candidate for candidate in candidates if candidate.is_relative_to(factory_root)]
+            if owned:
+                web_root = next((candidate for candidate in owned
+                                 if all((candidate / filename).is_file() for filename in _FACTORY_WEB_FILES)), owned[0])
                 return {"version": 1, "runtime": runtime, "storage": storage, "web_root": web_root}
         raise RuntimeError("The installed 3D Factory web extension is unavailable. Restart ComfyUI")
     value = accessor()
@@ -1655,17 +1673,27 @@ def provider():
 
 
 def frontend_configuration():
-    import nodes as comfy_nodes
-
     try:
-        value = provider()
-        web_root = Path(value["web_root"]).resolve()
-        for name, directory in getattr(comfy_nodes, "EXTENSION_WEB_DIRS", {}).items():
-            if Path(directory).resolve() == web_root:
-                return {"version": 1, "module_url": f"/extensions/{quote(name, safe='')}/factory3d/viewer.js"}
-        raise RuntimeError("The installed 3D Factory web extension is unavailable. Restart ComfyUI")
-    except RuntimeError as error:
+        web_root = Path(provider()["web_root"]).resolve()
+        for filename in _FACTORY_WEB_FILES:
+            if not _contained(web_root, filename).is_file():
+                raise RuntimeError(f"The installed 3D Factory web extension is missing {filename}.")
+        return {"version": 1, "module_url": f"{_FACTORY_WEB_URL}/{_FACTORY_WEB_FILES[0]}"}
+    except (RuntimeError, ValueError) as error:
         return {"version": 1, "error": str(error)}
+
+
+def _factory_web_asset(filename):
+    parts = filename.split("/")
+    content_type = _FACTORY_WEB_MIME.get(Path(filename).suffix.lower())
+    if (not content_type or any(char in filename for char in ("\\", ":", "\x00"))
+            or any(part.startswith(".") for part in parts)
+            or (parts[0] not in _FACTORY_WEB_DIRECTORIES and filename not in _FACTORY_WEB_ENTRY_POINTS)):
+        raise FileNotFoundError("3D Factory web asset does not exist")
+    path = _contained(Path(provider()["web_root"]).resolve(), *parts)
+    if not path.is_file():
+        raise FileNotFoundError("3D Factory web asset does not exist")
+    return path, content_type
 
 
 API_BASE = "/vnccs/cg-creator"
@@ -2596,6 +2624,14 @@ def register_routes(routes):
     @routes.get(base + "/config")
     async def config(request):
         return await perform(lambda: {**configuration(), "factory": frontend_configuration()})
+
+    @routes.get(_FACTORY_WEB_URL + "/{filename:.+}")
+    async def factory_web_asset(request):
+        try:
+            path, content_type = await asyncio.to_thread(_factory_web_asset, request.match_info["filename"])
+        except (FileNotFoundError, RuntimeError, ValueError):
+            return web.json_response({"error": "3D Factory web asset is unavailable"}, status=404)
+        return web.FileResponse(path, headers={"Content-Type": content_type, "Cache-Control": "no-store"})
 
     @routes.get(base + "/characters")
     async def characters(request):

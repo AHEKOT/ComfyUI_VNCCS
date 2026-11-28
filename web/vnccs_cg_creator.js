@@ -2042,6 +2042,13 @@ class CGCreatorWidget {
                     this.pendingCG.url = URL.createObjectURL(preview); this.render(); this.restorePreview();
                 }
             } else {
+                if (action === "model" && !this.factoryRuntime) {
+                    this.showJobProgress(title, "Loading 3D Factory viewer…");
+                    const runtime = await loadFactoryRuntime(this.config.factory);
+                    if (epoch !== this.epoch || this.disposed || id !== this.state.background_id) return;
+                    this.factoryRuntime = runtime;
+                    this.showJobProgress(title, "Submitting…");
+                }
                 const payload = { action, revision: this.document.revision, image_id: this.state.selected_image_id, source_variant: clone(this.state.selected_variant || null), model_settings: clone(this.state.model_settings), settings: clone(this.state.settings), ...extra };
                 payload.request_id = cacheIdentity();
                 this.state.job = { request_id: payload.request_id, node_id: String(this.node.id), action, name: extra.name || "" }; this.sync();
