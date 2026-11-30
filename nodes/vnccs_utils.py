@@ -41,6 +41,8 @@ if folder_paths:
 SAM3_MODEL_REPO_ID = "yolain/sam3-safetensors"
 SAM3_MODEL_FILENAME = "sam3-fp16.safetensors"
 SAM3_MODEL_REVISION = "eb174af94625028887dfe92d2d8483ca5a5d3336"
+SAM3_IMAGE_LOADER_NODES = ("LoadSam3Model", "easy sam3ModelLoader")
+SAM3_IMAGE_SEGMENTATION_NODES = ("Sam3ImageSegmentation", "easy sam3ImageSegmentation")
 _SAM3_DOWNLOAD_LOCK = threading.Lock()
 
 def _sam3_recovery_runtime_supported():
@@ -576,30 +578,33 @@ class VNCCSChromaKey:
         return (torch.stack(rgba_list), torch.stack(matte_list), torch.stack(debug_list))
 
     def _run_sam3_recovery_masks(self, image: torch.Tensor, target_hw, settings=None):
+        return self._run_sam3_image_masks(image.split(1), settings, target_hw=target_hw, stage="SAM3 recovery")
+
+    def _run_sam3_image_masks(self, images, settings=None, *, target_hw=None, stage):
         settings = settings if isinstance(settings, dict) else {}
         sam3_model_name = str(settings.get("sam3_model", "") or "").strip() or _ensure_sam3_model_available()
         requested_device = str(settings.get("sam3_device", "auto") or "auto").strip()
         device = _select_torch_device() if requested_device.lower() == "auto" else requested_device
         sam3_model = _call_registered_node(
-            ["LoadSam3Model", "easy sam3ModelLoader"],
+            SAM3_IMAGE_LOADER_NODES,
             method_names=("load_model", "loadmodel", "load"),
             model=sam3_model_name,
             segmentor=str(settings.get("sam3_segmentor", "image") or "image"),
             device=device,
             precision=str(settings.get("sam3_precision", "bf16") or "bf16"),
         )
-        batch_size = int(image.shape[0])
-        recovery_candidates = []
+        batch_size = len(images)
+        candidates = []
         prompt = str(settings.get("sam3_prompt", "face, clothes, accessories, hat, boots, eyes"))
-        log_prompts("SAM3 recovery segmentation", positive=prompt)
+        log_prompts(f"{stage} segmentation", positive=prompt)
         # Older Easy-SAM3 releases stack variable-length detection boxes across
         # a batch. Segment frames individually while keeping the model loaded.
-        for index in range(batch_size):
+        for index, image in enumerate(images):
             result = _call_registered_node(
-                ["Sam3ImageSegmentation", "easy sam3ImageSegmentation"],
+                SAM3_IMAGE_SEGMENTATION_NODES,
                 method_names=("segment", "segment_image", "process", "execute"),
                 sam3_model=sam3_model,
-                images=image[index:index + 1, ..., :3],
+                images=image[..., :3],
                 prompt=prompt,
                 threshold=float(settings.get("sam3_threshold", 0.40)),
                 keep_model_loaded=index < batch_size - 1,
@@ -610,14 +615,14 @@ class VNCCSChromaKey:
                 bboxes=None,
                 mask=None,
             )
-            recovery_candidates.append(
+            candidates.append(
                 self._sam3_recovery_candidates_from_result(
                     result,
-                    target_hw=target_hw,
-                    stage=f"SAM3 recovery image {index + 1}/{batch_size}",
+                    target_hw=target_hw if target_hw is not None else image.shape[1:3],
+                    stage=f"{stage} image {index + 1}/{batch_size}",
                 )
             )
-        return recovery_candidates
+        return candidates
 
     def _sam3_recovery_candidates_from_result(self, result, target_hw, stage="SAM3 recovery"):
         raw_masks = None
@@ -632,6 +637,8 @@ class VNCCSChromaKey:
                       message=f"{stage} could not interpret individual mask shape {tuple(raw_masks.shape)}; using the combined SAM3 mask")
 
         combined_source = result[0] if isinstance(result, (tuple, list)) and result else result
+        if torch.is_tensor(combined_source) and not combined_source.numel():
+            return combined_source.new_zeros((1, *target_hw))
         combined = _normalize_mask_batch(
             combined_source,
             target_hw=target_hw,

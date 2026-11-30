@@ -56,6 +56,7 @@ except Exception:  # pragma: no cover
 
 from .runtime_cleanup import inference_stage
 from .runtime_model_download import ensure_runtime_model
+from .eyes_detailer import EYES_DETAILER_DEFAULTS, EYES_DETAILER_PROMPT, run_eyes_detailer
 from .h3_still import h3_still_samples, require_h3_still_support
 from .vnccs_pipe import VNCCS_Pipe
 from .vnccs_flux_klein_encoder import VNCCS_Flux_Klein_Encoder, _image_dimensions
@@ -260,12 +261,12 @@ def resize_mask_batch(mask, target_hw, mode="bilinear"):
     return item[:, 0].clamp(0.0, 1.0)
 
 
-def _qi2_reference_image(image):
+def _qi2_reference_image(image, *, preserve_alpha=False):
     if not torch.is_tensor(image) or image.ndim not in {3, 4} or image.shape[-1] not in {3, 4}:
         raise ValueError("Qwen Image 2.1 references must be RGB or RGBA IMAGE tensors.")
     if image.numel() == 0:
         raise ValueError("Qwen Image 2.1 references must contain a non-empty image.")
-    if image.shape[-1] == 4:
+    if image.shape[-1] == 4 and not preserve_alpha:
         alpha = image[..., 3:4].clamp(0.0, 1.0)
         return image[..., :3] * alpha + (1.0 - alpha)
     return image
@@ -594,6 +595,21 @@ def _cached_image_dir(cache_dir, key):
         return safe_join_under(cache_dir, "_stage_cache", f"{safe_key}.images")
     except ValueError:
         return ""
+
+
+def _stage_cache_is_current(cache_dir, stage, source):
+    cache_dir = _safe_cache_dir(cache_dir)
+    if not cache_dir:
+        return False
+
+    def stamp(key):
+        path = safe_join_under(cache_dir, key) if key in UPSCALER_STAGES else _cached_image_dir(cache_dir, key)
+        return os.stat(path).st_mtime_ns
+
+    try:
+        return stamp(stage) >= stamp(source)
+    except OSError:
+        return False
 
 
 def _save_cached_images(cache_dir, key, images):
@@ -1114,6 +1130,14 @@ class VNCCS_CharacterGenerator:
     INPUT_IS_LIST = True
     _generator_type = "VNCCS_CharacterGenerator"
     _archive_original_sprites = True
+    _has_eyes_detailer = True
+    _align_pose_image1 = False
+
+    @classmethod
+    def _settings_defaults(cls):
+        if cls._has_eyes_detailer:
+            return {**DEFAULT_WIDGET_DATA, "eyes_detailer": EYES_DETAILER_DEFAULTS}
+        return DEFAULT_WIDGET_DATA
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1124,7 +1148,7 @@ class VNCCS_CharacterGenerator:
                 "pipe": ("VNCCS_PIPE",),
                 "prompt": ("STRING", {"default": "", "multiline": False, "dynamicPrompts": True}),
                 "background": (["Green", "Blue", "White", "Alpha"], {"default": "Green"}),
-                "widget_data": ("STRING", {"default": json.dumps(DEFAULT_WIDGET_DATA), "multiline": True}),
+                "widget_data": ("STRING", {"default": json.dumps(cls._settings_defaults()), "multiline": True}),
             },
             "optional": {
                 "sheets_path": ("STRING", {"default": "", "forceInput": True}),
@@ -1142,7 +1166,7 @@ class VNCCS_CharacterGenerator:
 
     def _settings(self, widget_data):
         data = self._widget_data(widget_data)
-        merged = json.loads(json.dumps(DEFAULT_WIDGET_DATA))
+        merged = deepcopy(self._settings_defaults())
         for section, values in (data or {}).items():
             if isinstance(values, dict) and section in merged:
                 merged[section].update(values)
@@ -1203,9 +1227,15 @@ class VNCCS_CharacterGenerator:
         data = json.loads(widget_data) if isinstance(widget_data, str) and widget_data.strip() else {}
         if not isinstance(data, dict):
             raise ValueError("Generator settings must be an object")
-        for section in (*DEFAULT_WIDGET_DATA, "ui"):
+        sections = (*DEFAULT_WIDGET_DATA, "ui", "eyes_detailer") if self._has_eyes_detailer else (*DEFAULT_WIDGET_DATA, "ui")
+        for section in sections:
             if section in data and not isinstance(data[section], dict):
                 raise ValueError(f"{section} settings must be an object")
+        eyes_settings = data.get("eyes_detailer") if self._has_eyes_detailer else None
+        if eyes_settings is not None and "settings_version" not in eyes_settings:
+            if eyes_settings.get("bbox_crop_factor") in (1.25, "1.25"):
+                eyes_settings["bbox_crop_factor"] = EYES_DETAILER_DEFAULTS["bbox_crop_factor"]
+            eyes_settings["settings_version"] = EYES_DETAILER_DEFAULTS["settings_version"]
         return data
 
     def _unwrap_scalar(self, value):
@@ -1510,14 +1540,17 @@ class VNCCS_CharacterGenerator:
             sigmas=sigmas, latent_image=latent,
         )[0]
 
-    def _qi2_encode(self, pipe_values, prompt, images, target_size=1024, negative_prompt="", resolution=None):
+    def _qi2_encode(
+        self, pipe_values, prompt, images, target_size=1024, negative_prompt="", resolution=None,
+        *, preserve_reference_alpha=False,
+    ):
         megapixels, linked_resolution = _qi2_scale(target_size)
         if resolution is None:
             resolution = linked_resolution
         if not isinstance(resolution, int) or resolution % 32 or not 0 <= resolution <= 4096:
             raise ValueError("QI2 encoder resolution must be a multiple of 32 from 0 to 4096.")
         references = {
-            f"image_{index}": _qi2_reference_image(image)
+            f"image_{index}": _qi2_reference_image(image, preserve_alpha=preserve_reference_alpha)
             for index, image in enumerate(images, start=1) if image is not None
         }
         if "image_1" not in references:
@@ -2031,6 +2064,9 @@ class VNCCS_CharacterGenerator:
         self, unique_id, stage, message, lora_info=None,
         progress_start=0, progress_total=None,
     ):
+        if stage.endswith("eyes_detailer"):
+            message = message.replace("poses", "eyes")
+
         def report(current, total, processing_index=None):
             if progress_total is not None:
                 current = min(int(progress_total), int(progress_start) + int(current))
@@ -2145,9 +2181,8 @@ class VNCCS_CharacterGenerator:
             settings.get("target_size", DEFAULT_WIDGET_DATA["pose_generation"]["target_size"])
         )
         character_parts = self._image_list(character_rgb)
-        if not character_parts:
+        if character_rgb is not None and not character_parts:
             raise RuntimeError("MiniMax H3 generation requires a character reference image.")
-        character_reference = character_parts[0]
 
         # Preserve ComfyUI LIST semantics without building an IMAGE batch. Run
         # every B=1 item through the same stage before moving to the next stage,
@@ -2179,6 +2214,9 @@ class VNCCS_CharacterGenerator:
                         "ImageScale", image=pose_reference, upscale_method="lanczos",
                         width=width, height=height, crop="disabled",
                     )[0]
+                references = {"ref_image_1": pose_reference}
+                if character_parts:
+                    references["ref_image_2"] = character_parts[0]
                 positive, latent = _call_comfy_node(
                     "MiniMaxH3ReferenceToVideo",
                     clip=pipe_values["clip"],
@@ -2189,7 +2227,7 @@ class VNCCS_CharacterGenerator:
                     height=height,
                     length=H3_FRAME_COUNT,
                     ref_image_size="match",
-                    ref_images={"ref_image_1": pose_reference, "ref_image_2": character_reference},
+                    ref_images=references,
                 )
                 encoded_items.append((positive, latent))
                 del positive, latent
@@ -2264,8 +2302,11 @@ class VNCCS_CharacterGenerator:
         preview_cache_dir=None,
         progress_start=0,
         progress_total=None,
-        align_image1=False,
+        align_image1=None,
+        eye_crop=False,
     ):
+        if align_image1 is None:
+            align_image1 = self._align_pose_image1
         pipe_values = self._extract_pipe(pipe)
         pose_parts = self._image_list(poses)
         if publish_each and pose_parts:
@@ -2289,6 +2330,7 @@ class VNCCS_CharacterGenerator:
                     unique_id=unique_id, stage=stage,
                     progress_start=index, progress_total=total,
                     align_image1=align_image1,
+                    eye_crop=eye_crop,
                 )
                 generated.append(image)
                 self._emit(
@@ -2305,7 +2347,7 @@ class VNCCS_CharacterGenerator:
         qwen_settings = self._qwen_settings(settings, background)
         sampler = self._sampler_settings(pipe_values, sampler_settings)
         vae_decode = self._vae_decode_settings(vae_decode_settings)
-        if not self._is_qi2_pipe(pipe_values):
+        if character is not None and not self._is_qi2_pipe(pipe_values):
             character = VNCCS_MaskExtractor().fill_alpha_with_color(character, background_color=background)[0]
         if self._is_h3_pipe(pipe_values):
             return self._run_h3_pose_generation(
@@ -2345,9 +2387,11 @@ class VNCCS_CharacterGenerator:
             total = len(pose_parts)
             decoded = []
             encode_progress(0, total)
-            sampler_model = self._apply_pose_lora_to_model(
-                pipe_values["model"], pipe_values["clip"], pipe, lora_info,
-            )
+            sampler_model = pipe_values["model"]
+            if not eye_crop:
+                sampler_model = self._apply_pose_lora_to_model(
+                    sampler_model, pipe_values["clip"], pipe, lora_info,
+                )
             sampler_model, turbo = self._qi2_prepare_model(sampler_model, pipe, pipe_values)
             sample_progress(0, total)
             decode_progress(0, total)
@@ -2357,7 +2401,7 @@ class VNCCS_CharacterGenerator:
                     positive, negative, latent = self._qi2_encode(
                         pipe_values, prompts[index - 1],
                         (pose, character), target_size=qwen_settings["target_size"],
-                        resolution=resolution,
+                        resolution=resolution, preserve_reference_alpha=eye_crop,
                     )
                     encode_progress(index, total, index - 1)
                     samples = self._qi2_sample(
@@ -2796,6 +2840,100 @@ class VNCCS_CharacterGenerator:
     def _bg_remove_disabled(self, settings):
         return str(settings.get("preset", "") or "").strip().lower() in {"disabled", "native"}
 
+    def _sprite_stages(self, settings, prefix=""):
+        postprocess = ["upscaler"]
+        if _as_bool(settings.get("eyes_detailer", {}).get("enabled"), EYES_DETAILER_DEFAULTS["enabled"]):
+            postprocess.insert(0 if _upscaler_mode(settings["upscaler"]) == "off" else 1, "eyes_detailer")
+        return tuple(prefix + stage for stage in ("pose_generation", *postprocess, "bg_remove"))
+
+    def _detail_sprite_eyes(self, images, settings, pipe, lora_info, *, unique_id, cache_dir, stage, character_root=None):
+        progress = (0, len(images))
+        last_message = "Eyes Detailer complete"
+        prompt = EYES_DETAILER_PROMPT
+        if character_root:
+            config = load_config(os.path.basename(character_root))
+            info = config.get("character_info") if isinstance(config, dict) else None
+            eyes_prompt = info.get("eyes") if isinstance(info, dict) else None
+            if isinstance(eyes_prompt, str) and eyes_prompt.strip():
+                prompt += f", {eyes_prompt.strip()}"
+        is_qi2 = self._is_qi2_pipe(self._extract_pipe(pipe))
+
+        def report(message, current, total):
+            nonlocal progress, last_message
+            progress = (current, total)
+            last_message = message
+            self._log_stage(unique_id, stage, message, current=current, total=total, cache_dir=cache_dir)
+
+        def redraw_crop(image):
+            if not is_qi2:
+                image = VNCCS_MaskExtractor().fill_alpha_with_color(image, background_color="White")[0]
+            return self._run_pose_generation(
+                image, None, pipe, prompt, settings["pose_generation"],
+                lora_info=lora_info, background="", sampler_settings=settings["pose_sampler"],
+                vae_decode_settings=settings["vae_decode"], unique_id=unique_id, stage=stage,
+                progress_start=progress[0], progress_total=progress[1],
+                eye_crop=True,
+            )
+
+        detailed = run_eyes_detailer(images, redraw_crop, report, settings=settings.get("eyes_detailer", EYES_DETAILER_DEFAULTS))
+        return detailed, last_message
+
+    def _run_sprite_postprocessing(self, poses, pipe, background, settings, lora_info, order, regenerate_from,
+                                   index, *, unique_id, cache_dir, character_root=None, prefix=""):
+        pose_stage = f"{prefix}pose_generation"
+        up_stage = f"{prefix}upscaler"
+        eye_stage = f"{prefix}eyes_detailer"
+        upscaling = _upscaler_mode(settings["upscaler"]) != "off"
+        count = len(poses)
+        images = poses
+        upscaled = poses
+        for stage in order[order.index(pose_stage) + 1:order.index(f"{prefix}bg_remove")]:
+            regenerate = self._should_regenerate_stage(order, regenerate_from, stage)
+            if stage == up_stage:
+                if not upscaling:
+                    upscaled = images
+                    self._emit(unique_id, stage, "done", images, "Upscaler disabled", count, count, cache_dir=cache_dir)
+                    continue
+
+                upscaled = None
+                if not regenerate and _stage_cache_is_current(cache_dir, up_stage, pose_stage):
+                    upscaled = self._load_cached_stage(cache_dir, stage, unique_id, "Using saved upscaler images", expected_count=count)
+                if upscaled is None:
+                    saved = _load_upscaled_images(cache_dir, stage, count) if index is not None else None
+                    source = self._slice_batch_item(images, index) if saved is not None else images
+                    self._log_stage(unique_id, stage, f"Preparing upscaler for {len(source)} images",
+                                    current=0, total=len(source), cache_dir=cache_dir)
+                    upscaled = self._run_upscaler(
+                        source, background, settings["upscaler"], self._extract_pipe(pipe)["seed"],
+                        unique_id=unique_id, cache_dir=cache_dir, stage=stage, bg_remove_settings=settings["bg_remove"],
+                    )
+                    if saved is not None:
+                        upscaled = self._replace_batch_item(saved, index, upscaled)
+                    self._save_upscaled_stage(cache_dir, stage, upscaled, unique_id)
+                images = upscaled
+                continue
+
+            cache_key = eye_stage if upscaling else f"{eye_stage}_unscaled"
+            source_stage = up_stage if upscaling else pose_stage
+            cached = _load_cached_images(cache_dir, cache_key) if not regenerate or index is not None else None
+            if cached is not None and cached.shape != images.shape:
+                cached = None
+            if not regenerate and cached is not None and not _stage_cache_is_current(cache_dir, cache_key, source_stage):
+                cached = None
+            if not regenerate and cached is not None:
+                images = cached
+                message = "Using cached eyes detail"
+            else:
+                detail_input = self._slice_batch_item(images, index) if cached is not None and index is not None else images
+                detailed, message = self._detail_sprite_eyes(
+                    detail_input, settings, pipe, lora_info, unique_id=unique_id, cache_dir=cache_dir, stage=eye_stage,
+                    character_root=character_root,
+                )
+                images = self._replace_batch_item(cached, index, detailed) if cached is not None and index is not None else detailed
+                self._save_stage(cache_dir, cache_key, images)
+            self._emit(unique_id, eye_stage, "done", images, message, count, count, cache_dir=cache_dir)
+        return upscaled, self._slice_batch_item(images, index)
+
     def _run_bg_remove(self, images, settings, background="Green", unique_id=None, cache_dir=None, stage="bg_remove", normalized=False, preview_indices=None):
         if self._bg_remove_disabled(settings):
             batch = images if normalized else self._list_to_batch(images)
@@ -2909,7 +3047,7 @@ class VNCCS_CharacterGenerator:
                 widget_payload=widget_payload,
             )
             pose_lora_info = self._find_pose_lora(pipe)
-            order = ("pose_generation", "upscaler", "bg_remove")
+            order = self._sprite_stages(settings)
             if not self._should_regenerate_stage(order, regenerate_from, "pose_generation"):
                 pose_images = self._load_cached_stage(cache_dir, "pose_generation", unique_id, "Using cached pose generation")
             else:
@@ -2948,29 +3086,12 @@ class VNCCS_CharacterGenerator:
             pose_total = pose_images.shape[0] if torch.is_tensor(pose_images) and pose_images.ndim == 4 else 0
             self._emit(unique_id, "pose_generation", "done", pose_images, f"Generated {pose_total} pose images", pose_total, pose_total, cache_dir=cache_dir, lora_info=pose_lora_info)
 
-            up_total = pose_total
-            if not self._should_regenerate_stage(order, regenerate_from, "upscaler"):
-                upscaled = self._load_cached_stage(cache_dir, "upscaler", unique_id, "Using saved upscaler images", expected_count=pose_total)
-            else:
-                upscaled = None
-            if upscaled is None:
-                upscaler_input = self._slice_batch_item(pose_images, regenerate_index) if regenerate_index is not None else pose_images
-                self._emit(unique_id, "upscaler", "running", None, f"Preparing upscaler for {1 if regenerate_index is not None else up_total} images", 0, 1 if regenerate_index is not None else up_total, cache_dir=cache_dir)
-                upscaled = self._run_upscaler(
-                    upscaler_input,
-                    background,
-                    settings["upscaler"],
-                    self._extract_pipe(pipe)["seed"],
-                    unique_id=unique_id,
-                    cache_dir=cache_dir,
-                    bg_remove_settings=settings["bg_remove"],
-                )
-                if regenerate_index is not None:
-                    upscaled = self._replace_batch_item(_load_upscaled_images(cache_dir, "upscaler", pose_total), regenerate_index, upscaled)
-                self._save_upscaled_stage(cache_dir, "upscaler", upscaled, unique_id)
-
-            bg_total = upscaled.shape[0] if torch.is_tensor(upscaled) and upscaled.ndim == 4 else 0
-            bg_input = self._slice_batch_item(upscaled, regenerate_index) if regenerate_index is not None else upscaled
+            character_root = _character_root_from_sheets_path(sheets_path, character_name)
+            upscaled, bg_input = self._run_sprite_postprocessing(
+                pose_images, pipe, background, settings, pose_lora_info, order, regenerate_from, regenerate_index,
+                unique_id=unique_id, cache_dir=cache_dir, character_root=character_root,
+            )
+            bg_total = pose_total
             bg_run_total = 1 if regenerate_index is not None else bg_total
             bg_disabled = self._bg_remove_disabled(settings["bg_remove"])
             bg_action = "Chroma key skipped; saving output for" if bg_disabled else "Removing background for"
@@ -2988,7 +3109,6 @@ class VNCCS_CharacterGenerator:
                 final_images = self._replace_batch_item(_load_cached_images(cache_dir, "bg_remove"), regenerate_index, final_images)
             self._save_stage(cache_dir, "bg_remove", final_images, normalized=bg_disabled)
             saved_paths = self._save_final_sprites(final_images, sheets_path, character_name, version_existing=not regenerate_from, normalized=bg_disabled)
-            character_root = _character_root_from_sheets_path(sheets_path, character_name)
             if saved_paths and character_root and self._archive_original_sprites:
                 original_root = safe_join_under(character_root, "Sprites", "Original")
                 for source_dir in (
@@ -3074,6 +3194,7 @@ class VNCCS_AdditionalPosesGenerator(VNCCS_CharacterGenerator):
 
 
 class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
+    _has_eyes_detailer = False
     INPUT_IS_LIST = True
     RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE")
     RETURN_NAMES = ("backgrounds", "source_upscaled", "variations")
@@ -3279,19 +3400,16 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
         settings["remove_clothes"]["target_size"] = common_size
         return settings
 
-    def _run_sprite_branch(self, poses, character, pipe, prompt, background, settings, unique_id, cache_dir, stage_prefix, pose_lora_info, regenerate_from="", regenerate_index=None):
+    def _clone_stage_order(self, settings):
+        return (*self._sprite_stages(settings, "original_"), "remove_clothes", *self._sprite_stages(settings, "naked_"))
+
+    def _run_sprite_branch(
+        self, poses, character, pipe, prompt, background, settings, unique_id, cache_dir, stage_prefix,
+        pose_lora_info, regenerate_from="", regenerate_index=None, *, character_root=None,
+    ):
         pose_stage = f"{stage_prefix}_pose_generation"
-        up_stage = f"{stage_prefix}_upscaler"
         bg_stage = f"{stage_prefix}_bg_remove"
-        order = (
-            "original_pose_generation",
-            "original_upscaler",
-            "original_bg_remove",
-            "remove_clothes",
-            "naked_pose_generation",
-            "naked_upscaler",
-            "naked_bg_remove",
-        )
+        order = self._clone_stage_order(settings)
 
         published_each = False
         if not self._should_regenerate_stage(order, regenerate_from, pose_stage):
@@ -3347,29 +3465,11 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
             lora_info=pose_lora_info,
         )
 
-        if not self._should_regenerate_stage(order, regenerate_from, up_stage):
-            upscaled = self._load_cached_stage(cache_dir, up_stage, unique_id, f"Using saved {up_stage} images", expected_count=pose_total)
-        else:
-            upscaled = None
-        if upscaled is None:
-            upscaler_input = self._slice_batch_item(pose_images, regenerate_index) if regenerate_index is not None else pose_images
-            up_total = 1 if regenerate_index is not None else pose_total
-            self._emit(unique_id, up_stage, "running", None, f"Preparing upscaler for {up_total} images", 0, up_total, cache_dir=cache_dir)
-            upscaled = self._run_upscaler(
-                upscaler_input,
-                background,
-                settings["upscaler"],
-                self._extract_pipe(pipe)["seed"],
-                unique_id=unique_id,
-                cache_dir=cache_dir,
-                stage=up_stage,
-                bg_remove_settings=settings["bg_remove"],
-            )
-            if regenerate_index is not None:
-                upscaled = self._replace_batch_item(_load_upscaled_images(cache_dir, up_stage, pose_total), regenerate_index, upscaled)
-            self._save_upscaled_stage(cache_dir, up_stage, upscaled, unique_id)
-
-        bg_total = upscaled.shape[0] if torch.is_tensor(upscaled) and upscaled.ndim == 4 else 0
+        upscaled, bg_input = self._run_sprite_postprocessing(
+            pose_images, pipe, background, settings, pose_lora_info, order, regenerate_from, regenerate_index,
+            unique_id=unique_id, cache_dir=cache_dir, character_root=character_root, prefix=f"{stage_prefix}_",
+        )
+        bg_total = pose_total
         bg_disabled = self._bg_remove_disabled(settings["bg_remove"])
         if not self._should_regenerate_stage(order, regenerate_from, bg_stage):
             final_images = (
@@ -3379,7 +3479,6 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
         else:
             final_images = None
         if final_images is None:
-            bg_input = self._slice_batch_item(upscaled, regenerate_index) if regenerate_index is not None else upscaled
             bg_run_total = 1 if regenerate_index is not None else bg_total
             bg_action = "Chroma key skipped; saving output for" if bg_disabled else "Removing background for"
             self._emit(unique_id, bg_stage, "running", None if bg_disabled else bg_input, f"{bg_action} {bg_run_total} images", 0, bg_run_total, cache_dir=cache_dir)
@@ -3444,6 +3543,7 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
             pose_lora_info = self._find_pose_lora(pipe)
 
             bg_disabled = self._bg_remove_disabled(settings["bg_remove"])
+            character_root = _character_root_from_sheets_path(sheets_path, character_name)
             original_final, original_pose, original_upscaled = self._run_sprite_branch(
                 poses,
                 character,
@@ -3457,6 +3557,7 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
                 pose_lora_info,
                 regenerate_from=regenerate_from,
                 regenerate_index=regenerate_index,
+                character_root=character_root,
             )
             original_saved = self._save_final_sprites(original_final, sheets_path, character_name, "Original", version_existing=not regenerate_from, normalized=bg_disabled)
             if original_saved or bg_disabled:
@@ -3467,15 +3568,7 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
 
             clothes_lora_info = self._find_clothes_lora(pipe)
             remove_total = 1
-            order = (
-                "original_pose_generation",
-                "original_upscaler",
-                "original_bg_remove",
-                "remove_clothes",
-                "naked_pose_generation",
-                "naked_upscaler",
-                "naked_bg_remove",
-            )
+            order = self._clone_stage_order(settings)
             if not self._should_regenerate_stage(order, regenerate_from, "remove_clothes"):
                 naked_character = self._load_cached_stage(cache_dir, "remove_clothes", unique_id, "Using cached cleaned source character")
             else:
@@ -3527,6 +3620,7 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
                 pose_lora_info,
                 regenerate_from=regenerate_from,
                 regenerate_index=regenerate_index,
+                character_root=character_root,
             )
             naked_saved = self._save_final_sprites(naked_final, sheets_path, character_name, "Naked", version_existing=not regenerate_from, normalized=bg_disabled)
             if naked_saved or bg_disabled:
@@ -3542,6 +3636,7 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
 class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
     OUTPUT_NODE = True
     INPUT_IS_LIST = True
+    _align_pose_image1 = True
 
     RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE")
     RETURN_NAMES = ("sprites", "faces", "source_upscaled", "pose_generation", "upscaled")
@@ -3594,7 +3689,7 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
                 widget_payload=widget_payload,
             )
             pose_lora_info = self._find_pose_lora(pipe)
-            order = ("source_upscaler", "pose_generation", "upscaler", "bg_remove")
+            order = ("source_upscaler", *self._sprite_stages(settings))
 
             source_total = len(self._image_list(character)) or 1
             pose_input = self._slice_batch_item(poses, regenerate_index) if regenerate_index is not None else poses
@@ -3666,7 +3761,6 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
                     unique_id=unique_id,
                     publish_each=regenerate_index is None,
                     preview_cache_dir=cache_dir,
-                    align_image1=True,
                 )
                 if regenerate_index is not None:
                     pose_images = self._replace_batch_item(_load_cached_images(cache_dir, "pose_generation"), regenerate_index, pose_images)
@@ -3674,29 +3768,11 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
             pose_total = pose_images.shape[0] if torch.is_tensor(pose_images) and pose_images.ndim == 4 else 0
             self._emit(unique_id, "pose_generation", "done", pose_images, f"Generated {pose_total} clothed pose images", pose_total, pose_total, cache_dir=cache_dir, lora_info=pose_lora_info)
 
-            if not self._should_regenerate_stage(order, regenerate_from, "upscaler"):
-                upscaled = self._load_cached_stage(cache_dir, "upscaler", unique_id, "Using saved upscaler images", expected_count=pose_total)
-            else:
-                upscaled = None
-            if upscaled is None:
-                upscaler_input = self._slice_batch_item(pose_images, regenerate_index) if regenerate_index is not None else pose_images
-                up_total = 1 if regenerate_index is not None else pose_total
-                self._emit(unique_id, "upscaler", "running", None, f"Preparing upscaler for {up_total} images", 0, up_total, cache_dir=cache_dir)
-                upscaled = self._run_upscaler(
-                    upscaler_input,
-                    background,
-                    settings["upscaler"],
-                    self._extract_pipe(pipe)["seed"],
-                    unique_id=unique_id,
-                    cache_dir=cache_dir,
-                    bg_remove_settings=settings["bg_remove"],
-                )
-                if regenerate_index is not None:
-                    upscaled = self._replace_batch_item(_load_upscaled_images(cache_dir, "upscaler", pose_total), regenerate_index, upscaled)
-                self._save_upscaled_stage(cache_dir, "upscaler", upscaled, unique_id)
-
-            bg_total = upscaled.shape[0] if torch.is_tensor(upscaled) and upscaled.ndim == 4 else 0
-            bg_input = self._slice_batch_item(upscaled, regenerate_index) if regenerate_index is not None else upscaled
+            upscaled, bg_input = self._run_sprite_postprocessing(
+                pose_images, pipe, background, settings, pose_lora_info, order, regenerate_from, regenerate_index,
+                unique_id=unique_id, cache_dir=cache_dir, character_root=character_root,
+            )
+            bg_total = pose_total
             bg_run_total = 1 if regenerate_index is not None else bg_total
             bg_disabled = self._bg_remove_disabled(settings["bg_remove"])
             bg_action = "Chroma key skipped; saving output for" if bg_disabled else "Removing background for"
@@ -3735,6 +3811,7 @@ def _face_detector_name(name):
 
 
 class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
+    _has_eyes_detailer = False
     OUTPUT_NODE = True
     INPUT_IS_LIST = True
     DETAILER_MATTE_EXPAND_RADIUS = 8
