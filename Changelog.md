@@ -1,3 +1,10 @@
+# VNCCS 3.4.4 Changelog
+
+## CG Creator
+
+- Fixed the `Extension named 'VNCCS.PoseStudio' already registered` error when opening the Pose Library. The library and radar controls now reuse the Pose Studio module loaded by ComfyUI.
+- Fixed characters flipping upside down when applying a library pose in WorldMirror scenes. CG Creator converts the pose's rotation to the scene's coordinate system, preserving intentional turns and tilts.
+
 # VNCCS 3.4.3 Changelog
 
 ## CG Creator
