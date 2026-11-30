@@ -1,4 +1,4 @@
-import { CHARACTER_COLORS, CHARACTER_LIMIT, CHARACTER_PROMPT_LIMIT, validateCharacters } from "./cg_characters.mjs?v=cg-creator-6";
+import { CHARACTER_COLORS, CHARACTER_LIMIT, CHARACTER_PROMPT_LIMIT, validateCharacters } from "./cg_characters.mjs?v=cg-creator-7";
 
 export const CG_CHARACTER_PANEL_CSS = `
 .vnccs-cg-creator .cg-character-panel { gap:12px; overflow:visible; padding:16px; }
@@ -425,7 +425,7 @@ export class CGCharacterPanel {
                 const snapshot = this.widget.characters.snapshot().find(item => item.id === this.widget.characters.selected);
                 validateCharacters([{ ...snapshot, pose: candidate }]);
                 if (library._disposed || this.disposed || epoch !== this.widget.epoch || core !== this.core) return;
-                this.widget.characters.edit(rig => rig.setPose(candidate, true)); this.widget.commitGesture(); this.closeLibrary(); this.refresh();
+                this.widget.characters.applyLibraryPose(candidate); this.widget.commitGesture(); this.closeLibrary(); this.refresh();
             } catch (error) { if (!library._disposed) this.error(error); }
             finally { library.applying = false; }
         };
