@@ -281,9 +281,16 @@ export class CGCharacterPanel {
         return kind === "x" ? [(core.skinnedMesh.position.x - core.origin[0]) / span, (core.skinnedMesh.position.z - core.origin[2]) / span]
             : [(core.skinnedMesh.position.x - core.origin[0]) / span, -(core.skinnedMesh.position.y - core.origin[1]) / span];
     }
+    async poseStudioURL() {
+        const api = this.widget.api;
+        const extensions = await api.getExtensions();
+        const entry = extensions.find(path => path.split("?")[0].endsWith("/vnccs_pose_studio.js"));
+        if (!entry) throw new Error("Pose Studio is unavailable.");
+        return new URL(api.fileURL(entry), location.href);
+    }
     async mountRadars() {
         if (this.radars) return;
-        const { PoseStudioWidget } = await import(new URL("../vnccs_pose_studio.js", this.widget.factoryRuntime.viewerURL).href);
+        const { PoseStudioWidget } = await import((await this.poseStudioURL()).href);
         if (this.disposed || this.radars) return;
         const syncToNode = () => { this.radarDrag = null; this.widget.commitGesture(); this.refresh(); };
         this.lightRadar = Object.assign(Object.create(PoseStudioWidget.prototype), {
@@ -391,9 +398,10 @@ export class CGCharacterPanel {
     }
     async openLibrary() {
         const epoch = this.widget.epoch, core = this.core;
+        const studioURL = await this.poseStudioURL();
         const [{ PoseStudioWidget }, { extractActivePoseFromSceneAsset }] = await Promise.all([
-            import(new URL("../vnccs_pose_studio.js", this.widget.factoryRuntime.viewerURL).href),
-            import(new URL("../pose_studio/characters.mjs", this.widget.factoryRuntime.viewerURL).href),
+            import(studioURL.href),
+            import(new URL("pose_studio/characters.mjs", studioURL).href),
         ]);
         if (this.disposed || epoch !== this.widget.epoch || core !== this.core || this.element.hidden) return;
         this.closeLibrary();
