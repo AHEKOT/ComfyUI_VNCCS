@@ -69,7 +69,7 @@ const server = createServer(async (request, response) => {
         let content, type = "application/json";
         if (url.pathname === "/") { content = html; type = "text/html"; }
         else if (url.pathname === "/scripts/app.js") { content = "export const app={extensions:[],graph:{_nodes:[],setDirtyCanvas(){}},registerExtension(e){this.extensions.push(e)}};"; type = "text/javascript"; }
-        else if (url.pathname === "/scripts/api.js") { content = "export const api=Object.assign(new EventTarget(),{apiURL:path=>path,fetchApi:(path,options)=>fetch(path,options),queuePrompt(){throw new Error('The browser fixture must not queue a workflow')}});"; type = "text/javascript"; }
+        else if (url.pathname === "/scripts/api.js") { content = "export const api=Object.assign(new EventTarget(),{apiURL:path=>path,fileURL:path=>path,getExtensions:async()=>['/extensions/Utils/vnccs_pose_studio.js'],fetchApi:(path,options)=>fetch(path,options),queuePrompt(){throw new Error('The browser fixture must not queue a workflow')}});"; type = "text/javascript"; }
         else if (url.pathname.startsWith("/extensions/Utils/")) {
             const path = resolve(utilsWeb, decodeURIComponent(url.pathname.slice("/extensions/Utils/".length)));
             assert.ok(path.startsWith(utilsWeb + sep));

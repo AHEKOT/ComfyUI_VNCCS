@@ -266,6 +266,14 @@ export class CGCharacterEditor {
         core.skinnedMesh.updateMatrixWorld(true); core.updateIKEffectorPositions();
         this.showHelpers(); this.onChange();
     }
+    applyLibraryPose(pose) {
+        const { Euler, Matrix4 } = this.runtime.THREE;
+        const localRotation = new Euler(...pose.modelRotation.map(angle => angle * Math.PI / 180));
+        const sceneBasis = this.neutralBasis(this.getScene?.());
+        sceneBasis.multiply(new Matrix4().makeRotationFromEuler(localRotation));
+        const { modelRotation } = this.neutralPose(sceneBasis);
+        this.edit(core => core.setPose({ ...pose, modelRotation }, true));
+    }
     reset() {
         this.edit(core => core.setPose(this.neutralPose(this.neutralBasis(this.getScene?.())), true));
         this.select(this.selected); this.onEnd();

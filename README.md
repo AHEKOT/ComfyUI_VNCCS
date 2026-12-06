@@ -24,6 +24,10 @@ VNCCS is a complete pipeline for creating consistent characters, backgrounds, an
 
 Many people want to use neural networks to create graphics, but making a unique character that looks the same in every image is much harder than generating a single picture. With VNCCS, you can take that character from the first sprite all the way to a finished scene, one step at a time!
 
+## Model licenses
+
+The [VNCCS model license guide](MODEL_LICENSES.md) brings together licensing information for all models used by the project, including optional models and add-ons. For each model, it explains the terms for running it locally, integrating it into your own app or service, and using the generated images or other results. It also links to the original license terms and notes where permissions could not be confirmed.
+
 ## Installation
 
 For new ComfyUI users:
