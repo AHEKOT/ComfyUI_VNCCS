@@ -39,7 +39,7 @@ export async function verifyCharacters(page, { shot, settle, geometry, scenarios
         serialized: JSON.parse(widget.node.widgets[0].value).characters[widget.state.model_id] }));
     assert.notDeepEqual(during.pose, initial.pose, "IK changes the pose while the pointer is still down");
     assert.deepEqual(during.camera, initial.camera, "Joint drag does not turn the scene camera");
-    assert.deepEqual(during.serialized, during.pose, "The newest drag state is serialized immediately");
+    assert.deepEqual(during.serialized, JSON.parse(JSON.stringify(during.pose)), "The newest drag state is serialized immediately");
     await page.mouse.up(); await settle(); await shot("after-character-pose");
     const posed = await page.evaluate(() => widget.characters.snapshot());
     await page.evaluate(() => widget.history.undo());
@@ -131,7 +131,7 @@ export async function verifyCharacters(page, { shot, settle, geometry, scenarios
             assert.notDeepEqual(moved.scene[0].pose.modelRotation, beforeTransform.scene[0].pose.modelRotation);
             assert.deepEqual(moved.scene[0].pose.bones, beforeTransform.scene[0].pose.bones);
             assert.deepEqual(moved.scene[0].position, beforeTransform.scene[0].position);
-            assert.deepEqual(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).characters[widget.state.model_id]), moved.scene);
+            assert.deepEqual(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).characters[widget.state.model_id]), JSON.parse(JSON.stringify(moved.scene)));
             await shot("after-character-rotate");
         }
         await page.mouse.up();

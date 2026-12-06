@@ -57,8 +57,8 @@ window.setup=async({width=${LAYOUT_WIDTH},height=950,empty=false,raw=null,workfl
  node.widgets[0].value=raw||JSON.stringify({schema_version:1,background_id:empty?'':saved.background_id,
   selected_image_id:empty?'':saved.selected_image_id,model_id:empty?'':saved.models[0].model_id,selected_cg_id:empty?'':saved.cgs[0]?.cg_id||'',
   model_settings:saved.model_settings,settings:saved.cg_settings});
- node.onConfigure();clearTimeout(node._cgRestore);node.setSize([width,height]);host.append(widget.frame);node.onResize();await widget.restore();
- if(widget.restoring)throw new Error(widget.status.textContent);await document.fonts.ready;window.scrollTo(0,0);
+ node.onConfigure();clearTimeout(node._cgRestore);node.setSize([width,height]);host.append(widget.frame);node.onResize();await widget.restore();await widget.modelOperation;
+ if(widget.restoreFailed || widget.restoring)throw new Error(widget.status.textContent);await document.fonts.ready;window.scrollTo(0,0);
 };
 window.ready=true;
 </script></html>`;
@@ -128,13 +128,13 @@ const server = createServer(async (request, response) => {
             assert.ok(job);
             if (job.values.action === "model") {
                 const metadata = { model_id: variantModelId, source_image_id: imageId, source_variant: job.values.source_variant, settings: job.values.model_settings };
-                const mesh = job.values.model_settings.provider === "pixal3d", kind = mesh ? "model" : "splat";
+                const mesh = job.values.model_settings.provider === "moge", kind = mesh ? "model" : "splat";
                 const objects = scene.objects.map(({ source_camera, ...object }) => ({
                     ...object, ...(mesh ? { asset_kind: "mesh", source: { format: "glb" },
                         source_camera: { position: [0, 0, 1.25], target: [0, 0, 0], up: [0, 1, 0], fov: 42 } } : { source_camera }),
                     urls: { [kind]: `${base}/backgrounds/${backgroundId}/models/${variantModelId}/objects/${object.object_id}/${kind}` },
                 }));
-                scenes.set(variantModelId, { ...structuredClone(scene), model_id: variantModelId, source_variant: job.values.source_variant, objects });
+                scenes.set(variantModelId, { ...structuredClone(scene), model_id: variantModelId, background_settings: metadata.settings, source_variant: job.values.source_variant, objects });
                 document = { ...document, revision: document.revision + 1, models: [...document.models, metadata] };
             } else {
                 const cgId = "9".repeat(32), imageURL = `${base}/backgrounds/${backgroundId}/cg/${cgId}/image`; assets.set(imageURL, job.image);
@@ -184,12 +184,23 @@ const geometry = () => page.evaluate(() => {
 const assertBounds = (actual, expected, message) => {
     for (const key of ["x", "y", "width", "height"]) assert.ok(Math.abs(actual[key] - expected[key]) <= 1, `${message}: ${key}`);
 };
+const setGenerationSettingsOpen = async open => {
+    const toggle = page.locator("[data-toggle-cg-settings]");
+    assert.equal(await toggle.getAttribute("aria-expanded"), String(!open));
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-expanded"), String(open));
+    await page.locator("[data-qi2]").evaluate(async panel => {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        await Promise.all(panel.getAnimations().map(animation => animation.finished));
+    });
+};
 const verifyQwenModelSwitch = async (width = LAYOUT_WIDTH) => {
     await page.evaluate(width => setup({ width }), width); await settle();
+    await setGenerationSettingsOpen(true);
     const height = await page.locator(".vnccs-cg-creator").evaluate(element => element.clientHeight), samples = [];
     for (const label of ["Qwen Image 2.1 Turbo INT8 ConvRot", "Qwen Image 2.1 INT8 ConvRot"]) {
-        await page.locator(".vnccs-common-creator-model-picker .is-picker-head").click();
-        await page.locator(".vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").filter({ hasText: label }).click();
+        await page.locator("[data-qi2] .vnccs-common-creator-model-picker .is-picker-head").click();
+        await page.locator("[data-qi2] .vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").filter({ hasText: label }).click();
         const ghosts = await page.locator(".vnccs-common-ui-motion-ghost").evaluateAll(elements => elements.map(element => {
             for (const animation of element.getAnimations()) { animation.pause(); animation.currentTime = 80; }
             const original = document.querySelector('[data-qi2-setting="' + element.dataset.qi2Setting + '"]:not([inert])');
@@ -234,6 +245,7 @@ try {
     const referenceWidths = [];
     for (const width of [LAYOUT_WIDTH, 1481, 2102, 4800]) {
         await page.evaluate(width => setup({ width, height: 950 }), width); await settle();
+        await setGenerationSettingsOpen(true);
         assert.equal(await page.locator("[data-step],[data-wizard],[data-upload],.bg-header,.bg-status,footer").count(), 0);
         assert.equal(await page.locator(".bg-job-feedback,progress,[data-stop],[data-model-feedback],[data-cg-feedback]").count(), 0, "Status panel, progress bar and Stop are deleted");
         assert.equal(await page.locator("[data-cgs] .bg-cg-card").count(), 2);
@@ -250,21 +262,22 @@ try {
         assert.equal(await page.locator('[data-qi2-setting="generation.cache_device"],[data-qi2-setting="generation.cache_dtype"]').count(), 2);
         assert.equal(await page.getByLabel("Prompt Enhancement", { exact: true }).count(), 0);
         assert.equal(await page.locator("[data-save-view]").isEnabled(), true);
+        const captureAspect = await page.evaluate(() => widget.state.frame.width / widget.state.frame.height);
         const bounds = await geometry(), scale = bounds.widget.width / LAYOUT_WIDTH;
         assert.ok(Math.abs(bounds.mount.width - width) <= 1, "The ComfyUI mount follows the node width");
         assert.ok(bounds.widget.x >= bounds.mount.x - 1 && bounds.widget.x + bounds.widget.width <= bounds.mount.x + bounds.mount.width + 1,
             "The full widget stays inside the node at every restored width");
         const dockWrapper = await page.locator(".bg-qi2-contents").evaluate(element => ({ display: getComputedStyle(element).display,
             border: getComputedStyle(element).borderTopWidth, decoration: getComputedStyle(element, "::before").content }));
-        assert.deepEqual(dockWrapper, { display: "contents", border: "0px", decoration: "none" }, "The settings wrapper adds no frame or separator");
+        assert.deepEqual(dockWrapper, { display: "flex", border: "0px", decoration: "none" }, "The settings wrapper adds no frame or separator");
         const topInset = await page.locator(".vnccs-cg-creator").evaluate(element => { const style = getComputedStyle(element); return parseFloat(style.paddingTop) + parseFloat(style.borderTopWidth); });
         assert.ok(Math.abs(bounds.workspace.y - bounds.widget.y - topInset * scale) < 1, "Workspace starts at the normal scaled inset with no reserved title row");
         const bottomInset = await page.locator(".vnccs-cg-creator").evaluate(element => { const style = getComputedStyle(element); return parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth); });
         assert.ok(Math.abs(bounds.widget.y + bounds.widget.height - bounds.workspace.y - bounds.workspace.height - bottomInset * scale) < 1, "Workspace ends at the normal scaled inset with no reserved footer space");
         assert.ok(bounds.source.x < bounds.viewport.x && bounds.viewport.x < bounds.gallery.x);
         for (const [name, box] of Object.entries(bounds)) assert.ok(box.overflow <= Math.ceil(1 / scale), `${name} has horizontal overflow at ${width}px`);
-        assert.ok(Math.abs(bounds.viewport.width / scale - 2247) <= 2, "The middle panel keeps its fixed logical width");
-        assert.ok(Math.abs(bounds.frame.width / bounds.frame.height - 16 / 9) < .002, "The viewport window is always landscape 16:9");
+        assert.ok(Math.abs(bounds.viewport.width - (bounds.workspace.width - bounds.source.width - bounds.gallery.width - 24 * scale)) <= 1, "The middle panel fills the space between both side panels");
+        assert.ok(Math.abs((bounds.viewport.y + bounds.viewport.height - bounds.frame.y - bounds.frame.height) - (bounds.frame.x - bounds.viewport.x)) <= 1, "The viewport fills its panel with matching bottom and side insets");
         assert.ok(bounds.toolbar.y + bounds.toolbar.height <= bounds.frame.y, "Camera toolbar is above the rendered viewport and never covers it");
         assert.ok(Math.abs(bounds.frame.x - bounds.toolbar.x) < 1 && Math.abs(bounds.frame.width - bounds.toolbar.width) < 1, "Model preview fills the middle panel without side gutters");
         const expectedSource = await referencePanelWidth(2102);
@@ -278,14 +291,14 @@ try {
         if (width === LAYOUT_WIDTH) {
             assert.ok(bounds.variants.verticalOverflow <= 1, "Source cards use two rows without vertical collection scrolling");
         }
-        assert.ok(Math.abs(bounds.modelSettings.y - bounds.samplingSettings.y) <= 1, "Both complete settings panels retain their original shared row");
-        assert.ok(bounds.modelSettings.width / scale > 1000 && bounds.samplingSettings.width / scale > 1000, "Both settings panels keep their logical width");
+        assert.ok(bounds.modelSettings.y + bounds.modelSettings.height <= bounds.samplingSettings.y, "Sampling settings follow model settings inside the drawer");
+        assert.ok(Math.abs(bounds.modelSettings.width - bounds.samplingSettings.width) <= 1 && Math.abs(bounds.dock.width / scale - 384) <= 1, "Both settings sections fit the fixed-width drawer");
         assert.ok(bounds.captureFrame.width <= bounds.frame.width && bounds.captureFrame.height <= bounds.frame.height, "The selected capture frame fits the full-size model window");
-        assert.ok(Math.abs(bounds.captureFrame.width / bounds.captureFrame.height - 16 / 9) < .01, "Capture aspect is independent of the expanded viewport stage");
-        assert.ok(bounds.dock.y >= bounds.viewport.y + bounds.viewport.height, "Generation settings are below the viewport");
+        assert.ok(Math.abs(bounds.captureFrame.width - bounds.captureFrame.height * captureAspect) <= 1, "Capture aspect is independent of the expanded viewport stage");
+        assert.ok(Math.abs(bounds.dock.y - bounds.viewport.y) <= 1 && bounds.dock.x + bounds.dock.width <= bounds.gallery.x, "Generation settings open beside the gallery");
         assert.ok(bounds.dock.y + bounds.dock.height <= bounds.gallery.y + bounds.gallery.height + 1, "The complete generation form fits above the workspace bottom");
         for (const name of ["source", "viewport", "dock", "modelSettings", "samplingSettings"]) assert.ok(bounds[name].verticalOverflow <= 1, `${name} hides controls below its visible area at ${width}px`);
-        const visibleControls = await page.locator("[data-qi2] input:not([hidden]):not([type=checkbox]),[data-qi2] button[role=combobox],.bg-camera-toolbar input,.bg-camera-toolbar button,.bg-model-mode button[role=combobox],[data-model-settings],[data-action=model],[data-source-choice]").evaluateAll(elements => elements.filter(element => !element.closest("[inert]")).map(element => {
+        const visibleControls = await page.locator("[data-qi2] input:not([hidden]):not([type=checkbox]),[data-qi2] button[role=combobox],.bg-camera-toolbar input,.bg-camera-toolbar button:not([hidden]),.bg-model-mode button[role=combobox],[data-model-settings],[data-action=model],[data-source-choice]").evaluateAll(elements => elements.filter(element => !element.closest("[inert]")).map(element => {
             const r = element.getBoundingClientRect(), owner = element.closest(".bg-panel").getBoundingClientRect();
             return { label: element.getAttribute("aria-label") || element.dataset.qi2Setting || element.textContent, visible: r.width > 0 && r.height > 0 && r.left >= owner.left && r.right <= owner.right + 1 && r.top >= owner.top && r.bottom <= owner.bottom + 1 };
         }));
@@ -301,17 +314,17 @@ try {
         await capture(width === LAYOUT_WIDTH ? "after" : width === 1481 ? "after-compact" : width === 2102 ? "after-reference-workflow" : "after-wide");
         if (width === LAYOUT_WIDTH) await writeFile(join(output, "after.geometry.json"), JSON.stringify(bounds, null, 2));
         const resolutionY = (await page.locator('[data-qi2-setting="resolution_mp"]').boundingBox()).y;
-        await page.locator(".vnccs-common-creator-model-picker .is-picker-head").click(); await settle();
-        const modelMenu = await page.locator(".vnccs-common-creator-model-picker-menu").boundingBox();
-        assert.equal(await page.locator(".vnccs-common-creator-model-picker-menu").evaluate(element => getComputedStyle(element).backgroundColor), "rgb(23, 18, 29)", "Floating presets use the original opaque Sakura dropdown surface");
+        await page.locator("[data-qi2] .vnccs-common-creator-model-picker .is-picker-head").click(); await settle();
+        const modelMenu = await page.locator("[data-qi2] .vnccs-common-creator-model-picker-menu").boundingBox();
+        assert.equal(await page.locator("[data-qi2] .vnccs-common-creator-model-picker-menu").evaluate(element => getComputedStyle(element).backgroundColor), "rgb(23, 18, 29)", "Floating presets use the original opaque Sakura dropdown surface");
         assert.ok(modelMenu.y >= bounds.widget.y && modelMenu.y + modelMenu.height <= bounds.widget.y + bounds.widget.height, "Both model presets remain inside the visible widget");
-        const presetBounds = await page.locator(".vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").evaluateAll(elements => elements.map(element => {
+        const presetBounds = await page.locator("[data-qi2] .vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").evaluateAll(elements => elements.map(element => {
             const r = element.getBoundingClientRect(), menu = element.closest(".vnccs-common-creator-model-picker-menu").getBoundingClientRect();
             return { name: element.textContent, visible: r.top >= menu.top && r.bottom <= menu.bottom };
         }));
         assert.ok(presetBounds.every(card => card.visible), JSON.stringify(presetBounds));
         assert.equal((await page.locator('[data-qi2-setting="resolution_mp"]').boundingBox()).y, resolutionY, "Opening the model list never pushes generation controls below the dock");
-        await page.locator(".vnccs-common-creator-model-picker .is-picker-head").click();
+        await page.locator("[data-qi2] .vnccs-common-creator-model-picker .is-picker-head").click();
         scenarios.push({ name: `workspace-${width}`, geometry: bounds, rendered });
     }
     scenarios.push({ name: "background-creator-source-width-reference", widths: referenceWidths });
@@ -502,16 +515,16 @@ try {
     await page.evaluate(height => { widget.node.setSize([widget.node.size[0], height]); widget.node.onResize(); }, (beforeNodeSize[1] - 90) * .6 + 90); await settle();
     const shrunk = await geometry();
     assert.ok(Math.abs(shrunk.widget.width - beforeHeightResize.widget.width) < 2, "Height-only dragging preserves the node width");
-    assert.ok(Math.abs(shrunk.frame.width / shrunk.frame.height - 16 / 9) < .002);
+    assert.ok(Math.abs(shrunk.captureFrame.width / shrunk.captureFrame.height - beforeHeightResize.captureFrame.width / beforeHeightResize.captureFrame.height) < .002);
     await page.evaluate(() => setup()); await settle();
-    const navigationHeading = await page.locator(".bg-model-source > .vnccs-common-creator-section-title").first().boundingBox();
+    const navigationHeading = await page.locator(".bg-model-source").boundingBox();
     await page.evaluate(() => { graphInputs.length = 0; });
-    await page.mouse.move(navigationHeading.x + 40, navigationHeading.y + navigationHeading.height / 2);
+    await page.mouse.move(navigationHeading.x + 40, navigationHeading.y + 3);
     await page.mouse.wheel(0, -120); await settle();
     assert.deepEqual(await page.evaluate(() => graphInputs.map(event => [event.type, event.deltaY, event.forwarded])), [["wheel", -120, true]], "Interface wheel input reaches the ComfyUI canvas");
     await page.evaluate(() => { graphInputs.length = 0; });
     await page.mouse.down({ button: "middle" });
-    await page.mouse.move(navigationHeading.x + 75, navigationHeading.y + navigationHeading.height / 2 + 15); await settle();
+    await page.mouse.move(navigationHeading.x + 75, navigationHeading.y + 3 + 15); await settle();
     assert.ok(await page.evaluate(() => graphInputs.some(event => event.type === "pointermove" && event.buttons === 4)), "Canvas pan updates before pointer release");
     await page.mouse.move(5, 5); await page.mouse.up({ button: "middle" });
     const forwardedPan = await page.evaluate(() => structuredClone(graphInputs));
@@ -534,7 +547,7 @@ try {
     await page.mouse.wheel(0, -80); await settle();
     assert.notDeepEqual(await page.evaluate(() => widget.viewer.getCameraState()), cameraBeforeWheel, "Wheel in the viewport still moves the camera");
     assert.equal(await page.evaluate(() => graphInputs.length), 0, "Viewport navigation never reaches the graph canvas");
-    await page.mouse.move(navigationHeading.x + 40, navigationHeading.y + navigationHeading.height / 2); await page.mouse.down({ button: "middle" });
+    await page.mouse.move(navigationHeading.x + 40, navigationHeading.y + 3); await page.mouse.down({ button: "middle" });
     const cleanup = await page.evaluate(() => { const owner = widget; owner.node.onRemoved(); return { disposed: owner.disposed, released: !owner.container._vnccsMiddleMouseCanvasPan, events: graphInputs.length }; });
     assert.ok(cleanup.disposed && cleanup.released);
     assert.deepEqual(await page.evaluate(() => graphInputs.slice(-2).map(event => event.type)), ["pointerup", "mouseup"], "Removal releases an active graph pan");
@@ -542,6 +555,7 @@ try {
     assert.equal(await page.evaluate(() => graphInputs.length), cleanup.events, "Removal cleans up navigation listeners");
     scenarios.push({ name: "copied-vnccs-canvas-navigation", forwardedPan });
     await page.evaluate(() => setup()); await settle();
+    await setGenerationSettingsOpen(true);
     const resolutionSlider = page.locator('[data-qi2-setting="resolution_mp"]');
     await resolutionSlider.scrollIntoViewIfNeeded();
     const resolutionBounds = await resolutionSlider.boundingBox(), layout = await geometry();
@@ -615,6 +629,7 @@ try {
     scenarios.push({ name: "full-size-cg-preview-in-model-window", geometry: cgBounds });
     const saved = await page.evaluate(() => { const value = { widgets_values: [widget.node.widgets[0].serializeValue()] }; widget.node.onSerialize(value); return value.widgets_values[0]; });
     await page.evaluate(raw => setup({ raw }), saved);
+    await setGenerationSettingsOpen(true);
     assert.equal(await page.evaluate(() => widget.state.selected_cg_id), initial.cgs[1].cg_id);
     assert.equal(await page.evaluate(() => widget.viewer.getCameraState().fov), 48); scenarios.push({ name: "saved-cg-workflow-restore" });
     const chooseSelect = async (select, label) => {
@@ -624,7 +639,7 @@ try {
         await page.waitForFunction(() => !widget.busy); await settle();
     };
     assert.equal(await page.locator('[data-qi2-setting*="lora_stack"]').count(), 0);
-    const picker = page.locator(".vnccs-common-creator-model-picker");
+    const picker = page.locator("[data-qi2] .vnccs-common-creator-model-picker");
     await picker.locator(".is-picker-head").click();
     await capture("after-model-picker");
     await picker.locator(".vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").filter({ hasText: "Qwen Image 2.1 Turbo INT8 ConvRot" }).click();
@@ -650,6 +665,8 @@ try {
     await page.mouse.click(resolutionBox.x + resolutionBox.width * 0.2, resolutionBox.y + resolutionBox.height / 2); await settle();
     assert.ok(await page.evaluate(() => widget.state.settings.resolution_mp < 2));
     await capture("after-settings"); scenarios.push({ name: "original-qi2-controls", settings: await page.evaluate(() => structuredClone(widget.state.settings)) });
+    await setGenerationSettingsOpen(false);
+    const beforeWorldMirror = await geometry();
     await page.locator("[data-model-settings]").click(); await page.getByRole("dialog").waitFor();
     const dialogStyle = await page.getByRole("dialog").evaluate(modal => {
         const style = getComputedStyle(modal), owner = getComputedStyle(modal.closest(".vnccs-cg-creator"));
@@ -659,24 +676,15 @@ try {
     assert.equal(dialogStyle.background, "rgba(26, 26, 38, 0.96)", "Use the shared Creator dialog surface");
     assert.equal(dialogStyle.radius, dialogStyle.expectedRadius);
     assert.equal(dialogStyle.font, dialogStyle.expectedFont);
-    await chooseSelect(page.getByRole("dialog").locator('select[name="num_gaussians"]'), "131072");
-    await page.getByRole("dialog").locator('input[name="steps"]').fill("12");
-    await page.getByRole("dialog").locator('input[name="guidance_scale"]').fill("2.5");
-    await capture("after-model-settings"); await page.getByRole("dialog").getByRole("button", { name: "Save", exact: true }).click();
-    assert.equal(await page.evaluate(() => widget.state.model_settings.steps), 12);
-    await chooseSelect(page.locator("[data-model-provider]"), "WorldMirror");
-    const beforeWorldMirror = await geometry();
-    await page.getByRole("button", { name: "WorldMirror settings" }).click();
     const mirrorSettings = page.getByRole("dialog", { name: "WorldMirror settings" });
-    const mirrorSize = mirrorSettings.getByLabel("Resolution");
+    const mirrorSize = mirrorSettings.getByLabel("Resolution", { exact: true });
     const skyMask = mirrorSettings.locator('select[name="worldmirror_apply_sky_mask"]');
-    const cameraShiftLoRA = mirrorSettings.locator('select[name="camera_shift_lora"]');
-    assert.equal(await mirrorSettings.locator("input,select").count(), 3);
+    const precision = mirrorSettings.locator('select[name="worldmirror_precision"]');
     assert.equal(await mirrorSize.inputValue(), "2044");
     assert.equal(await skyMask.inputValue(), "false");
     await mirrorSize.fill("1022");
     await chooseSelect(skyMask, "On");
-    await chooseSelect(cameraShiftLoRA, manualLora);
+    await chooseSelect(precision, "INT8 ConvRot");
     await mirrorSize.focus();
     const fit = await mirrorSettings.evaluate(dialog => {
         const form = dialog.querySelector(".bg-dialog-fields"), bounds = dialog.getBoundingClientRect();
@@ -690,12 +698,15 @@ try {
     for (const key of Object.keys(beforeWorldMirror)) assertBounds(duringWorldMirror[key], beforeWorldMirror[key], key);
     await capture("after-worldmirror-settings");
     await mirrorSettings.getByRole("button", { name: "Save", exact: true }).click();
+    await mirrorSettings.waitFor({ state: "detached" });
     const mirrorState = await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).model_settings);
     assert.equal(mirrorState.provider, "worldmirror");
     assert.equal(mirrorState.worldmirror_target_size, 1022);
     assert.equal(mirrorState.worldmirror_apply_sky_mask, true);
-    assert.equal(mirrorState.camera_shift_lora, manualLora);
-    await chooseSelect(page.locator("[data-model-provider]"), "TripoSplat");
+    assert.equal(mirrorState.worldmirror_precision, "convrot8");
+    await page.getByRole("button", { name: "WorldMirror settings" }).click();
+    assert.equal(await skyMask.inputValue(), "true");
+    await mirrorSettings.getByRole("button", { name: "Cancel", exact: true }).click();
     scenarios.push({ name: "worldmirror-settings-fit-and-persist", geometry: duringWorldMirror });
     await page.getByRole("button", { name: `Select ${sourceVariant.name} background variant`, exact: true }).click(); await page.waitForFunction(() => !widget.busy);
     assert.equal(await page.getByRole("button", { name: `Select ${sourceVariant.name} background variant`, exact: true }).getAttribute("aria-pressed"), "true", "Chosen variant remains selected in its fixed card");
@@ -720,30 +731,29 @@ try {
     await page.mouse.down(); await page.mouse.move(previewBox.x + previewBox.width / 2 + 25, previewBox.y + previewBox.height / 2 + 12); await settle();
     assert.notEqual(await page.locator("[data-large-preview]").evaluate(image => image.style.transform), transform, "Source preview pans before release");
     await page.mouse.up(); await page.locator("[data-close-preview]").click();
-    await chooseSelect(page.locator("[data-model-provider]"), "Pixal3D");
-    assert.equal(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).model_settings.provider), "pixal3d");
-    await page.getByRole("button", { name: "Pixal3D settings" }).click();
-    const meshSettings = page.getByRole("dialog", { name: "Pixal3D settings" });
-    const profile = meshSettings.locator('select[name="pixal_profile"]');
-    assert.equal(await profile.inputValue(), "standard");
-    await chooseSelect(profile, "Fast · Base color only");
-    await chooseSelect(meshSettings.locator('select[name="pixal_mesh_resolution"]'), "2048");
-    await chooseSelect(meshSettings.locator('select[name="pixal_texture_resolution"]'), "512");
-    await capture("after-pixal3d-settings");
+    await page.locator("[data-model-provider]").click();
+    await page.locator('[data-scene-provider="moge"]').click();
+    assert.equal(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).model_settings.provider), "moge");
+    await page.getByRole("button", { name: "MoGe settings" }).click();
+    const meshSettings = page.getByRole("dialog", { name: "MoGe settings" });
+    const source = meshSettings.locator('select[name="moge_camera_source"]');
+    assert.equal(await source.inputValue(), "camera_inputs");
+    await chooseSelect(source, "COLMAP");
+    await meshSettings.getByLabel("Resolution scale (MP)").fill("1.5");
+    await capture("after-moge-settings");
     await meshSettings.getByRole("button", { name: "Save", exact: true }).click();
-    assert.equal(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).model_settings.pixal_profile), "fast");
+    await meshSettings.waitFor({ state: "detached" });
     await page.locator('[data-action="model"]').click(); await page.waitForFunction(() => Boolean(widget.jobId));
     assert.equal(job.values.action, "model"); assert.deepEqual(job.values.source_variant, sourceVariant);
-    assert.equal(job.values.model_settings.provider, "pixal3d"); assert.equal(job.values.model_settings.steps, 12);
-    assert.equal(job.values.model_settings.pixal_profile, "fast");
-    assert.equal(job.values.model_settings.pixal_mesh_resolution, 2048);
-    assert.equal(job.values.model_settings.pixal_texture_resolution, 512);
+    assert.equal(job.values.model_settings.provider, "moge");
+    assert.equal(job.values.model_settings.moge_camera_source, "colmap");
+    assert.equal(job.values.model_settings.moge_resolution_mp, 1.5);
     assert.match(await page.locator("[data-model-status]").textContent(), /Creating model/);
     assert.equal(await page.locator(".bg-job-feedback,progress,[data-stop]").count(), 0);
     assert.equal(await page.locator(".bg-status,footer").count(), 0); await capture("after-model-generating");
     await page.evaluate(() => fetch("/__fixture__/complete", { method: "POST" })); await page.waitForFunction(() => !widget.busy);
     assert.equal(await page.evaluate(() => widget.state.model_id), variantModelId);
-    assert.equal(await page.locator("[data-model-kind]").textContent(), "Textured mesh");
+    assert.equal(await page.locator("[data-model-provider] .vnccs-common-creator-model-card-desc").textContent(), "Textured GLB mesh");
     assert.ok(await page.evaluate(() => {
         const [entry] = widget.viewer.objects.values();
         return entry?.model && !entry.splat;
@@ -756,7 +766,7 @@ try {
     assert.equal((await currentCamera()).fov, 55);
     await page.locator("[data-recenter]").click();
     assert.deepEqual(await currentCamera(), projectedCamera, "Recenter restores the source pose and FOV");
-    await capture("after-pixal3d");
+    await capture("after-moge");
     const legacyCamera = await page.evaluate(() => {
         const entry = widget.viewer.objects.get(widget.scene.objects[0].object_id);
         const source = entry.data.source_camera;
@@ -770,12 +780,14 @@ try {
     assert.equal(legacyCamera.fov, 60);
     assert.ok(Math.abs(legacyCamera.position[0] - legacyCamera.target[0]) < 1e-6, "The fallback faces the model head-on");
     assert.ok(legacyCamera.position[2] - legacyCamera.target[2] < 2.9, "A model without camera metadata fills the frame without the bounding-sphere distance");
+    await setGenerationSettingsOpen(true);
     await chooseSelect(page.locator("[data-aspect]"), "9:16");
     assert.ok(await page.evaluate(() => widget.viewer.getCaptureSettings().height > widget.viewer.getCaptureSettings().width), "Aspect selection immediately previews a portrait frame");
     await chooseSelect(page.locator("[data-aspect]"), "4:3");
+    await setGenerationSettingsOpen(false);
     await page.locator("[data-add-character]").click();
     await page.waitForFunction(() => widget.characters?.entries.size === 1 && !widget.busy);
-    const generatedCharacters = await page.evaluate(() => widget.characters.snapshot());
+    const generatedCharacters = await page.evaluate(() => JSON.parse(JSON.stringify(widget.characters.snapshot())));
     const savedCount = publicDocument().cgs.length;
     await page.locator("[data-save-view]").click();
     const nameDialog = page.getByRole("dialog"), sceneName = nameDialog.getByLabel("Scene name (required)");
@@ -801,7 +813,7 @@ try {
     assert.equal(await page.locator(".bg-status,footer").count(), 0);
     const pendingCard = page.locator("[data-pending-cg]");
     assert.equal(await pendingCard.isEnabled(), true);
-    assert.equal(await page.locator("[data-cg-count]").textContent(), String(savedCount + 1));
+    assert.equal(await page.locator("[data-cgs] .bg-cg-card").count(), savedCount + 1);
     assert.equal(await page.locator("[data-cg-empty]").isVisible(), false);
     const queuedCamera = await page.evaluate(() => widget.viewer.getCameraState());
     const queuedOutput = await page.evaluate(() => JSON.parse(widget.node.widgets[0].value));
@@ -827,8 +839,8 @@ try {
     assert.equal(await page.locator("[data-cgs] .bg-cg-card").count(), savedCount + 1);
     assert.equal(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).selected_cg_id), "9".repeat(32));
     assert.deepEqual(document.cgs.at(-1).characters, generatedCharacters, "The saved CG retains its character composition");
-    assert.deepEqual(await page.evaluate(() => widget.characters.snapshot()), generatedCharacters);
-    await capture("after-completed"); scenarios.push({ name: "pixal3d-variant-model-and-cg", model: mutations.find(item => item.action === "model"), cg: job.values });
+    assert.deepEqual(await page.evaluate(() => JSON.parse(JSON.stringify(widget.characters.snapshot()))), generatedCharacters);
+    await capture("after-completed"); scenarios.push({ name: "moge-variant-model-and-cg", model: mutations.find(item => item.action === "model"), cg: job.values });
     document.cgs.at(-1).model_id = "7".repeat(32);
     await page.evaluate(async () => {
         const updated = await widget.request(`/backgrounds/${widget.state.background_id}`);
@@ -857,18 +869,18 @@ try {
     await page.getByRole("dialog", { name: "Delete CG", exact: true }).getByRole("button", { name: "Delete", exact: true }).click();
     await page.waitForFunction(() => !widget.busy);
     assert.equal(await page.locator("[data-cgs] .bg-cg-card").count(), savedCount);
-    assert.equal(await page.locator("[data-cg-count]").textContent(), String(savedCount));
     assert.equal(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).selected_cg_id), "");
     assert.deepEqual(await page.evaluate(() => widget.viewer.getCameraState()), beforeDelete);
     scenarios.push({ name: "delete-cg-without-changing-camera-or-background" });
-    const stepsField = page.locator('[data-qi2-setting="generation.steps"]');
+    await setGenerationSettingsOpen(true);
+    const stepsField = page.locator('[data-qi2-setting="generation.steps"]:not([inert])');
     const previousSteps = await page.evaluate(() => widget.state.settings.generation.steps);
     await stepsField.fill("");
     assert.equal(await stepsField.inputValue(), "");
     assert.equal(await page.evaluate(() => widget.state.settings.generation.steps), previousSteps);
     await stepsField.blur();
     assert.equal(await stepsField.inputValue(), String(previousSteps));
-    const cfgField = page.locator('[data-qi2-setting="generation.cfg"]');
+    const cfgField = page.locator('[data-qi2-setting="generation.cfg"]:not([inert])');
     await cfgField.fill("0");
     assert.equal(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).settings.generation.cfg), 0);
     await cfgField.blur();
@@ -876,13 +888,14 @@ try {
     catalogAvailable = false;
     const missingCatalog = page.waitForResponse(response => response.url().includes("/vnccs/control_center/check"));
     await page.evaluate(async () => { localStorage.clear(); await setup(); }); await missingCatalog; await settle();
-    assert.ok(await page.locator(".vnccs-common-creator-model-picker .is-picker-head").count());
+    await setGenerationSettingsOpen(true);
+    assert.ok(await page.locator("[data-qi2] .vnccs-common-creator-model-picker .is-picker-head").count());
     assert.equal(await page.locator(".vnccs-common-creator-lora-stack").count(), 0);
     assert.doesNotMatch(await page.locator(".bg-hint[role=status]").textContent(), /failed to load Control Center/i);
     const stale = await page.evaluate(() => ({ raw: widget.node.widgets[0].value, workflowId: widget.node.graph.extra.vnccs_workflow_id }));
-    await page.locator(".vnccs-common-creator-model-picker .is-picker-head").click();
-    assert.equal(await page.locator(".vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").count(), 2);
-    await page.locator(".vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").filter({ hasText: "Qwen Image 2.1 Turbo INT8 ConvRot" }).click();
+    await page.locator("[data-qi2] .vnccs-common-creator-model-picker .is-picker-head").click();
+    assert.equal(await page.locator("[data-qi2] .vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").count(), 2);
+    await page.locator("[data-qi2] .vnccs-common-creator-model-picker-menu .vnccs-common-creator-model-card").filter({ hasText: "Qwen Image 2.1 Turbo INT8 ConvRot" }).click();
     assert.equal(await page.evaluate(() => widget.state.settings.generation.steps), 8);
     assert.equal(await page.evaluate(() => widget.state.settings.generation.cfg), 1);
     assert.equal(await page.evaluate(() => widget.state.settings.generation.diffusion_model_name), turboModel);
@@ -892,6 +905,7 @@ try {
     await page.reload();
     await page.waitForFunction(() => window.ready);
     await page.evaluate(stale => setup(stale), stale);
+    await setGenerationSettingsOpen(true);
     assert.equal(await stepsField.inputValue(), "34");
     assert.equal(await cfgField.inputValue(), "0");
     assert.equal(await page.evaluate(() => widget.state.settings.generation.diffusion_model_name), turboModel);
