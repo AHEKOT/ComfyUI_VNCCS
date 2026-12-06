@@ -673,9 +673,9 @@ try {
     const cameraShiftLoRA = mirrorSettings.locator('select[name="camera_shift_lora"]');
     assert.equal(await mirrorSettings.locator("input,select").count(), 3);
     assert.equal(await mirrorSize.inputValue(), "2044");
-    assert.equal(await skyMask.inputValue(), "true");
+    assert.equal(await skyMask.inputValue(), "false");
     await mirrorSize.fill("1022");
-    await chooseSelect(skyMask, "Off");
+    await chooseSelect(skyMask, "On");
     await chooseSelect(cameraShiftLoRA, manualLora);
     await mirrorSize.focus();
     const fit = await mirrorSettings.evaluate(dialog => {
@@ -693,7 +693,7 @@ try {
     const mirrorState = await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).model_settings);
     assert.equal(mirrorState.provider, "worldmirror");
     assert.equal(mirrorState.worldmirror_target_size, 1022);
-    assert.equal(mirrorState.worldmirror_apply_sky_mask, false);
+    assert.equal(mirrorState.worldmirror_apply_sky_mask, true);
     assert.equal(mirrorState.camera_shift_lora, manualLora);
     await chooseSelect(page.locator("[data-model-provider]"), "TripoSplat");
     scenarios.push({ name: "worldmirror-settings-fit-and-persist", geometry: duringWorldMirror });

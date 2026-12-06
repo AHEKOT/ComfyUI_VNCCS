@@ -165,6 +165,8 @@ def test_camera_captures_fix_local_geometry_before_export(monkeypatch, scene_sca
     capture = np.full((28, 14), 4 * scene_scale, np.float32)
     capture[6:18, 3:10] = 2 * scene_scale
     capture[2:4] = 0
+    donor = capture.copy()
+    donor[23, 4] = 0
 
     class Network(torch.nn.Module):
         enable_gs = True
@@ -176,6 +178,8 @@ def test_camera_captures_fix_local_geometry_before_export(monkeypatch, scene_sca
             assert views["depthmap"][0, 0, 18, 36] == 0
             depth = torch.ones(1, 2, 252, 126, 1)
             depth[:, :, 18:36] = 3.
+            depth[:, 1, 210, 36] = .5  # In front of the visible wall.
+            depth[:, 1, 210, 37] = 2.  # Behind it, hidden from the source.
             means = torch.zeros(1, depth.numel(), 3)
             return {"depth": depth, "gs_depth": depth, "camera_poses": poses[None],
                     "camera_intrs": views["camera_intrs"], "splats": {"means": means, "scales": torch.ones_like(means)}}
@@ -183,12 +187,17 @@ def test_camera_captures_fix_local_geometry_before_export(monkeypatch, scene_sca
     model = SimpleNamespace(model=Network(), load_device=torch.device("cpu"))
     ply, *_ = mirror._WorldMirrorV2Inference().run_inference(
         model, torch.ones(2, 28, 14, 3), target_size=252, camera_poses=poses, camera_intrinsics=k,
-        capture_depths={0: capture, 1: capture}, voxel_prune_splats=False)
-    xyz = ply["splats"]["means"].reshape(2, 252, 126, 3)
+        capture_depths={0: capture, 1: donor}, voxel_prune_splats=False, filter_splats=False)
+    kept = ply["gs_filter_mask"].reshape(2, 252, 126)
+    assert (~kept).sum() == 1
+    assert not kept[1, 210, 36] and kept[1, 210, 37]
+    xyz = torch.zeros(2, 252, 126, 3)
+    xyz[kept] = ply["splats"]["means"][0]
+    assert xyz[1, 210, 37, 2] == 8 * scene_scale
     torch.testing.assert_close(xyz[:, 81, 36, 2], torch.full((2,), 2 * scene_scale))
     assert xyz[1, 81, 36, 0] - xyz[0, 81, 36, 0] == pytest.approx(scene_scale)
     assert xyz[0, 18, 36, 2] == 12 * scene_scale
-    assert ply["splats"]["scales"].reshape_as(xyz)[0, 81, 36, 0] == 2 * scene_scale
+    assert ply["splats"]["scales"][0, 81 * 126 + 36, 0] == 2 * scene_scale
 
 
 def test_compact_reconstruction_defaults_and_optional_upsampling(monkeypatch):
@@ -197,7 +206,7 @@ def test_compact_reconstruction_defaults_and_optional_upsampling(monkeypatch):
     assert "head_compute_mode" not in optional
     assert {key: optional[key][1]["default"] for key in (
         "target_size", "low_vram_mode", "apply_sky_mask", "enable_splat_upsample", "splat_camera_source",
-    )} == {"target_size": 3430, "low_vram_mode": False, "apply_sky_mask": True,
+    )} == {"target_size": 3430, "low_vram_mode": False, "apply_sky_mask": False,
           "enable_splat_upsample": False, "splat_camera_source": "predicted"}
     images = torch.ones(1, 14, 28, 3)
     depth = torch.ones(1, 1, 14, 28, 1)

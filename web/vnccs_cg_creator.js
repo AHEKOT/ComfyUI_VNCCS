@@ -156,7 +156,7 @@ ${STYLE_PICKER_CSS.replaceAll(".vnccs-creator-container", ".vnccs-cg-creator")}
 
 const MODEL_DEFAULTS = Object.freeze({ provider: "worldmirror", moge_resolution_mp: 1, worldmirror_resolution_mp: 1,
     moge_camera_source: "camera_inputs", worldmirror_camera_source: "camera_inputs",
-    worldmirror_target_size: 2044, worldmirror_apply_sky_mask: true, worldmirror_precision: "convrot4",
+    worldmirror_target_size: 2044, worldmirror_apply_sky_mask: false, worldmirror_precision: "convrot4",
     worldmirror_max_splats: 2000000 });
 const mirrorResolution = value => Math.max(252, Math.min(4088, 14 * Math.round(value / 14)));
 const DEFAULT_SETTINGS = Object.freeze({

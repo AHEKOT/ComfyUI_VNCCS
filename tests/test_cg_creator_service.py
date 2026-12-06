@@ -383,8 +383,8 @@ def test_moge_visibility_uses_observed_background_and_preserves_occlusions(scale
     assert not keep[12, 13] and patch is None
 
 
-@pytest.mark.parametrize("turn_camera", [True, False])
-def test_shifted_views_render_and_save_the_same_camera_pose(monkeypatch, turn_camera):
+@pytest.mark.parametrize(("turn_camera", "adaptive"), [(True, False), (True, True), (False, False)])
+def test_shifted_views_render_and_save_the_same_camera_pose(monkeypatch, turn_camera, adaptive):
     torch = pytest.importorskip("torch")
     import numpy as np
 
@@ -397,6 +397,7 @@ def test_shifted_views_render_and_save_the_same_camera_pose(monkeypatch, turn_ca
         rendered.append(view.clone())
         depth.fill_(float(view[0, 2]))
         visible.fill_(True)
+        visible[-1] = False
 
     monkeypatch.setitem(sys.modules, "comfy_extras.sam3d_body.rasterizer",
                         types.SimpleNamespace(_rasterize_person=rasterize))
@@ -405,7 +406,15 @@ def test_shifted_views_render_and_save_the_same_camera_pose(monkeypatch, turn_ca
                                 vertices=(points * torch.tensor([1., -1., -1.]))[None],
                                 faces=torch.tensor([[[0, 1, 2]]]), uvs=torch.zeros(1, 3, 2))
     intrinsics = torch.tensor([[1., 0., .5], [0., 1., .5], [0., 0., 1.]])
-    views, _, poses = multiview.render_shifted_views(mesh, intrinsics, lambda: None, turn_camera=turn_camera)
+    extra = np.eye(4)
+    extra[:3, :3] = [[1., 0., 0.], [0., .6, -.8], [0., .8, .6]]
+    extra[:3, 3] = [-.2, .8, .35]
+    def select(_calibration, existing, holes):
+        assert len(existing) == 4 and set(holes) == {1, 2, 3}
+        return extra
+
+    views, _, poses = multiview.render_shifted_views(mesh, intrinsics, lambda: None, turn_camera=turn_camera,
+                                                      select_pose=select if adaptive else None)
 
     sine, cosine = np.sin(np.deg2rad(20)), np.cos(np.deg2rad(20))
     if turn_camera:
@@ -414,6 +423,9 @@ def test_shifted_views_render_and_save_the_same_camera_pose(monkeypatch, turn_ca
     else:
         expected_centers = [[0, -.48, 0], [0, 0, .48], [.24, 0, 0], [-.24, 0, 0]]
         expected_look = [[0, 0, 1]] * 4
+    if adaptive:
+        expected_centers.append(np.linalg.inv(extra)[:3, 3])
+        expected_look.append(extra[2, :3])
     np.testing.assert_allclose(np.linalg.inv(poses[1:])[:, :3, 3], expected_centers, atol=1e-8)
     np.testing.assert_allclose(poses[1:, 2, :3], expected_look)
     for view, actual, pose in zip(views, rendered, poses[1:], strict=True):
@@ -451,9 +463,9 @@ def test_side_camera_reaches_the_source_edge_and_preserves_overlap(sign):
     assert sign * fitted[0] >= abs(original[0]) and fitted[2] > 0
 
 
-@pytest.mark.parametrize("reject_first_view", [False, True])
+@pytest.mark.parametrize(("reject_first_view", "adaptive"), [(False, False), (False, True), (True, True)])
 def test_moge_refine_views_publishes_model_without_diagnostics(
-        workspace, monkeypatch, reject_first_view):
+        workspace, monkeypatch, reject_first_view, adaptive):
     torch = pytest.importorskip("torch")
     import numpy as np
 
@@ -469,18 +481,26 @@ def test_moge_refine_views_publishes_model_without_diagnostics(
     export = mock.Mock(return_value=(types.SimpleNamespace(get_bytes=lambda: b"glTF fixture"),))
     monkeypatch.setattr(service, "_call_comfy_node", lambda name, **kwargs: (
         (mesh,) if name == "MoGePointMapToMesh" else export(**kwargs)))
-    view_count = 3
+    view_count = 4 if adaptive else 3
     poses = np.repeat(np.eye(4)[None], view_count + 1, axis=0)
-    poses[1:, :3, 3] = [[0, .48, 0], [-.24, 0, 0], [.24, 0, 0]]
+    poses[1:4, :3, 3] = [[0, .48, 0], [-.24, 0, 0], [.24, 0, 0]]
+    if adaptive:
+        poses[4, :3, 3] = [.3, .7, .1]
+    selector = mock.Mock(return_value=poses[4] if adaptive else None)
+    monkeypatch.setattr(service, "_select_capture_pose", selector)
 
-    def capture(*_args):
+    def capture(*_args, select_pose):
         image = infer.call_args.args[0]
         height, width = image.shape[1:3]
         holes = np.zeros((height, width), dtype=bool)
         holes[:, -32:] = True
         frames = [(torch.full_like(image, value), holes, np.where(holes, np.inf, 6.)) for value in (0.2, 0.4, 0.6)]
         focal = 1.5 * height
-        return frames, np.array([[focal, 0, width / 2], [0, focal, height / 2], [0, 0, 1]]), poses
+        k = np.array([[focal, 0, width / 2], [0, focal, height / 2], [0, 0, 1]])
+        selected = select_pose(k, poses[:4], dict.fromkeys(range(1, 4), holes))
+        if selected is not None:
+            frames.append((torch.full_like(image, .8), holes, np.where(holes, np.inf, 6.)))
+        return frames, k, poses
 
     rasterize = mock.Mock(side_effect=capture)
     monkeypatch.setattr(multiview, "render_shifted_views", rasterize)
@@ -516,7 +536,8 @@ def test_moge_refine_views_publishes_model_without_diagnostics(
     assert job["status"] == "completed", job["error"]
     assert [len(call.args[0]) for call in infer.call_args_list] == [1, view_count]
     assert rasterize.call_args.args[:2] == (mesh, calibration)
-    assert seen == [51, 102, 153]
+    selector.assert_called_once()
+    assert seen == [51, 102, 153, 204][:view_count]
     require.assert_not_called()
     register.assert_not_called()
     merge.assert_called_once()
@@ -543,6 +564,10 @@ def test_moge_refine_views_publishes_model_without_diagnostics(
     assert len(saved["models"]) == 1 and not saved["cgs"]
     directory = library._model_directory(library.root() / saved["name"], saved["models"][0]["model_id"], saved)
     assert len(list((directory / "reconstruction").glob("[0-9]*.png"))) == len(retained)
+    stored = json.loads((directory / "reconstruction" / "settings.json").read_text())
+    np.testing.assert_allclose(stored["cameras"]["world_to_camera"], poses[retained])
+    if adaptive:
+        assert (directory / "reconstruction" / f"mask-{len(retained)-1:06}.png").is_file()
     assert not (library.root().parent / "CG_MoGe_Diagnostics").exists()
     assert not list(factory._factory_root().iterdir())
 
@@ -1035,32 +1060,50 @@ def test_worldmirror_model_job_saves_native_splats_and_cameras(workspace, monkey
 
     mirror = load("nodes.world_mirror_v2")
     monkeypatch.setattr(runtime, "_model_operation_lock", lambda: service.threading.RLock(), raising=False)
-    batch = torch.zeros(4, 64, 128, 3)
+    count, height, width = 5, 64, 128
     model = object()
     loader = mock.Mock(return_value=(model,))
     monkeypatch.setattr(mirror.VNCCS_WorldMirrorV2Loader, "load_model", loader)
     pose = torch.tensor([[0., 0., 1., 1.], [0., 1., 0., 2.], [-1., 0., 0., 3.], [0., 0., 0., 1.]])
     intrinsics = torch.diag(torch.tensor([16., 16., 1.]))
-    poses = pose.repeat(len(batch), 1, 1)
-    poses[:, 0, 3] += torch.arange(len(batch))
+    poses = pose.repeat(count, 1, 1)
+    poses[:, 0, 3] += torch.arange(count)
     world_to_camera = torch.linalg.inv(poses).numpy()
     calibration = np.diag([32., 32., 1.])
-    depth = torch.full(batch.shape[1:3], 7.)
+    depth = torch.full((height, width), 7.)
     redraw = np.zeros(depth.shape, bool)
     redraw[10:15, 10:15] = True
-    raw = torch.zeros_like(batch[:1])
+    raw = torch.zeros(1, height, width, 3)
     raw[0, redraw] = 1
     raw[0, 35, 35] = .03
     holes = np.zeros_like(redraw)
     holes[:, :4] = True
-    captures = [(raw, holes, depth.numpy()) for frame in batch[1:]]
-    refine = mock.Mock(return_value=(batch, 100., {}, (calibration, world_to_camera, depth, captures)))
+    monkeypatch.setattr(service, "_qi2_capture_size", lambda *_: (width, height))
+    monkeypatch.setattr(service, "_infer_moge", lambda image: {"depth": depth[None], "intrinsics": [np.eye(3)]})
+    monkeypatch.setattr(service, "_call_comfy_node", lambda *args, **kwargs: (object(),))
+    tile = Image.new("RGB", (width, height))
+    winner = {"capture_world_to_camera": world_to_camera[-1].tolist(), "azimuth": 270,
+              "defect_fraction": .1, "gain": .1, "overlap": .8, "nearest_angle_deg": 25}
+    monkeypatch.setattr(load("nodes.cg_camera_preview"), "_search",
+                        lambda *_: (tile, [(winner, tile)], 48, "selected"))
+
+    def capture(_mesh, _intrinsics, _cancel, *, select_pose):
+        selected = select_pose(calibration, world_to_camera[:4], dict.fromkeys(range(1, 4), holes))
+        np.testing.assert_array_equal(selected, world_to_camera[-1])
+        return [(raw, holes, depth.numpy())] * 4, calibration, np.concatenate((world_to_camera[:4], [selected]))
+
+    monkeypatch.setattr(load("nodes.cg_moge_multiview"), "render_shifted_views", capture)
+    generated = [tile.copy() for _ in range(4)]
+    generated[-1].putpixel((0, 0), (255, 0, 255))
+    redraw_frames = mock.Mock(side_effect=[(im, {}) for im in generated])
+    monkeypatch.setattr(service, "generate_image", redraw_frames)
+    refine = mock.Mock(wraps=service._generate_refined_moge_views)
     monkeypatch.setattr(service, "_generate_refined_moge_views", refine)
     splats = {"means": torch.tensor([[[2., 2., 3.]]]), "sh": torch.tensor([[[[.2, .3, .4]]]]),
               "opacities": torch.tensor([[.75]]), "scales": torch.tensor([[[.125, .25, .5]]]),
               "quats": torch.tensor([[[1., 0., 0., 0.]]])}
     predicted = mock.Mock(return_value=(
-        {"splats": splats}, torch.zeros(len(batch), 32, 64, 3), None, poses[None], intrinsics.repeat(len(batch), 1, 1)[None],
+        {"splats": splats}, torch.zeros(count, 32, 64, 3), None, poses[None], intrinsics.repeat(count, 1, 1)[None],
     ))
     monkeypatch.setattr(mirror.VNCCS_WorldMirrorV2Reconstruction, "run_inference", predicted)
     document = with_generated_set(workspace)
@@ -1073,8 +1116,10 @@ def test_worldmirror_model_job_saves_native_splats_and_cameras(workspace, monkey
     assert job["status"] == "completed", job["error"]
     assert job["scene_id"] == "" and not list(factory._factory_root().iterdir())
     loader.assert_called_once_with(precision=precision)
-    (loaded, image), options = predicted.call_args
-    assert predicted.call_count == 1 and loaded is model and image is batch
+    (loaded, batch), options = predicted.call_args
+    assert predicted.call_count == 1 and loaded is model and len(batch) == count
+    assert redraw_frames.call_count == 4
+    assert batch[-1, 0, 0].tolist() == [1., 0., 1.]
     refine.assert_called_once()
     assert refine.call_args.args[1].getpixel((0, 0)) == (255, 255, 0)
     assert refine.call_args.args[2]["resolution_mp"] == 1.5
@@ -1100,6 +1145,8 @@ def test_worldmirror_model_job_saves_native_splats_and_cameras(workspace, monkey
     assert (preview / "camera-candidates.jpg").is_file()
     assert json.loads((preview / "camera-candidates.json").read_bytes())["candidates_checked"] == 48
     assert len(list(preview.glob("[0-9]*.png"))) == len(batch)
+    with Image.open(preview / "000004.png") as fifth:
+        assert fifth.getpixel((0, 0)) == (255, 0, 255)
     cameras = json.loads((directory / "reconstruction" / "settings.json").read_text())["cameras"]
     np.testing.assert_allclose(cameras["world_to_camera"], world_to_camera)
     assert cameras["intrinsics"] == [calibration.tolist()] * len(batch)

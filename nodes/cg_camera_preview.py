@@ -43,9 +43,9 @@ def _hole_targets(mask, observed, k, rotation, center):
     targets = []
     for z in ((near + far) * .5, far):
         points = (center + rays * z[:, None]).astype(np.float32)
-        source_ray = _unit(-points)
-        opening = _unit(_unit(center - points) - source_ray)
-        targets.append((points, source_ray, opening, mask[y, x]))
+        observed_ray = _unit(center - points)
+        opening = _unit(observed_ray - _unit(-points))
+        targets.append((points, observed_ray, opening, mask[y, x]))
     return targets
 
 
@@ -135,9 +135,16 @@ def _search(image, depth, k, poses, holes, check_cancel):
             target = .5 * (target + gap_center)
     candidates = []
     count = 0
+    offsets = [(.20, .04), (.32, .12), (.44, .20), (.65, .16)]
+    if any(weight.size for _, _, _, weight in defects):
+        # Orbit at the estimated scene depth to expose surfaces beyond the base cameras
+        # without advancing through the subject or merely turning in place.
+        for tilt in (40, 55):
+            theta = math.radians(tilt)
+            offsets.append((target[2] * math.sin(theta), target[2] * (1 - math.cos(theta))))
     for azimuth in range(0, 360, 30):
         angle = math.radians(azimuth)
-        for radius, advance in ((.20, .04), (.32, .12), (.44, .20), (.65, .16)):
+        for radius, advance in offsets:
             check_cancel()
             if time.monotonic() >= deadline:
                 return reference, [], count, "time_budget"
@@ -180,12 +187,12 @@ def _search(image, depth, k, poses, holes, check_cancel):
             supported_gaps = np.zeros(h * w, np.float32)
             candidate_z = np.full(h * w, np.inf, np.float32)
             candidate_z[occupied.ravel()] = (points[ids] - center) @ rotation[2]
-            for samples, source_ray, opening, weight in defects:
+            for samples, observed_ray, opening, weight in defects:
                 view = (samples - center) @ rotation.T
                 keep, y, x, z_view = _project_pixels(view, None, (h, w), camera_k)
                 cell = y * w + x
-                # A view from the opposite side of the same occluder cannot reveal this gap.
-                shift = _unit(center - samples[keep]) - source_ray[keep]
+                # Reward parallax beyond the capture that already exposed this gap.
+                shift = _unit(center - samples[keep]) - observed_ray[keep]
                 parallax = np.einsum("ij,ij->i", opening[keep], shift)
                 visible = (z_view <= candidate_z[cell] * 1.02) & (parallax > 0)
                 evidence = weight[keep[visible]] * np.clip(parallax[visible] / .25, 0., 1.)

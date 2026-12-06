@@ -15,6 +15,7 @@ from PIL import Image
 from torch.nn import functional as F
 
 from ._world_mirror_v2_model import depth_to_world_coords_points
+from .cg_camera_visibility import capture_visibility_conflicts, reference_depth_range
 
 _MODEL_TYPE = "VNCCS_WORLDMIRROR_V2_MODEL"
 _MODEL_REPO = "tencent/HY-World-2.0"
@@ -745,7 +746,7 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
         projection_k = input_camera_intrinsics.clone()
         projection_k[:, :2, 2] -= 0.5
 
-    def scale_depth(depth):
+    def scale_depth(depth, *, splat_grid=False):
         if not torch.is_tensor(scale_value) or scale_value.numel() == 1:
             scaled = depth * float(scale_value)
         else:
@@ -753,6 +754,20 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
             scaled = (maps * scale_value.to(maps)[:, None, None]).reshape_as(depth)
         if measured_depth is None:
             return scaled
+        if splat_grid:
+            maps = _depth_maps_s_h_w(scaled).detach().float().cpu().numpy()
+            observed = measured_depth.detach().float().cpu().numpy()
+            intrinsics = input_camera_intrinsics.detach().double().cpu().numpy()
+            poses = input_camera_poses.detach().double().cpu().numpy()
+            world_to_reference = np.linalg.inv(poses[0])
+            bounds = reference_depth_range(observed[0])
+            keep = np.ones(maps.shape, dtype=bool)
+            for index in range(1, len(maps)):
+                y, x, *_ = capture_visibility_conflicts(
+                    maps[index], observed[index] <= 0, observed[index], bounds, intrinsics[index],
+                    intrinsics[0], world_to_reference @ poses[index])
+                keep[index, y, x] = False
+            projected["capture_splat_mask"] = keep
         captured = measured_depth.to(device=depth.device).reshape_as(depth)
         return torch.where(captured > 0, captured, scaled)
 
@@ -766,7 +781,8 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
         return ratio.flatten()
 
     if isinstance(projected.get("depth"), torch.Tensor):
-        projected["depth"] = scale_depth(projected["depth"])
+        grid_matches = _splat_means_count(projected.get("splats")) == projected["depth"].numel()
+        projected["depth"] = scale_depth(projected["depth"], splat_grid=grid_matches and "gs_depth" not in projected)
         depth_maps = _depth_maps_s_h_w(projected["depth"])
         if depth_maps is not None:
             pts = _backproject_depth_from_input_cameras(depth_maps, input_camera_poses, projection_k)
@@ -778,7 +794,7 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
                 )
 
     if isinstance(projected.get("gs_depth"), torch.Tensor):
-        projected["gs_depth"] = scale_depth(projected["gs_depth"])
+        projected["gs_depth"] = scale_depth(projected["gs_depth"], splat_grid=isinstance(projected.get("splats"), dict))
         gs_depth_maps = _depth_maps_s_h_w(projected["gs_depth"])
         if gs_depth_maps is not None and isinstance(projected.get("splats"), dict):
             gs_pts = _backproject_depth_from_input_cameras(gs_depth_maps, input_camera_poses, projection_k)
@@ -1607,11 +1623,15 @@ class _WorldMirrorV2Inference:
             elif depth_model_mask is not None and gs_mask is not None:
                 gs_mask = gs_mask & depth_model_mask
 
+        capture_mask = predictions.get("capture_splat_mask")
+        if capture_mask is not None:
+            gs_mask = (gs_mask if gs_mask is not None else pts_mask) & capture_mask
+
         if debug_log:
             _log_mask_coverage("pts_filter_mask", pts_mask)
             _log_mask_coverage("gs_filter_mask", gs_mask)
             if not filter_splats:
-                print("[V2 DEBUG] gs_filter_mask is diagnostic only; filter_splats=false, so splats are not mask-filtered.")
+                print("[V2 DEBUG] Optional splat filtering disabled; capture visibility still applies when available.")
 
         # 7. Filter pts3d
         filtered_pts = None
@@ -1643,7 +1663,7 @@ class _WorldMirrorV2Inference:
                 if isinstance(splats, dict):
                     _log_per_view_points("splats.means after input-camera projection", splats.get("means"), S, H, W)
         splat_mask = gs_mask if gs_mask is not None else pts_mask
-        splats = _apply_mask_to_splats(splats, splat_mask if filter_splats else None)
+        splats = _apply_mask_to_splats(splats, splat_mask if filter_splats else capture_mask)
         if voxel_prune_splats:
             splats = _voxel_prune_splats_dict(splats, voxel_size)
 
@@ -1736,7 +1756,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
                     "tooltip": "Apply the low-VRAM profile: depth_only, frame chunks=1, GS param chunks=1, transformer MLP chunks=8192."
                 }),
                 "apply_sky_mask": ("BOOLEAN", {
-                    "default": True,
+                    "default": False,
                     "tooltip": "Remove sky-like regions before saving. Useful for outdoor panoramas where sky can create far/infinite splats."
                 }),
                 "debug_log": ("BOOLEAN", {
@@ -1808,7 +1828,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
 
     def run_inference(
         self, model, images, target_size=3430, offload_scheme="none", low_vram_mode=False,
-        apply_sky_mask=True, debug_log=False, enable_splat_upsample=False,
+        apply_sky_mask=False, debug_log=False, enable_splat_upsample=False,
         splat_upsample_scale=0.003, splat_upsample_scale_mode="depth_adaptive",
         splat_upsample_depth_scale_strength=1.0, splat_upsample_depth_scale_max=3.0,
         splat_upsample_voxel_prune=True, splat_upsample_voxel_size=0.0015,
@@ -2035,6 +2055,9 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
             anchor_frames,
         )
         keep_mask &= torch.isfinite(depth_hi) & (depth_hi > 0)
+        if raw.get("capture_splat_mask") is not None:
+            captured = torch.from_numpy(raw["capture_splat_mask"])[:, None].float()
+            keep_mask &= F.interpolate(captured, size=(H, W), mode="nearest-exact")[:, 0].bool()
         keep_flat = keep_mask.reshape(-1)
         if not keep_flat.any():
             return output

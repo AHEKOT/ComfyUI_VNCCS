@@ -8,8 +8,12 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from PIL import Image
 
+from .cg_camera_visibility import (capture_visibility_conflicts, project_pixels as _project_pixels,
+                                   reference_depth_range as _reference_depth_range)
+
 
 REFINED_MOGE_VIEWS = (("up", (0, -2, 0)), ("right", (1, 0, 0)), ("left", (-1, 0, 0)))
+MOGE_CAPTURE_NAMES = (*(name for name, _ in REFINED_MOGE_VIEWS), "adaptive")
 LEGACY_MOGE_VIEWS = (REFINED_MOGE_VIEWS[0], ("forward", (0, 0, 2)), *REFINED_MOGE_VIEWS[1:])
 
 
@@ -91,7 +95,7 @@ def _fit_shifted_camera(points, center, rotation, shape, calibration, check_canc
     return best_center
 
 
-def render_shifted_views(mesh, intrinsics, check_cancel, *, turn_camera=True):
+def render_shifted_views(mesh, intrinsics, check_cancel, *, turn_camera=True, select_pose=None):
     import torch
     from torch.nn.functional import grid_sample
     from comfy.model_management import get_torch_device
@@ -124,24 +128,7 @@ def render_shifted_views(mesh, intrinsics, check_cancel, *, turn_camera=True):
     if turn_camera and len(vertices) >= 512:
         sample_ids = np.random.default_rng(0).choice(len(vertices), min(24_000, len(vertices)), replace=False)
         probe_points = vertices[torch.as_tensor(sample_ids, device=device)].cpu().numpy()
-    directions = REFINED_MOGE_VIEWS if turn_camera else LEGACY_MOGE_VIEWS
-    poses = np.repeat(np.eye(4)[None], 1 + len(directions), axis=0)
-    views = []
-    sine, cosine = math.sin(math.radians(20)), math.cos(math.radians(20))
-    for index, (name, direction) in enumerate(directions, 1):
-        check_cancel()
-        center = 0.12 * np.asarray(direction)
-        rotation = poses[index, :3, :3]
-        if turn_camera and name == "up":
-            rotation[:] = ((1, 0, 0), (0, cosine, -sine), (0, sine, cosine))
-        elif turn_camera and name in ("right", "left"):
-            yaw = sine if name == "right" else -sine
-            rotation[:] = ((cosine, 0, yaw), (0, 1, 0), (-yaw, 0, cosine))
-        if probe_points is not None and name in ("up", "right", "left"):
-            center = _fit_shifted_camera(probe_points, center, rotation, (height, width), calibration, check_cancel)
-        view = vertices - vertices.new_tensor(center)
-        if turn_camera:
-            view = view @ vertices.new_tensor(rotation.T)
+    def capture(view):
         z = view[:, 2]
         view[:, 0] += z * ((cx - width * 0.5) / fx)
         view[:, 1] = view[:, 1] * (fy / fx) + z * ((cy - height * 0.5) / fx)
@@ -160,10 +147,41 @@ def render_shifted_views(mesh, intrinsics, check_cancel, *, turn_camera=True):
 
         _rasterize_person(view, faces, fx, width, height, z_buffer, colors, visible, shade)
         if not visible.any():
+            return None
+        return (colors.reshape(1, height, width, 3).cpu(), (~visible.reshape(height, width)).cpu().numpy(),
+                z_buffer.reshape(height, width).cpu().numpy() * depth_unit)
+
+    directions = REFINED_MOGE_VIEWS if turn_camera else LEGACY_MOGE_VIEWS
+    poses = np.repeat(np.eye(4)[None], 1 + len(directions), axis=0)
+    views = []
+    sine, cosine = math.sin(math.radians(20)), math.cos(math.radians(20))
+    for index, (name, direction) in enumerate(directions, 1):
+        check_cancel()
+        center = 0.12 * np.asarray(direction)
+        rotation = poses[index, :3, :3]
+        if turn_camera and name == "up":
+            rotation[:] = ((1, 0, 0), (0, cosine, -sine), (0, sine, cosine))
+        elif turn_camera and name in ("right", "left"):
+            yaw = sine if name == "right" else -sine
+            rotation[:] = ((cosine, 0, yaw), (0, 1, 0), (-yaw, 0, cosine))
+        if probe_points is not None and name in ("up", "right", "left"):
+            center = _fit_shifted_camera(probe_points, center, rotation, (height, width), calibration, check_cancel)
+        view = vertices - vertices.new_tensor(center)
+        frame = capture(view @ vertices.new_tensor(rotation.T) if turn_camera else view)
+        if frame is None:
             raise ValueError("MoGe produced an empty shifted camera view")
+        views.append(frame)
         poses[index, :3, 3] = -depth_unit * (rotation @ center)
-        views.append((colors.reshape(1, height, width, 3).cpu(), (~visible.reshape(height, width)).cpu().numpy(),
-                      z_buffer.reshape(height, width).cpu().numpy() * depth_unit))
+    if select_pose is not None:
+        pose = select_pose(calibration, poses, {i: v[1] for i, v in enumerate(views, 1)})
+        if pose is not None:
+            check_cancel()
+            pose = np.asarray(pose)
+            view = vertices @ vertices.new_tensor(pose[:3, :3].T) + vertices.new_tensor(pose[:3, 3] / depth_unit)
+            frame = capture(view)
+            if frame is not None and frame[1].any():
+                views.append(frame)
+                poses = np.concatenate((poses, pose[None]))
     return views, calibration, poses
 
 
@@ -439,14 +457,6 @@ def align_expansion_depth(path, camera, raw, refined, depth, focal, check_cancel
     return pose, scale, offset
 
 
-def _reference_depth_range(depth):
-    import cv2
-
-    finite = np.where(np.isfinite(depth) & (depth > 0), depth, 0).astype(np.float32)
-    kernel = np.ones((3, 3), dtype=np.uint8)
-    return cv2.erode(finite, kernel), cv2.dilate(finite, kernel)
-
-
 def depth_interior(depth):
     near, far = _reference_depth_range(depth)
     return (near > 0) & (far - near <= 0.04 * depth)
@@ -486,17 +496,6 @@ def composite_capture(raw, generated, depth):
     weight = (distance / 3).clip(0, 1)[..., None]
     pixels = generated_rgb + (raw_rgb - generated_rgb) * weight
     return Image.fromarray(pixels.round().astype(np.uint8))
-
-
-def _project_pixels(vertices, transform, shape, calibration):
-    fx, fy, cx, cy = calibration[0, 0], calibration[1, 1], calibration[0, 2], calibration[1, 2]
-    height, width = shape
-    projected = vertices if transform is None else vertices @ transform[:3, :3].T + transform[:3, 3]
-    indices = np.flatnonzero(projected[:, 2] > 1e-6)
-    x, y, z = projected[indices].T
-    u, v = fx * x / z + cx, fy * y / z + cy
-    inside = (u >= 0) & (u < width) & (v >= 0) & (v < height)
-    return indices[inside], v[inside].astype(np.intp), u[inside].astype(np.intp), z[inside]
 
 
 def _surface_quality(depth, calibration):
@@ -658,25 +657,10 @@ def _restore_reference_coverage(surfaces, shape, calibration, check_cancel, *,
 def _repair_capture_visibility(depth, image, holes, raw, observed, depth_range, reference_image,
                                calibration, reference_calibration, to_reference):
     """Remove invented foreground in known empty space and interpolate supported background."""
-    y, x = np.nonzero(holes & np.isfinite(depth) & (depth > 0))
-    rays = np.column_stack(((x + .5 - calibration[0, 2]) / calibration[0, 0],
-                            (y + .5 - calibration[1, 2]) / calibration[1, 1], np.ones(len(x))))
-    ray_z = rays @ to_reference[2, :3]
-    ids, v, u, z = _project_pixels(rays * depth[y, x, None], to_reference, depth.shape, reference_calibration)
-    near, far = (limit[v, u] for limit in depth_range)
-    # Allow both the local depth variation and the typical alignment error of this particular view.
-    measured, predicted = observed[::8, ::8], depth[::8, ::8]
-    overlap = np.isfinite(measured) & (measured > 0) & np.isfinite(predicted) & (predicted > 0)
-    uncertainty = np.median(np.abs(predicted[overlap] / measured[overlap] - 1)) if overlap.any() else 0.
-    uncertainty = max(uncertainty, 2 / min(reference_calibration[0, 0], reference_calibration[1, 1]))
-    margin = np.maximum(near * uncertainty, far - near)
-    conflict = (z < near - margin) & (ray_z[ids] > 0)
-    if not conflict.any():
+    y, x, target, tolerance, uncertainty = capture_visibility_conflicts(
+        depth, holes, observed, depth_range, calibration, reference_calibration, to_reference)
+    if not len(y):
         return holes, None
-    ids = ids[conflict]
-    x, y = x[ids], y[ids]
-    target = (near[conflict] - to_reference[2, 3]) / ray_z[ids]
-    tolerance = margin[conflict] / ray_z[ids]
     eligible = holes.copy()
     eligible[y, x] = False
 
@@ -711,13 +695,15 @@ def _repair_capture_visibility(depth, image, holes, raw, observed, depth_range, 
     # A rear point can also be directly visible in the original image, particularly
     # at gaps left by capture meshing. Sample it only if the changed ray still hits that surface.
     pending = np.flatnonzero(background == 0)
-    match, v, u, z = _project_pixels(rays[ids[pending]] * target[pending, None], to_reference,
-                                     holes.shape, reference_calibration)
+    rays = np.column_stack(((x[pending] + .5 - calibration[0, 2]) / calibration[0, 0],
+                            (y[pending] + .5 - calibration[1, 2]) / calibration[1, 1], np.ones(len(pending))))
+    match, v, u, z = _project_pixels(rays * target[pending, None], to_reference, holes.shape, reference_calibration)
     near, far = (limit[v, u] for limit in depth_range)
-    bound = margin[conflict][pending[match]]
+    ray_z = rays[match] @ to_reference[2, :3]
+    bound = tolerance[pending[match]] * ray_z
     hit = (near > 0) & (np.abs(z - near) <= bound) & (np.abs(z - far) <= bound)
     k = pending[match[hit]]
-    background[k] = target[k] + (far[hit] - z[hit]) / ray_z[ids[k]]
+    background[k] = target[k] + (far[hit] - z[hit]) / ray_z[hit]
     image[y[k], x[k]] = reference_image[v[hit], u[hit]]
     filled = background > 0
     if not filled.any():

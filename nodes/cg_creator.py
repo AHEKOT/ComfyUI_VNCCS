@@ -1868,7 +1868,7 @@ def model_settings(value, saved=None):
     if type(size) not in (int, float) or not -math.inf < size < math.inf:
         raise ValueError("WorldMirror resolution must be a finite number")
     size = 14 * math.floor(max(252, min(4088, size)) / 14 + 0.5)
-    sky_mask = value.get("worldmirror_apply_sky_mask", saved.get("apply_sky_mask", True))
+    sky_mask = value.get("worldmirror_apply_sky_mask", saved.get("apply_sky_mask", False))
     if type(sky_mask) is not bool:
         raise ValueError("WorldMirror sky mask must be a boolean")
     precision = value.get("worldmirror_precision", saved.get("precision", "convrot4"))
@@ -2027,9 +2027,21 @@ def _infer_moge(images, fov_x=0.0):
     return geometry
 
 
-def _generate_refined_moge_views(job, source, settings, *, preserve_capture=False):
+def _select_capture_pose(job, directory, image, depth, calibration, poses, holes):
+    from .cg_camera_preview import write_camera_preview
+
+    started = time.perf_counter()
+    report = write_camera_preview(directory, image, depth, calibration, poses, holes,
+                                  lambda: _check_cancel(job["cancel_event"]))
+    log_event("camera_candidate_preview", component="CGCreator", job_id=job["job_id"], status=report["status"],
+              candidates=report["candidates_checked"], elapsed_ms=round(1000 * (time.perf_counter() - started)))
+    if report["selected"] is not None:
+        return report["selected"]["capture_world_to_camera"]
+
+
+def _generate_refined_moge_views(job, source, settings, *, adaptive_directory, preserve_capture=False):
     import torch
-    from .cg_moge_multiview import REFINED_MOGE_VIEWS, composite_capture, render_shifted_views
+    from .cg_moge_multiview import MOGE_CAPTURE_NAMES, composite_capture, render_shifted_views
 
     job_id, cancel = job["job_id"], job["cancel_event"]
     megapixels = math.floor(settings["resolution_mp"] * 10 + 0.5) / 10
@@ -2044,8 +2056,12 @@ def _generate_refined_moge_views(job, source, settings, *, preserve_capture=Fals
         mesh, = _call_comfy_node("MoGePointMapToMesh", moge_geometry=geometry, batch_index=0,
                                 decimation=max(1, math.ceil(max(size) / 1536)), discontinuity_threshold=0.04, texture=True)
         intrinsics = geometry["intrinsics"][0]
-        frames, calibration, poses = render_shifted_views(mesh, intrinsics, lambda: _check_cancel(cancel))
         source_depth = geometry["depth"][0].detach().cpu().float()
+        def select_pose(calibration, poses, holes):
+            return _select_capture_pose(job, adaptive_directory, images[0], source_depth, calibration, poses, holes)
+
+        frames, calibration, poses = render_shifted_views(mesh, intrinsics, lambda: _check_cancel(cancel),
+                                                         select_pose=select_pose)
         focal_length = float(intrinsics[1, 1]) * size[1]
         del geometry, mesh
 
@@ -2053,7 +2069,7 @@ def _generate_refined_moge_views(job, source, settings, *, preserve_capture=Fals
     settings = {**settings, "generation": {**generation, "seed": _resolve_seed(generation), "seed_mode": "fixed"}}
     raw_views = []
     capture_holes = {}
-    for index, ((direction, _), (frame, holes, observed)) in enumerate(zip(REFINED_MOGE_VIEWS, frames, strict=True), 1):
+    for index, (direction, (frame, holes, observed)) in enumerate(zip(MOGE_CAPTURE_NAMES[:len(frames)], frames, strict=True), 1):
         raw = _tensor_to_pil(frame)
         if raw.size != size or holes.shape != size[::-1] or observed.shape != size[::-1]:
             raise RuntimeError("Camera capture and its depth and mask must use the calibrated frame dimensions")
@@ -2075,7 +2091,7 @@ def _generate_refined_moge_views(job, source, settings, *, preserve_capture=Fals
 def _generate_moge_scene(job, images, scene, scene_directory, *, capture_holes, known_views=None, colmap_views=None):
     import numpy as np
     import torch
-    from .cg_moge_multiview import REFINED_MOGE_VIEWS, capture_depth_tracks, depth_interior, depth_transform, fuse_moge_views
+    from .cg_moge_multiview import MOGE_CAPTURE_NAMES, capture_depth_tracks, depth_interior, depth_transform, fuse_moge_views
 
     job_id, cancel = job["job_id"], job["cancel_event"]
     def check_cancel():
@@ -2099,8 +2115,8 @@ def _generate_moge_scene(job, images, scene, scene_directory, *, capture_holes, 
             transforms = [(1., 0.)]
             retained = [0]
             retained_depths = [source_depth]
-            for index, ((name, _), (raw, holes, observed), depth) in enumerate(
-                    zip(REFINED_MOGE_VIEWS, captures, depths, strict=True), 1):
+            for index, (name, (raw, holes, observed), depth) in enumerate(
+                    zip(MOGE_CAPTURE_NAMES[:len(captures)], captures, depths, strict=True), 1):
                 check_cancel()
                 matches = capture_depth_tracks((raw[0].numpy() * 255).round().astype(np.uint8),
                     (images[index].numpy() * 255).round().astype(np.uint8), observed, ~holes & depth_interior(observed))
@@ -2493,16 +2509,7 @@ def _execute(job, values):
                         source_image = source.convert("RGB")
                     images, focal_length, capture_holes, known_views = _generate_refined_moge_views(
                         job, source_image, _reconstruction_generation(values["settings"], settings),
-                        preserve_capture=settings["provider"] == "moge")
-                    from .cg_camera_preview import write_camera_preview
-
-                    calibration, capture_poses, source_depth, _ = known_views
-                    started = time.perf_counter()
-                    preview = write_camera_preview(scene_directory / "reconstruction", images[0], source_depth,
-                                                   calibration, capture_poses, capture_holes, lambda: runtime._check_cancel(job))
-                    log_event("camera_candidate_preview", component="CGCreator", job_id=job["job_id"],
-                              status=preview["status"], candidates=preview["candidates_checked"],
-                              elapsed_ms=round(1000 * (time.perf_counter() - started)))
+                        adaptive_directory=scene_directory / "reconstruction", preserve_capture=settings["provider"] == "moge")
                 if settings["provider"] == "worldmirror":
                     if settings["camera_source"] == "camera_inputs":
                         if expanding:
