@@ -7,10 +7,6 @@
 - **WorldMirror reconstruction.** In **Cameras** mode, WorldMirror uses captured depth where the rendered and refined images agree. It uses matching points across views to estimate depth scale when a frame lacks captured depth. This reduces doubled contours on thin objects. **Sky mask** now defaults to off and can be enabled in WorldMirror settings.
 - **Expand Scene** is available again, directly to the right of **Regenerate model**. Capture the current angle, compare the capture with the refined frame using the slider, then choose **Rebuild Scene**. The rebuilt scene can be inspected before saving or discarding it. MoGe now reuses saved visibility masks during expansion, along with capture colors and depths when available.
 
-## Tests
-
-- Updated CG Creator browser tests to cover the current model controls and the expansion comparison. Fixed eight Emotions Generator test cases that attempted to download a face detector while testing seed handling and face crops.
-
 # VNCCS 3.4.4 Changelog
 
 ## CG Creator
