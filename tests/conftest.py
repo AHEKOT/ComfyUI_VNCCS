@@ -6,6 +6,8 @@ import os
 import sys
 import types
 
+import pytest
+
 
 def _make_stub(name):
     mod = types.ModuleType(name)
@@ -54,6 +56,15 @@ folder_paths.get_filename_list = lambda _: []
 folder_paths.get_full_path = lambda *_: None
 folder_paths.get_folder_paths = lambda _: []
 folder_paths.add_model_folder_path = lambda *a, **kw: None
+
+@pytest.fixture
+def cached_face_detector(tmp_path, monkeypatch):
+    """Provide the installed weight path for tests with a stubbed detector."""
+    monkeypatch.setattr(folder_paths, "models_dir", str(tmp_path))
+    weights = tmp_path / "ultralytics" / "bbox" / "face_yolov8m.pt"
+    weights.parent.mkdir(parents=True)
+    weights.touch()
+
 
 # ── server / aiohttp ──────────────────────────────────────────────────────────
 server = _make_stub("server")

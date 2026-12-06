@@ -209,6 +209,7 @@ def test_qi2_emotion_crop_alignment_is_square_symmetric_and_reversible():
 @pytest.mark.parametrize("bbox_settings", [{}, {"bbox_dilation": 10, "feather": 5},
                                          {"bbox_dilation": 0, "feather": 0}])
 @pytest.mark.parametrize("target_size,mp,resolution", [(2048, 2.0, 1440), (2560, 2.5, 1632)])
+@pytest.mark.usefixtures("cached_face_detector")
 def test_qi2_emotion_uses_bbox_crop_qwen_encoder_and_exact_paste_region(monkeypatch, bbox_settings, target_size, mp, resolution):
     calls = []
     dilation = bbox_settings.get("bbox_dilation", 50)
