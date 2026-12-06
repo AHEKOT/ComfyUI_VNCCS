@@ -629,7 +629,9 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
         if camera_source == "camera_inputs":
             def generate(job, images, scene, folder, **_options):
                 reconstruct(job, images, scene, folder)
-                return images, {}, cameras
+                masks = {i: capture[1] for i, capture in enumerate(captures, 1)}
+                samples = {i: (raw[0].numpy(), observed) for i, (raw, _, observed) in enumerate(captures, 1)}
+                return images, masks, cameras, samples
             monkeypatch.setattr(service, "_generate_moge_scene", generate)
 
         def infer(images, _fov):
@@ -637,16 +639,33 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
             return {"depth": torch.ones(images.shape[:3])}
 
         def fuse(depth, images, calibration, _call_node, _check_cancel, *, capture_holes=None, capture_samples=None):
-            assert capture_samples is None
+            if camera_source == "camera_inputs":
+                last = len(images) - 1
+                assert set(capture_holes) == set(range(1, last + 1))
+                expected_samples = {last} if save is False else set(capture_holes)
+                assert set(capture_samples) == expected_samples
+                rgb, observed = capture_samples[last]
+                np.testing.assert_array_equal(observed, expansion_depth)
+                np.testing.assert_array_equal(capture_holes[last], ~np.isfinite(expansion_depth))
+                np.testing.assert_allclose(rgb[0, 0], [1., 1., 0.])
+                if save:
+                    np.testing.assert_array_equal(depth[0].numpy(), known_views[2].numpy())
+                    np.testing.assert_allclose(capture_samples[2][0][0, 0], [128 / 255] * 3)
+            else:
+                assert capture_samples is None
+                if len(images) > len(batch):
+                    np.testing.assert_array_equal(capture_holes[len(batch)], ~np.isfinite(expansion_depth))
             assert depth.shape == images.shape[:3]
             expected = [1.] * len(images) if camera_source == "colmap" else [1.] * 5 + [2.]
             assert calibration["depth_scales"] == expected
             return images
 
         monkeypatch.setattr(service, "_infer_moge", infer)
-        align = mock.Mock(return_value=(pose, 2., .1))
+        expansion_depth = np.ones(depth.shape, dtype=np.float32)
+        expansion_depth[-1, -1] = np.inf
+        align = mock.Mock(return_value=(pose, 2., .1, expansion_depth))
         monkeypatch.setattr(multiview, "rasterize_expansion_depth",
-                            lambda _path, _camera, shape, _focal, _cancel: (np.ones(shape), pose))
+                            lambda _path, _camera, shape, _focal, _cancel: (expansion_depth, pose))
         monkeypatch.setattr(multiview, "align_expansion_depth", align)
         monkeypatch.setattr(multiview, "fuse_moge_views", fuse)
         monkeypatch.setattr(service, "_save_moge_mesh",
@@ -661,7 +680,13 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
     model_id = document["models"][0]["model_id"]
     directory = library.root() / document["name"]
     base = library._model_directory(directory, model_id, document)
-    original = {path.name: path.read_bytes() for path in (base / "reconstruction").glob("*.png")}
+    reconstruction = base / "reconstruction"
+    if provider_name == "moge" and camera_source == "camera_inputs" and save is False:
+        # Previous models stored the hole masks but not original capture colors or depths.
+        for pattern in ("capture-*.png", "depth-*.npy"):
+            for path in reconstruction.glob(pattern):
+                path.unlink()
+    original = {path.name: path.read_bytes() for path in reconstruction.glob("[0-9]*.png")}
     assert len(original) == 5
     assert service.public_model(background_id, model_id)["reconstruction_size"] == [128, 64]
     if provider_name == "moge" and camera_source == "camera_inputs":
@@ -705,7 +730,7 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
             align.assert_not_called()
         else:
             register.assert_not_called()
-            assert torch.equal(torch.cat(inferred), calls[-1])
+            assert torch.equal(torch.cat(inferred), calls[-1][1:] if save else calls[-1])
             assert align.call_args.args[1] == CAMERA
     elif camera_source == "camera_inputs":
         captured = worldmirror_batches[-1]
@@ -736,10 +761,14 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
     updated_model = updated["models"][0]["model_id"]
     assert (updated_model != model_id) == save
     assert not (base / ".expansion").exists()
-    assert len(list((base / "reconstruction").glob("*.png"))) == (6 if save else 5)
+    assert len(list(reconstruction.glob("[0-9]*.png"))) == (6 if save else 5)
     assert all((base / "reconstruction" / name).read_bytes() == data for name, data in original.items())
     manifest = json.loads((base / "reconstruction" / "settings.json").read_text())
     assert manifest["camera_source"] == camera_source
+    if provider_name == "moge" and camera_source == "camera_inputs" and save:
+        np.testing.assert_array_equal(np.load(reconstruction / "depth-000005.npy"), expansion_depth)
+        with Image.open(reconstruction / "capture-000005.png") as raw:
+            assert raw.getpixel((0, 0)) == (255, 255, 0)
     if provider_name == "moge":
         expected_scales = [1.] * 5 + ([1. if camera_source == "colmap" else 2.] if save else [])
         assert manifest["cameras"]["depth_scales"] == expected_scales

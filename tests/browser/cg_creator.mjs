@@ -228,6 +228,43 @@ try {
     }
     await page.goto(origin, { waitUntil: "domcontentloaded" }); await page.waitForFunction(() => window.ready);
     await verifyCharacters(page, { shot: capture, settle, geometry, scenarios });
+    // Exercise the expansion UI with local images and a completed refinement job.
+    const frameId = "4".repeat(32), frameJob = "5".repeat(32);
+    const modelURL = base + "/backgrounds/" + backgroundId + "/models/" + modelId;
+    const frameURL = modelURL + "/expansion/" + frameId + "/frame";
+    scenes.set(modelId, { ...scene, can_expand: true, reconstruction_size: [640, 352], background_settings: { provider: "worldmirror" } });
+    const jobsURL = origin + base + "/backgrounds/" + backgroundId + "/jobs";
+    let captured;
+    await page.route(jobsURL, async route => {
+        const request = route.request();
+        const form = await new Response(request.postDataBuffer(), { headers: request.headers() }).formData();
+        assert.equal(JSON.parse(form.get("data")).action, "expand");
+        captured = Buffer.from(await form.get("image").arrayBuffer());
+        await route.fulfill({ json: { job_id: frameJob } });
+    });
+    await page.route(origin + base + "/jobs/" + frameJob, route => route.fulfill({ json: { status: "completed", result: { expansion_frame_id: frameId } } }));
+    await page.route(origin + frameURL + "/before", route => route.fulfill({ contentType: "image/png", body: captured }));
+    await page.route(origin + frameURL + "/after", route => route.fulfill({ contentType: "image/svg+xml", body: room }));
+    await page.route(origin + frameURL, route => {
+        assert.equal(route.request().method(), "DELETE");
+        return route.fulfill({ json: {} });
+    });
+    await page.evaluate(() => setup());
+    await page.getByRole("button", { name: "Expand Scene", exact: true }).click();
+    const comparison = page.locator("[data-expansion-compare]");
+    await comparison.waitFor();
+    await page.waitForFunction(() => !document.querySelector("[data-approve-expansion-frame]").disabled);
+    const split = page.locator("[data-expansion-split]");
+    await capture("after-expansion-comparison");
+    await split.focus(); await split.press("End");
+    assert.equal(await comparison.evaluate(element => element.style.getPropertyValue("--split")), "100%");
+    await split.press("Home");
+    assert.equal(await comparison.evaluate(element => element.style.getPropertyValue("--split")), "0%");
+    await page.locator("[data-discard-expansion-frame]").click(); await comparison.waitFor({ state: "hidden" });
+    assert.equal(await page.locator("[data-expand-scene]").isEnabled(), true);
+    await page.unroute(jobsURL);
+    scenes.set(modelId, structuredClone(scene));
+    scenarios.push({ name: "expand-scene-capture-compare-discard" });
     await verifyQwenModelSwitch();
     await verifyQwenModelSwitch(2102);
 
@@ -262,6 +299,11 @@ try {
         assert.equal(await page.locator('[data-qi2-setting="generation.cache_device"],[data-qi2-setting="generation.cache_dtype"]').count(), 2);
         assert.equal(await page.getByLabel("Prompt Enhancement", { exact: true }).count(), 0);
         assert.equal(await page.locator("[data-save-view]").isEnabled(), true);
+        const expand = page.locator('[data-action="model"] + [data-expand-scene]');
+        const modelBox = await page.locator('[data-action="model"]').boundingBox();
+        const expandBox = await expand.boundingBox();
+        assert.ok(expandBox && expandBox.x >= modelBox.x + modelBox.width && Math.abs(expandBox.y - modelBox.y) <= 1,
+            "Expand Scene is visible directly to the right of the model button");
         const captureAspect = await page.evaluate(() => widget.state.frame.width / widget.state.frame.height);
         const bounds = await geometry(), scale = bounds.widget.width / LAYOUT_WIDTH;
         assert.ok(Math.abs(bounds.mount.width - width) <= 1, "The ComfyUI mount follows the node width");

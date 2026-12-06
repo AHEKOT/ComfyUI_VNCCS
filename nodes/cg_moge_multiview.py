@@ -454,7 +454,7 @@ def align_expansion_depth(path, camera, raw, refined, depth, focal, check_cancel
         scale, offset = depth_transform(depth.numpy(), tracks)
     except ValueError as error:
         raise ValueError("The expanded view's MoGe depth disagrees with the saved scene") from error
-    return pose, scale, offset
+    return pose, scale, offset, existing
 
 
 def depth_interior(depth):
@@ -762,10 +762,10 @@ def fuse_moge_views(depth, images, cameras, call_node, check_cancel, *, capture_
             or not np.isfinite(offsets).all()
             or np.any(scales <= 0) or np.any(calibration[:, (0, 1), (0, 1)] <= 0)):
         raise ValueError("Saved camera calibration does not match the reconstruction frames")
-    if capture_holes is not None and (set(capture_holes) != set(range(1, count))
+    if capture_holes is not None and (not set(capture_holes).issubset(range(1, count))
             or any(mask.shape != tuple(depth.shape[1:]) or mask.dtype != np.bool_ for mask in capture_holes.values())):
         raise ValueError("Capture masks do not match the reconstruction frames")
-    if capture_samples is not None and (capture_samples.keys() != (capture_holes or {}).keys()
+    if capture_samples is not None and (not capture_samples.keys() <= (capture_holes or {}).keys()
             or any(rgb.shape != tuple(images.shape[1:]) or z.shape != tuple(depth.shape[1:])
                    for rgb, z in capture_samples.values())):
         raise ValueError("Capture samples do not match the reconstruction frames")
@@ -842,7 +842,7 @@ def _mesh_moge_surfaces(depth, images, calibrations, poses, call_node, check_can
         if capture_holes is not None and index == 0:
             covered = np.zeros(len(triangles), dtype=bool)
         else:
-            if capture_holes is not None:
+            if capture_holes is not None and index in capture_holes:
                 ids, y, x, _ = _project_pixels(np.asarray(verts), None, (height, width), calibration)
                 new = np.zeros(len(verts), dtype=bool)
                 new[ids] = capture_holes[index][y, x]

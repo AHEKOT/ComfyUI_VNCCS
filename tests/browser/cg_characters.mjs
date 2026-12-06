@@ -22,7 +22,7 @@ export async function verifyCharacters(page, { shot, settle, geometry, scenarios
     await settle(); await shot("after-character");
     assert.deepEqual(await page.evaluate(() => [...widget.node.size]), nodeSize, "Opening character editing preserves the node size");
     const withCharacter = await geometry();
-    assert.equal(await page.locator(".bg-camera-toolbar button").count(), 3, "Only Add Character joins the existing two buttons");
+    assert.equal(await page.locator(".bg-camera-toolbar button").count(), 2, "Camera toolbar contains the character and recenter buttons");
     assert.equal(await page.locator(".bg-viewport-panel select,.bg-character-toolbar").count(), 0, "Character editing adds no extra panel or selectors");
     for (const panel of ["viewport", "frame"]) for (const key of ["x", "y", "width", "height"])
         assert.ok(Math.abs(before[panel][key] - withCharacter[panel][key]) <= 1, `Character controls preserve ${panel} ${key}`);

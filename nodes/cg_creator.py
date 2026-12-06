@@ -549,7 +549,7 @@ def _copy_reconstruction(source, target):
         return
     total = 0
     for entry in sorted(folder.iterdir()):
-        if not re.fullmatch(r"(?:mask-)?[0-9]{6}\.png|depth-[0-9]{6}\.npy|camera-candidates\.(?:json|jpg)|settings\.json", entry.name):
+        if not re.fullmatch(r"(?:(?:mask|capture)-)?[0-9]{6}\.png|depth-[0-9]{6}\.npy|camera-candidates\.(?:json|jpg)|settings\.json", entry.name):
             continue
         path = _contained(folder, entry.name)
         total += path.stat().st_size
@@ -558,7 +558,7 @@ def _copy_reconstruction(source, target):
         _copy_asset(path, _contained(target, "reconstruction", entry.name), MAX_IMAGE_BYTES)
 
 
-def _save_reconstruction(directory, images, settings, focal_length, capture_holes, cameras=None, capture_depths=None):
+def _save_reconstruction(directory, images, settings, focal_length, capture_holes, cameras=None, capture_depths=None, capture_samples=None):
     import numpy as np
 
     folder = _contained(directory, "reconstruction")
@@ -566,8 +566,13 @@ def _save_reconstruction(directory, images, settings, focal_length, capture_hole
     for index, image in enumerate(images):
         frame = Image.fromarray((np.asarray(image.cpu()) * 255).round().clip(0, 255).astype(np.uint8))
         (folder / f"{index:06}.png").write_bytes(_image_bytes(frame))
-        if capture_depths and index in capture_depths:
-            np.save(folder / f"depth-{index:06}.npy", capture_depths[index], allow_pickle=False)
+        depth = (capture_depths or {}).get(index)
+        if capture_samples and index in capture_samples:
+            rgb, depth = capture_samples[index]
+            raw = Image.fromarray((rgb * 255).round().clip(0, 255).astype(np.uint8))
+            (folder / f"capture-{index:06}.png").write_bytes(_image_bytes(raw))
+        if depth is not None:
+            np.save(folder / f"depth-{index:06}.npy", np.asarray(depth, dtype=np.float32), allow_pickle=False)
         if capture_holes and index in capture_holes:
             mask = Image.fromarray(capture_holes[index].astype(np.uint8) * 255)
             mask.save(folder / f"mask-{index:06}.png")
@@ -2145,12 +2150,11 @@ def _generate_moge_scene(job, images, scene, scene_directory, *, capture_holes, 
         cameras = {"intrinsics": [calibration.tolist()] * len(images),
                    "world_to_camera": (normalized @ np.linalg.inv(normalized[0])).tolist(),
                    "depth_scales": (scales / scales[0]).tolist(), "depth_offsets": (offsets / scales[0]).tolist()}
-        # Only initial captures have masks for every supplementary view.
         mesh = fuse_moge_views(depths, images, cameras, _call_comfy_node, check_cancel,
-                               capture_holes=capture_holes if known_views is not None else None,
+                               capture_holes=capture_holes or None,
                                capture_samples=capture_samples)
         _save_moge_mesh(job, scene, scene_directory, mesh, camera)
-    return images, capture_holes, cameras
+    return images, capture_holes, cameras, capture_samples
 
 
 def _save_moge_mesh(job, scene, scene_directory, mesh, camera):
@@ -2195,7 +2199,7 @@ def _recover_initial_moge_cameras(images, depths, geometry, check_cancel):
             "depth_scales": scales, "depth_offsets": offsets}
 
 
-def _expand_moge_scene(job, values, images, scene, scene_directory):
+def _expand_moge_scene(job, values, images, scene, scene_directory, capture_holes, capture_samples, source_depth):
     import numpy as np
     import torch
     from .cg_moge_multiview import align_expansion_depth, fuse_moge_views
@@ -2224,8 +2228,12 @@ def _expand_moge_scene(job, values, images, scene, scene_directory):
                 raise ValueError("Saved camera calibration does not match the reconstruction frames")
         by_focal = {}
         for index, matrix in enumerate([*intrinsics, calibration]):
+            if index == 0 and source_depth is not None:
+                continue
             by_focal.setdefault(float(matrix[0][0]), []).append(index)
         depths = torch.empty(images.shape[:3], dtype=torch.float32)
+        if source_depth is not None:
+            depths[0] = torch.from_numpy(source_depth.copy())
         for fx, indices in by_focal.items():
             check_cancel()
             fov_x = math.degrees(2 * math.atan(width / (2 * fx)))
@@ -2233,12 +2241,16 @@ def _expand_moge_scene(job, values, images, scene, scene_directory):
         if cameras is None:
             cameras = _recover_initial_moge_cameras(images, depths, seed, check_cancel)
         _stage(job_id, cancel, "meshing", 0.86, "Fusing all calibrated MoGe views")
-        pose, scale, offset = align_expansion_depth(path, camera, values["raw"], images[-1], depths[-1], focal, check_cancel)
+        pose, scale, offset, observed = align_expansion_depth(path, camera, values["raw"], images[-1], depths[-1], focal, check_cancel)
         cameras["intrinsics"].append(calibration)
         cameras["world_to_camera"].append(pose.tolist())
         cameras["depth_scales"].append(scale)
         cameras.setdefault("depth_offsets", [0.] * (len(images) - 1)).append(offset)
-        mesh = fuse_moge_views(depths, images, cameras, _call_comfy_node, check_cancel)
+        index = len(images) - 1
+        capture_holes[index] = ~np.isfinite(observed) | (observed <= 0)
+        capture_samples[index] = (np.asarray(values["raw"], dtype=np.float32) / 255, observed)
+        mesh = fuse_moge_views(depths, images, cameras, _call_comfy_node, check_cancel,
+                               capture_holes=capture_holes, capture_samples=capture_samples)
         _save_moge_mesh(job, scene, scene_directory, mesh, base["camera"])
     return cameras
 
@@ -2382,7 +2394,7 @@ def start_job(background_id, payload, raw_image=None):
     return job_status(job["job_id"])
 
 
-def _expand_references(job, values, capture_depths=None):
+def _expand_references(job, values, capture_depths=None, capture_samples=None):
     import numpy as np
     import torch
 
@@ -2407,6 +2419,12 @@ def _expand_references(job, values, capture_depths=None):
                 if depth.dtype != np.float32 or depth.shape != (frame.height, frame.width):
                     raise ValueError("Saved capture depth does not match its frame")
                 capture_depths[index] = depth
+                raw_path = _contained(folder, f"capture-{name}")
+                if capture_samples is not None and raw_path.is_file():
+                    with Image.open(raw_path) as stored:
+                        if stored.size != frame.size:
+                            raise ValueError("Saved capture colors do not match their frame")
+                        capture_samples[index] = (np.asarray(stored.convert("RGB"), dtype=np.float32) / 255, depth)
         mask = _contained(folder, f"mask-{name}")
         if mask.is_file():
             with Image.open(mask) as stored:
@@ -2417,6 +2435,10 @@ def _expand_references(job, values, capture_depths=None):
         values["raw"] = stored.convert("RGB")
     if refined.size != original.size:
         raise ValueError("The approved expansion frame does not match the reconstruction dimensions")
+    mask = _contained(values["expansion_frame"], "mask.png")
+    if mask.is_file():
+        with Image.open(mask) as stored:
+            holes[len(images)] = np.asarray(stored.convert("L")) != 0
     return torch.cat((*images, _pil_to_tensor(refined))), holes
 
 
@@ -2432,7 +2454,9 @@ def _preview_expansion_frame(job, values):
     if refined.size != original.size:
         # Older reconstructions store their cameras in a 16-pixel grid.
         refined = refined.resize(original.size, Image.Resampling.LANCZOS)
+    depth = None
     if values["model_settings"]["provider"] == "moge":
+        import numpy as np
         from .cg_moge_multiview import composite_capture, rasterize_expansion_depth
 
         base = model_scene(job["background_id"], values["model_id"])
@@ -2453,6 +2477,8 @@ def _preview_expansion_frame(job, values):
         with tempfile.TemporaryDirectory(prefix=".expansion-frame-", dir=model) as temporary:
             stage = Path(temporary) / "preview"
             stage.mkdir()
+            if depth is not None:
+                Image.fromarray(~np.isfinite(depth) | (depth <= 0)).save(stage / "mask.png")
             (stage / "capture.png").write_bytes(_image_bytes(values["raw"]))
             (stage / "frame.png").write_bytes(_image_bytes(refined))
             (stage / "preview.json").write_bytes(_json_bytes({
@@ -2500,9 +2526,10 @@ def _execute(job, values):
                 expanding = job["action"] == "expand"
                 cameras = None
                 capture_depths = {}
-                use_capture = settings["provider"] == "worldmirror" and settings["camera_source"] == "camera_inputs"
+                use_capture = settings["camera_source"] == "camera_inputs"
+                capture_samples = {} if use_capture and settings["provider"] == "moge" else None
                 if expanding:
-                    images, capture_holes = _expand_references(job, values, capture_depths if use_capture else None)
+                    images, capture_holes = _expand_references(job, values, capture_depths if use_capture else None, capture_samples)
                     focal_length = settings["focal_length"]
                 else:
                     with Image.open(image_path(job["background_id"], values["image_id"], values["source_variant"])) as source:
@@ -2527,14 +2554,16 @@ def _execute(job, values):
                            f"Estimating {len(images)} camera poses with COLMAP")
                     colmap_views = register_views(images, lambda: runtime._check_cancel(job),
                                                   focal_length=None if expanding else focal_length, capture_holes=capture_holes)
-                    images, capture_holes, cameras = _generate_moge_scene(job, images, scene, scene_directory,
+                    images, capture_holes, cameras, capture_samples = _generate_moge_scene(job, images, scene, scene_directory,
                         capture_holes=capture_holes, known_views=None if expanding else known_views, colmap_views=colmap_views)
                 elif expanding:
-                    cameras = _expand_moge_scene(job, values, images, scene, scene_directory)
+                    cameras = _expand_moge_scene(job, values, images, scene, scene_directory,
+                                                 capture_holes, capture_samples, capture_depths.get(0))
                 else:
-                    images, capture_holes, cameras = _generate_moge_scene(job, images, scene, scene_directory,
+                    capture_depths[0] = known_views[2].numpy()
+                    images, capture_holes, cameras, capture_samples = _generate_moge_scene(job, images, scene, scene_directory,
                         capture_holes=capture_holes, known_views=known_views)
-                _save_reconstruction(scene_directory, images, settings, focal_length, capture_holes, cameras, capture_depths)
+                _save_reconstruction(scene_directory, images, settings, focal_length, capture_holes, cameras, capture_depths, capture_samples)
                 scene["lighting"] = {"preset": "off", "background": "#000000"}
                 with _JOBS_LOCK:
                     runtime._check_cancel(job)
