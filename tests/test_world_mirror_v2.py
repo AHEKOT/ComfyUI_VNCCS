@@ -116,6 +116,81 @@ def test_reconstruction_keeps_batch_and_native_outputs(monkeypatch):
     assert network.enable_gs and network.enable_pts and network.enable_norm
 
 
+def test_manual_cameras_place_matching_pixels_at_the_same_world_point(monkeypatch):
+    from nodes.cg_moge_multiview import triangulate_camera_tracks
+
+    monkeypatch.setattr(comfy, "model_management", SimpleNamespace(
+        load_models_gpu=lambda *_args, **_options: None,
+        throw_exception_if_processing_interrupted=lambda: None,
+    ), raising=False)
+    texture = torch.rand(63, 126, 3, generator=torch.Generator().manual_seed(42))
+    images = torch.stack([texture, texture.roll(-8, 1), texture.roll(6, 0)])
+    poses = torch.eye(4).repeat(3, 1, 1)
+    poses[1, 0, 3], poses[2, 1, 3] = 0.4, -0.3
+    k = torch.tensor([[80., 0., 63.], [0., 80., 31.5], [0., 0., 1.]]).repeat(3, 1, 1)
+    cameras = {"intrinsics": k.numpy(), "world_to_camera": torch.linalg.inv(poses).numpy()}
+    tracks = triangulate_camera_tracks(images, cameras, {}, lambda: None)
+
+    class Network(torch.nn.Module):
+        enable_gs = True
+
+        def forward(self, views, cond_flags):
+            _, count, _, height, width = views["img"].shape
+            depth = torch.tensor([2., 5., 8.]).view(1, count, 1, 1, 1).expand(1, count, height, width, 1)
+            means = torch.zeros(1, count * height * width, 3)
+            return {"depth": depth, "gs_depth": depth, "camera_poses": torch.eye(4).repeat(1, count, 1, 1),
+                    "camera_intrs": views["camera_intrs"], "splats": {"means": means, "scales": torch.ones_like(means)}}
+
+    model = SimpleNamespace(model=Network(), load_device=torch.device("cpu"))
+    ply, *_ = mirror._WorldMirrorV2Inference().run_inference(
+        model, images, target_size=252, camera_poses=poses, camera_intrinsics=k,
+        camera_depth_tracks=tracks, voxel_prune_splats=False,
+    )
+    ids = torch.tensor([50 * 252 + 100, 126 * 252 + 50 * 252 + 84, 2 * 126 * 252 + 62 * 252 + 100])
+    expected = torch.tensor([(100.5 - 126) / 160 * 4, (50.5 - 63) / 160 * 4, 4.])
+    torch.testing.assert_close(ply["splats"]["means"][0, ids], expected.expand(3, 3), atol=.006, rtol=0)
+    torch.testing.assert_close(ply["splats"]["scales"][0, ids, 0], torch.tensor([2., .8, .5]), atol=.002, rtol=0)
+
+
+@pytest.mark.parametrize("scene_scale", [.25, 7.])
+def test_camera_captures_fix_local_geometry_before_export(monkeypatch, scene_scale):
+    import numpy as np
+    monkeypatch.setattr(comfy, "model_management", SimpleNamespace(
+        load_models_gpu=lambda *_args, **_options: None,
+        throw_exception_if_processing_interrupted=lambda: None,
+    ), raising=False)
+    poses = torch.eye(4).repeat(2, 1, 1)
+    poses[1, 0, 3] = scene_scale
+    k = torch.tensor([[14., 0., 7.], [0., 14., 14.], [0., 0., 1.]]).repeat(2, 1, 1)
+    capture = np.full((28, 14), 4 * scene_scale, np.float32)
+    capture[6:18, 3:10] = 2 * scene_scale
+    capture[2:4] = 0
+
+    class Network(torch.nn.Module):
+        enable_gs = True
+
+        def forward(self, views, cond_flags):
+            assert cond_flags == [1, 1, 1]
+            assert views["depthmap"].shape == (1, 2, 252, 126)
+            assert views["depthmap"][0, 0, 81, 36] == 2 * scene_scale
+            assert views["depthmap"][0, 0, 18, 36] == 0
+            depth = torch.ones(1, 2, 252, 126, 1)
+            depth[:, :, 18:36] = 3.
+            means = torch.zeros(1, depth.numel(), 3)
+            return {"depth": depth, "gs_depth": depth, "camera_poses": poses[None],
+                    "camera_intrs": views["camera_intrs"], "splats": {"means": means, "scales": torch.ones_like(means)}}
+
+    model = SimpleNamespace(model=Network(), load_device=torch.device("cpu"))
+    ply, *_ = mirror._WorldMirrorV2Inference().run_inference(
+        model, torch.ones(2, 28, 14, 3), target_size=252, camera_poses=poses, camera_intrinsics=k,
+        capture_depths={0: capture, 1: capture}, voxel_prune_splats=False)
+    xyz = ply["splats"]["means"].reshape(2, 252, 126, 3)
+    torch.testing.assert_close(xyz[:, 81, 36, 2], torch.full((2,), 2 * scene_scale))
+    assert xyz[1, 81, 36, 0] - xyz[0, 81, 36, 0] == pytest.approx(scene_scale)
+    assert xyz[0, 18, 36, 2] == 12 * scene_scale
+    assert ply["splats"]["scales"].reshape_as(xyz)[0, 81, 36, 0] == 2 * scene_scale
+
+
 def test_compact_reconstruction_defaults_and_optional_upsampling(monkeypatch):
     node = mirror.VNCCS_WorldMirrorV2Reconstruction()
     optional = node.INPUT_TYPES()["optional"]

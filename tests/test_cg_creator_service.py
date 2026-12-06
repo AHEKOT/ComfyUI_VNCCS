@@ -339,6 +339,50 @@ def test_moge_fusion_keeps_one_surface_in_observed_overlap():
     assert (mesh.vertices[0, mesh.faces[0, -2:].flatten(), 0] > 0).all()
 
 
+@pytest.mark.parametrize("scale", [.1, 10.])
+def test_moge_visibility_uses_observed_background_and_preserves_occlusions(scale):
+    pytest.importorskip("torch")
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    multiview = load("nodes.cg_moge_multiview")
+    shape = (24, 60)
+    calibration = np.array([[40., 0., 30.], [0., 40., 12.], [0., 0., 1.]])
+    to_reference = np.eye(4)
+    to_reference[0, 3] = .6 * scale
+    reference = np.full(shape, 3 * scale, np.float32)
+    reference[:, 20:22] = 1.5 * scale
+    depth = np.full(shape, 3 * scale, np.float32)
+    holes = np.zeros(shape, bool)
+    holes[6:18, 12:15] = True
+    holes[10, [7, 30, 58]] = True
+    depth[holes] = 2 * scale
+    depth[10, 30] = 4 * scale
+    observed = np.where(holes, np.inf, 3 * scale)
+    raw = np.full((*shape, 3), .25, np.float32)
+    reference_image = raw.copy()
+    image = np.ones_like(raw)
+    bounds = multiview._reference_depth_range(reference)
+    keep, patch = multiview._repair_capture_visibility(
+        depth, image, holes, raw, observed, bounds, reference_image, calibration, calibration, to_reference)
+    assert not keep[6:18, 12:15].any()
+    # On a silhouette, behind a surface, and outside the original frame.
+    assert keep[10, [7, 30, 58]].all()
+    vertices, faces, _ = patch
+    np.testing.assert_allclose(vertices[faces, 2], 3 * scale)
+    np.testing.assert_allclose(image[12, 13], .25)
+    np.testing.assert_allclose(image[10, 7], 1.)
+
+    # The rear intersection at x=21 is hidden in the original. Without nearby
+    # rear observations it has neither foreground nor a fabricated replacement.
+    observed[:] = np.inf
+    holes[:] = False
+    holes[12, 13] = True
+    keep, patch = multiview._repair_capture_visibility(
+        depth, image, holes, raw, observed, bounds, reference_image, calibration, calibration, to_reference)
+    assert not keep[12, 13] and patch is None
+
+
 @pytest.mark.parametrize("turn_camera", [True, False])
 def test_shifted_views_render_and_save_the_same_camera_pose(monkeypatch, turn_camera):
     torch = pytest.importorskip("torch")
@@ -480,6 +524,10 @@ def test_moge_refine_views_publishes_model_without_diagnostics(
     retained = [index for index in range(view_count + 1) if index != 1 or not reject_first_view]
     assert len(depths) == len(images) == len(retained)
     assert set(merge.call_args.kwargs["capture_holes"]) == set(range(1, len(retained)))
+    for i, old in enumerate(retained[1:], 1):
+        rgb, z = merge.call_args.kwargs["capture_samples"][i]
+        assert round(float(rgb[0, 0, 0]) * 255) == seen[old - 1]
+        assert z[0, 0] == 6. and np.isinf(z[0, -1])
     height, width = images.shape[1:3]
     assert (width, height) == (448, 224)
     assert depths.shape[1:] == (height, width)
@@ -515,7 +563,9 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
     pose = np.eye(4)
     cameras = {"intrinsics": [[[100., 0., 64.], [0., 100., 32.], [0., 0., 1.]]] * len(batch),
                "world_to_camera": [pose.tolist()] * len(batch), "depth_scales": [1.] * len(batch)}
-    known_views = (np.array(cameras["intrinsics"][0]), np.repeat(pose[None], len(batch), axis=0), None, None)
+    depth = torch.full(batch.shape[1:3], 3.)
+    captures = [(frame[None], np.zeros(depth.shape, bool), depth.numpy()) for frame in batch[1:]]
+    known_views = (np.array(cameras["intrinsics"][0]), np.repeat(pose[None], len(batch), axis=0), depth, captures)
     monkeypatch.setattr(service, "_generate_refined_moge_views", mock.Mock(return_value=(batch, 100., {}, known_views)))
     inferred = []
 
@@ -528,7 +578,13 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
 
     worldmirror_batches = []
 
-    def reconstruct_worldmirror(job, images, scene, folder, _settings, saved_cameras):
+    def reconstruct_worldmirror(job, images, scene, folder, _settings, saved_cameras, capture_holes, capture_depths):
+        if camera_source == "camera_inputs":
+            assert set(capture_depths) == set(range(len(batch)))
+            for measured in capture_depths.values():
+                np.testing.assert_array_equal(measured, depth.numpy())
+        else:
+            assert not capture_depths
         reconstruct(job, images, scene, folder)
         worldmirror_batches.append(saved_cameras)
         return saved_cameras if saved_cameras is not None else {
@@ -555,7 +611,8 @@ def test_expansion_keeps_references_and_geometry_private_until_save(workspace, m
             inferred.append(images)
             return {"depth": torch.ones(images.shape[:3])}
 
-        def fuse(depth, images, calibration, _call_node, _check_cancel, *, capture_holes=None):
+        def fuse(depth, images, calibration, _call_node, _check_cancel, *, capture_holes=None, capture_samples=None):
+            assert capture_samples is None
             assert depth.shape == images.shape[:3]
             expected = [1.] * len(images) if camera_source == "colmap" else [1.] * 5 + [2.]
             assert calibration["depth_scales"] == expected
@@ -988,7 +1045,16 @@ def test_worldmirror_model_job_saves_native_splats_and_cameras(workspace, monkey
     poses[:, 0, 3] += torch.arange(len(batch))
     world_to_camera = torch.linalg.inv(poses).numpy()
     calibration = np.diag([32., 32., 1.])
-    refine = mock.Mock(return_value=(batch, 100., {}, (calibration, world_to_camera, None, None)))
+    depth = torch.full(batch.shape[1:3], 7.)
+    redraw = np.zeros(depth.shape, bool)
+    redraw[10:15, 10:15] = True
+    raw = torch.zeros_like(batch[:1])
+    raw[0, redraw] = 1
+    raw[0, 35, 35] = .03
+    holes = np.zeros_like(redraw)
+    holes[:, :4] = True
+    captures = [(raw, holes, depth.numpy()) for frame in batch[1:]]
+    refine = mock.Mock(return_value=(batch, 100., {}, (calibration, world_to_camera, depth, captures)))
     monkeypatch.setattr(service, "_generate_refined_moge_views", refine)
     splats = {"means": torch.tensor([[[2., 2., 3.]]]), "sh": torch.tensor([[[[.2, .3, .4]]]]),
               "opacities": torch.tensor([[.75]]), "scales": torch.tensor([[[.125, .25, .5]]]),
@@ -1014,6 +1080,12 @@ def test_worldmirror_model_job_saves_native_splats_and_cameras(workspace, monkey
     assert refine.call_args.args[2]["resolution_mp"] == 1.5
     assert refine.call_args.args[2]["generation"]["cache_device"] == "off"
     if camera_source == "camera_inputs":
+        measured = options.pop("capture_depths")
+        np.testing.assert_array_equal(measured[0], depth.numpy())
+        for view in range(1, len(batch)):
+            assert np.all(measured[view][redraw | holes] == 0)
+            assert measured[view][35, 35] == 7
+            torch.testing.assert_close(batch[view, 35, 35], raw[0, 35, 35])
         torch.testing.assert_close(options.pop("camera_poses"), poses)
         torch.testing.assert_close(options.pop("camera_intrinsics"),
                                    torch.tensor(calibration, dtype=torch.float32).repeat(len(batch), 1, 1))
@@ -1024,6 +1096,10 @@ def test_worldmirror_model_job_saves_native_splats_and_cameras(workspace, monkey
     model_id = saved["models"][0]["model_id"]
     assert saved["models"][0]["settings"] == {"provider": "worldmirror"}
     directory = library._model_directory(library.root() / saved["name"], model_id, saved)
+    preview = directory / "reconstruction"
+    assert (preview / "camera-candidates.jpg").is_file()
+    assert json.loads((preview / "camera-candidates.json").read_bytes())["candidates_checked"] == 48
+    assert len(list(preview.glob("[0-9]*.png"))) == len(batch)
     cameras = json.loads((directory / "reconstruction" / "settings.json").read_text())["cameras"]
     np.testing.assert_allclose(cameras["world_to_camera"], world_to_camera)
     assert cameras["intrinsics"] == [calibration.tolist()] * len(batch)

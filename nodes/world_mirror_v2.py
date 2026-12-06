@@ -5,6 +5,7 @@ Copyright (c) 2025 MiuProject. Distributed under the MIT license in ../LICENSE.
 """
 
 import json
+import math
 from pathlib import Path
 
 import cv2
@@ -647,8 +648,13 @@ def _scale_splat_scales(splats, scale):
     if not isinstance(splats, dict) or "scales" not in splats:
         return splats
     out = dict(splats)
-    scale_value = float(abs(scale))
-    out["scales"] = _map_splat_value(out["scales"], lambda x: x * scale_value)
+    def scale_sizes(sizes):
+        if not torch.is_tensor(scale) or scale.numel() == 1:
+            return sizes * float(scale)
+        groups = sizes.reshape(scale.numel(), -1, 3)
+        return (groups * scale.to(sizes)[:, None, None]).reshape_as(sizes)
+
+    out["scales"] = _map_splat_value(out["scales"], scale_sizes)
     return out
 
 
@@ -727,16 +733,43 @@ def _auto_stabilize_missing_input_cameras(predictions, mode, image_hw):
     return stable_poses, stable_intrs, info
 
 
-def _project_predictions_from_input_cameras(predictions, input_camera_poses, input_camera_intrinsics, scale_value):
+def _project_predictions_from_input_cameras(predictions, input_camera_poses, input_camera_intrinsics, scale_value,
+                                           *, capture_pixel_centers=False, measured_depth=None):
     projected = dict(predictions)
     depth_device = projected["depth"].device if isinstance(projected.get("depth"), torch.Tensor) else torch.device("cpu")
     depth_points = None
+    projection_k = input_camera_intrinsics
+    if capture_pixel_centers:
+        # MoGe's capture K projects the first pixel center to (0.5, 0.5).
+        # WorldMirror backprojects using integer pixel indices.
+        projection_k = input_camera_intrinsics.clone()
+        projection_k[:, :2, 2] -= 0.5
+
+    def scale_depth(depth):
+        if not torch.is_tensor(scale_value) or scale_value.numel() == 1:
+            scaled = depth * float(scale_value)
+        else:
+            maps = _depth_maps_s_h_w(depth)
+            scaled = (maps * scale_value.to(maps)[:, None, None]).reshape_as(depth)
+        if measured_depth is None:
+            return scaled
+        captured = measured_depth.to(device=depth.device).reshape_as(depth)
+        return torch.where(captured > 0, captured, scaled)
+
+    def size_scale(depth_key):
+        if measured_depth is None:
+            return scale_value
+        original = _depth_maps_s_h_w(predictions[depth_key]).float()
+        fitted = _depth_maps_s_h_w(projected[depth_key])
+        fallback = torch.as_tensor(scale_value, device=original.device).reshape(-1, 1, 1)
+        ratio = torch.where(torch.isfinite(original) & (original > 0), fitted / original, fallback)
+        return ratio.flatten()
 
     if isinstance(projected.get("depth"), torch.Tensor):
-        projected["depth"] = projected["depth"] * float(scale_value)
+        projected["depth"] = scale_depth(projected["depth"])
         depth_maps = _depth_maps_s_h_w(projected["depth"])
         if depth_maps is not None:
-            pts = _backproject_depth_from_input_cameras(depth_maps, input_camera_poses, input_camera_intrinsics)
+            pts = _backproject_depth_from_input_cameras(depth_maps, input_camera_poses, projection_k)
             if pts is not None:
                 depth_points = pts
                 projected["pts3d"] = pts.unsqueeze(0).to(
@@ -745,13 +778,13 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
                 )
 
     if isinstance(projected.get("gs_depth"), torch.Tensor):
-        projected["gs_depth"] = projected["gs_depth"] * float(scale_value)
+        projected["gs_depth"] = scale_depth(projected["gs_depth"])
         gs_depth_maps = _depth_maps_s_h_w(projected["gs_depth"])
         if gs_depth_maps is not None and isinstance(projected.get("splats"), dict):
-            gs_pts = _backproject_depth_from_input_cameras(gs_depth_maps, input_camera_poses, input_camera_intrinsics)
+            gs_pts = _backproject_depth_from_input_cameras(gs_depth_maps, input_camera_poses, projection_k)
             if gs_pts is not None:
                 projected["splats"] = _replace_splat_means_from_points(projected["splats"], gs_pts)
-                projected["splats"] = _scale_splat_scales(projected["splats"], scale_value)
+                projected["splats"] = _scale_splat_scales(projected["splats"], size_scale("gs_depth"))
                 print(
                     "[V2] Input-camera projection: replaced splat means from gs_depth "
                     f"({int(gs_pts.reshape(-1, 3).shape[0])} points)."
@@ -761,7 +794,7 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
         depth_count = int(depth_points.reshape(-1, 3).shape[0])
         if splat_count == depth_count:
             projected["splats"] = _replace_splat_means_from_points(projected["splats"], depth_points)
-            projected["splats"] = _scale_splat_scales(projected["splats"], scale_value)
+            projected["splats"] = _scale_splat_scales(projected["splats"], size_scale("depth"))
             print(
                 "[V2] Input-camera projection: gs_depth missing; replaced splat means "
                 f"from regular depth grid ({depth_count} points)."
@@ -785,11 +818,48 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
     return projected
 
 
+def _camera_track_scales(depth, tracks, measured_depth=None):
+    """Fit unknown depths to capture units from measured Z or triangulated observations."""
+    maps = _depth_maps_s_h_w(depth)
+    if maps is None or (tracks is not None and len(tracks) != len(maps)):
+        raise ValueError("Camera depth tracks must match the WorldMirror depth frames")
+    height, width = maps.shape[1:]
+    scales = np.full(len(maps), np.nan)
+    for i in range(len(maps)):
+        if measured_depth is not None:
+            step = max(1, math.ceil(math.sqrt(height * width / 8192)))
+            captured = measured_depth[i, ::step, ::step].to(maps.device)
+            predicted = maps[i, ::step, ::step].float()
+            valid = (captured > 0) & (predicted > 0) & torch.isfinite(predicted)
+            if valid.sum().item() >= 8:
+                scales[i] = (captured[valid] / predicted[valid]).median().item()
+                continue
+        observations = tracks[i] if tracks is not None else ()
+        if len(observations) < 8:
+            continue
+        pixels = (observations[:, :2] * [width, height]).astype(np.intp)
+        indices = torch.as_tensor(pixels, device=maps.device)
+        samples = maps[i, indices[:, 1], indices[:, 0]].detach().float().cpu().numpy()
+        valid = np.isfinite(samples) & (samples > 0)
+        ratios = observations[valid, 2] / samples[valid]
+        if len(ratios) >= 8:
+            median = np.median(ratios)
+            agree = ratios[np.abs(ratios - median) <= 0.15 * median]
+            if len(agree) >= max(8, len(ratios) / 2):
+                scales[i] = np.median(agree)
+    supported = np.isfinite(scales)
+    if not supported.any():
+        return None
+    scales[~supported] = np.median(scales[supported])
+    return torch.from_numpy(scales).float()
+
+
 def _reproject_predictions_from_input_cameras_with_icp_scale(
     predictions,
     input_camera_poses,
     input_camera_intrinsics,
     image_hw,
+    measured_depth=None,
 ):
     if _camera_positions_degenerate(input_camera_poses):
         print(
@@ -801,7 +871,7 @@ def _reproject_predictions_from_input_cameras_with_icp_scale(
             predictions,
             input_camera_poses,
             input_camera_intrinsics,
-            scale_value=1.0,
+            scale_value=1.0, capture_pixel_centers=measured_depth is not None, measured_depth=measured_depth,
         )
         return projected, {
             "scale": torch.tensor(1.0, dtype=torch.float32),
@@ -824,6 +894,10 @@ def _reproject_predictions_from_input_cameras_with_icp_scale(
     transform = _icp_similarity(pred_cloud, input_cloud)
     if transform is None:
         print("[V2] Input-camera ICP depth-scale projection skipped: insufficient or degenerate camera pose point sets.")
+        if measured_depth is not None:
+            return _project_predictions_from_input_cameras(
+                predictions, input_camera_poses, input_camera_intrinsics, 1.,
+                capture_pixel_centers=True, measured_depth=measured_depth), None
         return predictions, None
 
     scale_value = float(abs(transform["scale"].item()))
@@ -831,7 +905,7 @@ def _reproject_predictions_from_input_cameras_with_icp_scale(
         predictions,
         input_camera_poses,
         input_camera_intrinsics,
-        scale_value=scale_value,
+        scale_value=scale_value, capture_pixel_centers=measured_depth is not None, measured_depth=measured_depth,
     )
 
     print(
@@ -1321,6 +1395,8 @@ class _WorldMirrorV2Inference:
         camera_intrinsics   = None,
         camera_poses        = None,
         depth_prior         = None,
+        camera_depth_tracks = None,
+        capture_depths       = None,
     ):
 
         from comfy import model_management
@@ -1350,6 +1426,7 @@ class _WorldMirrorV2Inference:
         if normalize_camera_poses_to_first:
             camera_poses = _normalize_camera_poses_to_first(camera_poses)
         tensor_list = []
+        capture_maps = []
         adjusted_intrinsics = camera_intrinsics.clone().float() if isinstance(camera_intrinsics, torch.Tensor) else None
 
         for i in range(B):
@@ -1379,6 +1456,18 @@ class _WorldMirrorV2Inference:
                 if adjusted_intrinsics is not None:
                     adjusted_intrinsics[i, 0, 2] -= crop
 
+            if capture_depths:
+                cap = capture_depths.get(i)
+                if cap is None:
+                    aligned = torch.zeros(t.shape[-2:], dtype=torch.float32)
+                else:
+                    if cap.shape != (orig_h, orig_w):
+                        raise ValueError("Capture depth must match its source image")
+                    # Nearest sampling preserves holes and avoids mixing foreground and background Z.
+                    resized = Image.fromarray(cap).resize((new_w, new_h), Image.Resampling.NEAREST)
+                    top, left = (new_h - t.shape[-2]) // 2, (new_w - t.shape[-1]) // 2
+                    aligned = torch.from_numpy(np.array(resized))[top:top + t.shape[-2], left:left + t.shape[-1]]
+                capture_maps.append(aligned)
             tensor_list.append(t)
 
         imgs_tensor = torch.stack(tensor_list).unsqueeze(0).to(exec_dev)  # [1,S,3,H,W]
@@ -1401,7 +1490,11 @@ class _WorldMirrorV2Inference:
             views["camera_intrs"] = camera_intrinsics.unsqueeze(0).to(exec_dev)
         if use_intrinsics_prior and camera_intrinsics is not None:
             cond_flags[2] = 1
-        if depth_prior is not None:
+        measured_depth = torch.stack(capture_maps) if capture_maps and use_input_camera_source else None
+        if measured_depth is not None:
+            views["depthmap"] = measured_depth.unsqueeze(0).to(exec_dev)
+            cond_flags[1] = 1
+        elif depth_prior is not None:
             depth_tensor = _resize_depth_prior(depth_prior, target_size, B).to(exec_dev)
             views["depthmap"] = depth_tensor
             cond_flags[1] = 1
@@ -1478,12 +1571,16 @@ class _WorldMirrorV2Inference:
 
         input_camera_icp = None
         if use_input_camera_source:
-            predictions, input_camera_icp = _reproject_predictions_from_input_cameras_with_icp_scale(
-                predictions,
-                camera_poses,
-                camera_intrinsics,
-                image_hw=(H, W),
-            )
+            scales = (_camera_track_scales(predictions.get("gs_depth", predictions["depth"]),
+                                          camera_depth_tracks, measured_depth)
+                      if camera_depth_tracks is not None or measured_depth is not None else None)
+            if scales is not None:
+                predictions = _project_predictions_from_input_cameras(
+                    predictions, camera_poses, camera_intrinsics, scales, capture_pixel_centers=True,
+                    measured_depth=measured_depth)
+            else:
+                predictions, input_camera_icp = _reproject_predictions_from_input_cameras_with_icp_scale(
+                    predictions, camera_poses, camera_intrinsics, image_hw=(H, W), measured_depth=measured_depth)
 
         sky_mask = _compute_sky_mask_from_model(predictions, H, W, S) if apply_sky_mask else None
         pts_mask, gs_mask = _compute_filter_masks(
@@ -1717,7 +1814,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
         splat_upsample_voxel_prune=True, splat_upsample_voxel_size=0.0015,
         splat_upsample_max_points=_MAX_SPLATS, splat_upsample_cap_far_bias=1.75,
         splat_camera_source="predicted", camera_intrinsics=None, camera_poses=None, depth_prior=None,
-        splat_max_points=None,
+        splat_max_points=None, camera_depth_tracks=None, capture_depths=None,
     ):
         max_points = _MAX_SPLATS if splat_max_points is None else max(1, int(splat_max_points))
         output = super().run_inference(
@@ -1725,7 +1822,8 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
             head_compute_mode="depth+gs", transformer_mlp_chunk_size=32768,
             apply_sky_mask=apply_sky_mask, filter_splats=apply_sky_mask, debug_log=debug_log,
             splat_camera_source=splat_camera_source, camera_poses=camera_poses,
-            camera_intrinsics=camera_intrinsics, depth_prior=depth_prior,
+            camera_intrinsics=camera_intrinsics, depth_prior=depth_prior, camera_depth_tracks=camera_depth_tracks,
+            capture_depths=capture_depths,
         )
         if enable_splat_upsample:
             count = images.shape[0]

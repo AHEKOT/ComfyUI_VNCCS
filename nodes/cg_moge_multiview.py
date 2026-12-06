@@ -283,6 +283,60 @@ def depth_transform(depth, tracks):
     return scale, 0.
 
 
+def triangulate_camera_tracks(images, cameras, capture_holes, check_cancel):
+    """Measure depth in the supplied cameras' units from matching image features."""
+    import cv2
+
+    height, width = images.shape[1:3]
+    scale = min(1., 1600 / max(width, height))
+    size = (round(width * scale), round(height * scale))
+    k = np.asarray(cameras["intrinsics"]) * np.array([size[0] / width, size[1] / height, 1.])[:, None]
+    poses = np.asarray(cameras["world_to_camera"])
+    projections = k @ poses[:, :3]
+    centers = np.linalg.inv(poses)[:, :3, 3]
+    sift = cv2.SIFT_create(nfeatures=4000)
+    matcher = cv2.BFMatcher()
+    tracks = [[] for _ in images]
+    for i, image in enumerate(images):
+        check_cancel()
+        gray = cv2.cvtColor(image.detach().cpu().float().numpy(), cv2.COLOR_RGB2GRAY)
+        gray = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+        holes = capture_holes.get(i)
+        mask = None if holes is None else cv2.resize((~holes).astype(np.uint8), size, interpolation=cv2.INTER_NEAREST)
+        keys, desc = sift.detectAndCompute((gray * 255).round().astype(np.uint8), mask)
+        pixels = np.array([key.pt for key in keys]) + 0.5  # Capture K uses pixel-edge coordinates.
+        if i == 0:
+            source, source_desc = pixels, desc
+            continue
+        if source_desc is None or desc is None or min(len(desc), len(source_desc)) < 2:
+            continue
+        reverse = {m.queryIdx: m.trainIdx for m, n in matcher.knnMatch(desc, source_desc, k=2)
+                   if m.distance < 0.75 * n.distance}
+        pairs = [(m.queryIdx, m.trainIdx) for m, n in matcher.knnMatch(source_desc, desc, k=2)
+                 if m.distance < 0.75 * n.distance and reverse.get(m.trainIdx) == m.queryIdx]
+        if len(pairs) < 8:
+            continue
+        a, b = np.asarray(pairs).T
+        uv0, uv1 = source[a], pixels[b]
+        homogeneous = cv2.triangulatePoints(projections[0], projections[i], uv0.T, uv1.T).T
+        finite = np.abs(homogeneous[:, 3]) > 1e-10
+        world = homogeneous[finite, :3] / homogeneous[finite, 3:]
+        # Nearly parallel rays cannot measure scale reliably.
+        ray0, ray1 = world - centers[0], world - centers[i]
+        cross = np.linalg.norm(np.cross(ray0, ray1), axis=1)
+        valid = cross > math.sin(math.radians(2)) * np.linalg.norm(ray0, axis=1) * np.linalg.norm(ray1, axis=1)
+        observations = []
+        for index, uv in ((0, uv0[finite]), (i, uv1[finite])):
+            projected = world @ projections[index, :, :3].T + projections[index, :, 3]
+            z = projected[:, 2]
+            residual = projected[:, :2] - uv * z[:, None]
+            valid &= (z > 0) & (np.linalg.norm(residual, axis=1) <= 1.5 * z)
+            observations.append(np.column_stack((uv / size, z)))
+        tracks[0].append(observations[0][valid])
+        tracks[i].append(observations[1][valid])
+    return [np.concatenate(parts) if parts else np.empty((0, 3)) for parts in tracks]
+
+
 def capture_depth_tracks(raw_rgb, generated, existing, anchors):
     import cv2
 
@@ -385,14 +439,38 @@ def align_expansion_depth(path, camera, raw, refined, depth, focal, check_cancel
     return pose, scale, offset
 
 
-def depth_interior(depth):
+def _reference_depth_range(depth):
     import cv2
 
-    valid = np.isfinite(depth) & (depth > 0)
-    finite = np.where(valid, depth, 0).astype(np.float32)
+    finite = np.where(np.isfinite(depth) & (depth > 0), depth, 0).astype(np.float32)
     kernel = np.ones((3, 3), dtype=np.uint8)
-    near, far = cv2.erode(finite, kernel), cv2.dilate(finite, kernel)
-    return valid & (near > 0) & (far - near <= 0.04 * finite)
+    return cv2.erode(finite, kernel), cv2.dilate(finite, kernel)
+
+
+def depth_interior(depth):
+    near, far = _reference_depth_range(depth)
+    return (near > 0) & (far - near <= 0.04 * depth)
+
+
+def anchor_camera_captures(images, source_depth, captures):
+    """Pair each trusted depth with the actual pixel rendered at that depth."""
+    import cv2
+    import torch
+
+    if len(captures) + 1 != len(images) or source_depth.shape != images.shape[1:3]:
+        raise ValueError("Capture depths must match the reconstruction frames")
+    source = source_depth.detach().cpu().numpy()
+    depths = {0: np.where(np.isfinite(source) & (source > 0), source, 0).astype(np.float32)}
+    for i, (raw, holes, depth) in enumerate(captures, 1):
+        if raw.shape != images[i:i + 1].shape or depth.shape != source.shape or holes.shape != source.shape:
+            raise ValueError("Capture colors, depths and masks must share the calibrated grid")
+        difference = (raw[0] - images[i]).abs().mean(dim=-1).numpy()
+        # A redrawn edge can move inside a locally similar patch. Require agreement at both scales.
+        agrees = (difference <= 32 / 255) & (cv2.blur(difference, (5, 5)) <= 32 / 255)
+        known = ~holes & np.isfinite(depth) & (depth > 0) & agrees
+        depths[i] = np.where(known, depth, 0).astype(np.float32)
+        images[i] = torch.where(torch.from_numpy(known)[..., None], raw[0], images[i])
+    return depths
 
 
 def composite_capture(raw, generated, depth):
@@ -577,7 +655,116 @@ def _restore_reference_coverage(surfaces, shape, calibration, check_cancel, *,
             dropped &= ~boundary[faces].any(dim=1)
 
 
-def fuse_moge_views(depth, images, cameras, call_node, check_cancel, *, capture_holes=None):
+def _repair_capture_visibility(depth, image, holes, raw, observed, depth_range, reference_image,
+                               calibration, reference_calibration, to_reference):
+    """Remove invented foreground in known empty space and interpolate supported background."""
+    y, x = np.nonzero(holes & np.isfinite(depth) & (depth > 0))
+    rays = np.column_stack(((x + .5 - calibration[0, 2]) / calibration[0, 0],
+                            (y + .5 - calibration[1, 2]) / calibration[1, 1], np.ones(len(x))))
+    ray_z = rays @ to_reference[2, :3]
+    ids, v, u, z = _project_pixels(rays * depth[y, x, None], to_reference, depth.shape, reference_calibration)
+    near, far = (limit[v, u] for limit in depth_range)
+    # Allow both the local depth variation and the typical alignment error of this particular view.
+    measured, predicted = observed[::8, ::8], depth[::8, ::8]
+    overlap = np.isfinite(measured) & (measured > 0) & np.isfinite(predicted) & (predicted > 0)
+    uncertainty = np.median(np.abs(predicted[overlap] / measured[overlap] - 1)) if overlap.any() else 0.
+    uncertainty = max(uncertainty, 2 / min(reference_calibration[0, 0], reference_calibration[1, 1]))
+    margin = np.maximum(near * uncertainty, far - near)
+    conflict = (z < near - margin) & (ray_z[ids] > 0)
+    if not conflict.any():
+        return holes, None
+    ids = ids[conflict]
+    x, y = x[ids], y[ids]
+    target = (near[conflict] - to_reference[2, 3]) / ray_z[ids]
+    tolerance = margin[conflict] / ray_z[ids]
+    eligible = holes.copy()
+    eligible[y, x] = False
+
+    # Bridge a narrow disocclusion only when opposite capture pixels saw the rear surface.
+    # Interpolate inverse depth (linear on a projected plane) and its original captured color.
+    height, width = holes.shape
+    radius = min(32, max(2, round(min(calibration[0, 0], calibration[1, 1]) * math.tan(math.radians(2)))))
+    best = np.full(len(x), np.inf)
+    background = np.zeros(len(x), dtype=np.float32)
+    for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+        sides = []
+        for sign in (-1, 1):
+            distance = np.zeros(len(x), dtype=np.intp)
+            for step in range(1, radius + 1):
+                sx, sy = x + sign * dx * step, y + sign * dy * step
+                inside = (sx >= 0) & (sx < width) & (sy >= 0) & (sy < height) & (distance == 0)
+                k = np.flatnonzero(inside)
+                sample = observed[sy[k], sx[k]]
+                ok = ~holes[sy[k], sx[k]] & (np.abs(sample - target[k]) <= tolerance[k]) & (sample > 0)
+                distance[k[ok]] = step
+            sides.append(distance)
+        left, right = sides
+        span = (left + right) * math.hypot(dx, dy)
+        k = np.flatnonzero((left > 0) & (right > 0) & (span < best))
+        if len(k):
+            best[k] = span[k]
+            a = y[k] - dy * left[k], x[k] - dx * left[k]
+            b = y[k] + dy * right[k], x[k] + dx * right[k]
+            t = left[k] / (left[k] + right[k])
+            background[k] = 1 / ((1 - t) / observed[a] + t / observed[b])
+            image[y[k], x[k]] = raw[a] * (1 - t[:, None]) + raw[b] * t[:, None]
+    # A rear point can also be directly visible in the original image, particularly
+    # at gaps left by capture meshing. Sample it only if the changed ray still hits that surface.
+    pending = np.flatnonzero(background == 0)
+    match, v, u, z = _project_pixels(rays[ids[pending]] * target[pending, None], to_reference,
+                                     holes.shape, reference_calibration)
+    near, far = (limit[v, u] for limit in depth_range)
+    bound = margin[conflict][pending[match]]
+    hit = (near > 0) & (np.abs(z - near) <= bound) & (np.abs(z - far) <= bound)
+    k = pending[match[hit]]
+    background[k] = target[k] + (far[hit] - z[hit]) / ray_z[ids[k]]
+    image[y[k], x[k]] = reference_image[v[hit], u[hit]]
+    filled = background > 0
+    if not filled.any():
+        return eligible, None
+    patch = _capture_background_mesh(y[filled], x[filled], background[filled], holes, observed,
+                                     calibration, reference_calibration, to_reference, depth_range, uncertainty)
+    return eligible, patch
+
+
+def _capture_background_mesh(y, x, depth, holes, observed, calibration, reference_calibration,
+                             to_reference, depth_range, uncertainty):
+    import cv2
+    import torch
+
+    # A separate rear layer can extend under the silhouette. Stitching the two depths
+    # into a single grid instead cuts a slit wherever the mesh rejects a steep triangle.
+    height, width = holes.shape
+    missing = np.ones(holes.shape, dtype=np.uint8)
+    missing[y, x] = 0
+    distance, labels = cv2.distanceTransformWithLabels(missing, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    py, px = np.nonzero(distance <= 2)
+    index = np.empty(len(depth) + 1, dtype=np.intp)
+    index[labels[y, x]] = np.arange(len(depth))
+    sample = index[labels[py, px]]
+    z = depth[sample]
+    rays = np.column_stack(((px + .5 - calibration[0, 2]) / calibration[0, 0],
+                            (py + .5 - calibration[1, 2]) / calibration[1, 1], np.ones(len(px))))
+    vertices = (rays * z[:, None]).astype(np.float32)
+    ids, v, u, projected = _project_pixels(vertices, to_reference, holes.shape, reference_calibration)
+    near, far = (limit[v, u] for limit in depth_range)
+    keep = holes[py, px] | (z >= observed[py, px])
+    keep[ids] &= projected >= near - np.maximum(near * uncertainty, far - near)
+    grid = np.full(holes.shape, -1, dtype=np.int32)
+    grid[py[keep], px[keep]] = np.flatnonzero(keep)
+    a, b, c, d = grid[:-1, :-1], grid[:-1, 1:], grid[1:, 1:], grid[1:, :-1]
+    quads = (a >= 0) & (b >= 0) & (c >= 0) & (d >= 0)
+    a, b, c, d = (corner[quads] for corner in (a, b, c, d))
+    faces = np.concatenate((np.column_stack((a, c, b)), np.column_stack((a, d, c))))
+    corners = z[faces]
+    faces = faces[np.ptp(corners, axis=1) <= .04 * corners.min(axis=1)]
+    if not len(faces):
+        return None
+    uv = np.column_stack((x[sample] / max(1, width - 1), y[sample] / max(1, height - 1)))
+    return torch.from_numpy(vertices), torch.from_numpy(faces).long(), torch.from_numpy(uv.astype(np.float32))
+
+
+def fuse_moge_views(depth, images, cameras, call_node, check_cancel, *, capture_holes=None, capture_samples=None):
     calibration = np.asarray(cameras["intrinsics"], dtype=np.float64)
     poses = np.asarray(cameras["world_to_camera"], dtype=np.float64)
     scales = np.asarray(cameras["depth_scales"], dtype=np.float32)
@@ -592,15 +779,37 @@ def fuse_moge_views(depth, images, cameras, call_node, check_cancel, *, capture_
     if capture_holes is not None and (set(capture_holes) != set(range(1, count))
             or any(mask.shape != tuple(depth.shape[1:]) or mask.dtype != np.bool_ for mask in capture_holes.values())):
         raise ValueError("Capture masks do not match the reconstruction frames")
+    if capture_samples is not None and (capture_samples.keys() != (capture_holes or {}).keys()
+            or any(rgb.shape != tuple(images.shape[1:]) or z.shape != tuple(depth.shape[1:])
+                   for rgb, z in capture_samples.values())):
+        raise ValueError("Capture samples do not match the reconstruction frames")
     import torch
 
     valid = torch.isfinite(depth) & (depth > 0)
     aligned = depth * torch.as_tensor(scales)[:, None, None] + torch.as_tensor(offsets)[:, None, None]
+    backgrounds = {}
+    if capture_samples:
+        images = images.clone()
+        capture_holes = capture_holes.copy()
+        depth_range = _reference_depth_range(aligned[0].masked_fill(~valid[0], 0).numpy())
+        # Outside the outer ring of mesh vertices the original depth map provides
+        # no triangle behind a projected sample, especially for decimated grids.
+        near = depth_range[0]
+        stride = max(1, math.ceil(max(near.shape) / 2048))
+        near[:stride] = near[-stride:] = 0
+        near[:, :stride] = near[:, -stride:] = 0
+        for index, (raw, observed) in capture_samples.items():
+            check_cancel()
+            capture_holes[index], backgrounds[index] = _repair_capture_visibility(
+                aligned[index].numpy(), images[index].numpy(), capture_holes[index] & valid[index].numpy(),
+                raw, observed, depth_range, images[0].numpy(), calibration[index], calibration[0],
+                poses[0] @ np.linalg.inv(poses[index]))
     return _mesh_moge_surfaces(aligned.masked_fill(~valid, torch.inf), images, calibration, poses, call_node,
-                               check_cancel, capture_holes=capture_holes)
+                               check_cancel, capture_holes=capture_holes, backgrounds=backgrounds)
 
 
-def _mesh_moge_surfaces(depth, images, calibrations, poses, call_node, check_cancel, *, capture_holes=None):
+def _mesh_moge_surfaces(depth, images, calibrations, poses, call_node, check_cancel, *, capture_holes=None,
+                        backgrounds=None):
     import cv2
     import torch
 
@@ -656,7 +865,14 @@ def _mesh_moge_surfaces(depth, images, calibrations, poses, call_node, check_can
             covered = _overlap_faces(np.asarray(verts), triangles.numpy(), index, depth_maps, calibrations, poses,
                                      camera_to_world, qualities, interiors)
         transform = torch.from_numpy(poses[0] @ camera_to_world[index]).float()
-        surfaces.append((verts @ transform[:3, :3].T + transform[:3, 3], triangles, torch.from_numpy(covered), mesh.uvs[0]))
+        uv = mesh.uvs[0]
+        background = backgrounds.get(index) if backgrounds else None
+        if background is not None:
+            patch, faces_bg, uv_bg = background
+            triangles = torch.cat((triangles, faces_bg + len(verts)))
+            verts, uv = torch.cat((verts, patch)), torch.cat((uv, uv_bg))
+            covered = np.pad(covered, (0, len(faces_bg)))
+        surfaces.append((verts @ transform[:3, :3].T + transform[:3, 3], triangles, torch.from_numpy(covered), uv))
 
     if any(dropped.any() for _, _, dropped, _ in surfaces):
         _restore_reference_coverage(surfaces, (height, width), calibrations[0], check_cancel)
