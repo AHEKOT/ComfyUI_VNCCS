@@ -22,7 +22,7 @@ export async function verifyCharacters(page, { shot, settle, geometry, scenarios
     await settle(); await shot("after-character");
     assert.deepEqual(await page.evaluate(() => [...widget.node.size]), nodeSize, "Opening character editing preserves the node size");
     const withCharacter = await geometry();
-    assert.equal(await page.locator(".bg-camera-toolbar button").count(), 3, "Only Add Character joins the existing two buttons");
+    assert.equal(await page.locator(".bg-camera-toolbar button").count(), 2, "Camera toolbar contains the character and recenter buttons");
     assert.equal(await page.locator(".bg-viewport-panel select,.bg-character-toolbar").count(), 0, "Character editing adds no extra panel or selectors");
     for (const panel of ["viewport", "frame"]) for (const key of ["x", "y", "width", "height"])
         assert.ok(Math.abs(before[panel][key] - withCharacter[panel][key]) <= 1, `Character controls preserve ${panel} ${key}`);
@@ -39,7 +39,7 @@ export async function verifyCharacters(page, { shot, settle, geometry, scenarios
         serialized: JSON.parse(widget.node.widgets[0].value).characters[widget.state.model_id] }));
     assert.notDeepEqual(during.pose, initial.pose, "IK changes the pose while the pointer is still down");
     assert.deepEqual(during.camera, initial.camera, "Joint drag does not turn the scene camera");
-    assert.deepEqual(during.serialized, during.pose, "The newest drag state is serialized immediately");
+    assert.deepEqual(during.serialized, JSON.parse(JSON.stringify(during.pose)), "The newest drag state is serialized immediately");
     await page.mouse.up(); await settle(); await shot("after-character-pose");
     const posed = await page.evaluate(() => widget.characters.snapshot());
     await page.evaluate(() => widget.history.undo());
@@ -131,7 +131,7 @@ export async function verifyCharacters(page, { shot, settle, geometry, scenarios
             assert.notDeepEqual(moved.scene[0].pose.modelRotation, beforeTransform.scene[0].pose.modelRotation);
             assert.deepEqual(moved.scene[0].pose.bones, beforeTransform.scene[0].pose.bones);
             assert.deepEqual(moved.scene[0].position, beforeTransform.scene[0].position);
-            assert.deepEqual(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).characters[widget.state.model_id]), moved.scene);
+            assert.deepEqual(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).characters[widget.state.model_id]), JSON.parse(JSON.stringify(moved.scene)));
             await shot("after-character-rotate");
         }
         await page.mouse.up();

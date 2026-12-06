@@ -613,7 +613,7 @@ test("Expand Scene explains why an older model cannot be expanded before capturi
     })) : undefined;
     await h.ready();
     const button = h.control("[data-expand-scene]");
-    assert.equal(button.hidden, true);
+    assert.equal(button.hidden, false);
     assert.equal(button.disabled, false);
     await button.click();
     assert.match(h.widget.status.textContent, /no reconstruction frames.*Regenerate model/);
@@ -901,8 +901,7 @@ test("startup shows the source and lets the user switch variants while the viewe
     assert.equal(h.widget.restoring, false);
     assert.equal(h.control("[data-model-source]").src, doc.images[0].url);
     assert.equal(h.control(".bg-camera-toolbar").style.visibility, "");
-    assert.equal(h.control("[data-expand-scene]").hidden, true);
-    for (const selector of ["[data-fov]", "[data-fov-number]", "[data-add-character]", "[data-recenter]"]) {
+    for (const selector of ["[data-expand-scene]", "[data-fov]", "[data-fov-number]", "[data-add-character]", "[data-recenter]"]) {
         assert.equal(h.control(selector).hidden, false, selector);
         assert.equal(h.control(selector).disabled, true, selector);
     }

@@ -58,9 +58,9 @@ ${STYLE_PICKER_CSS.replaceAll(".vnccs-creator-container", ".vnccs-cg-creator")}
 .vnccs-cg-creator :is([data-model-settings],[data-toggle-cg-settings]) { display:grid; place-items:center; flex:0 0 42px; width:42px; height:42px; padding:0; }
 .vnccs-cg-creator [data-toggle-cg-settings] { font-size:18px; }
 .vnccs-cg-creator [data-model-settings] svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linejoin:round; }
-.vnccs-cg-creator [data-action=model] { flex:0 0 168px; width:168px; min-height:42px; padding-inline:8px; white-space:nowrap; }
+.vnccs-cg-creator :is([data-action=model],[data-expand-scene]) { flex:0 0 168px; width:168px; min-height:42px; padding-inline:8px; white-space:nowrap; }
 .vnccs-cg-creator [data-save-view] { flex:0 0 auto; width:auto; min-height:42px; padding-inline:20px; }
-.vnccs-cg-creator :is([data-model-settings],[data-toggle-cg-settings],[data-action=model],[data-save-view]):focus-visible { outline:2px solid var(--accent-hover) !important; outline-offset:2px; }
+.vnccs-cg-creator :is([data-model-settings],[data-toggle-cg-settings],[data-action=model],[data-expand-scene],[data-save-view]):focus-visible { outline:2px solid var(--accent-hover) !important; outline-offset:2px; }
 /* Source preview rules copied from VNCCS Background Creator; root selector adapted. */
 .vnccs-cg-creator .bg-panel>.bg-preview { flex:0 0 auto; width:100%; height:auto; aspect-ratio:16/9; min-height:100px; }
 .vnccs-cg-creator .bg-preview>[data-preview] { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
@@ -156,7 +156,7 @@ ${STYLE_PICKER_CSS.replaceAll(".vnccs-creator-container", ".vnccs-cg-creator")}
 
 const MODEL_DEFAULTS = Object.freeze({ provider: "worldmirror", moge_resolution_mp: 1, worldmirror_resolution_mp: 1,
     moge_camera_source: "camera_inputs", worldmirror_camera_source: "camera_inputs",
-    worldmirror_target_size: 2044, worldmirror_apply_sky_mask: true, worldmirror_precision: "convrot4",
+    worldmirror_target_size: 2044, worldmirror_apply_sky_mask: false, worldmirror_precision: "convrot4",
     worldmirror_max_splats: 2000000 });
 const mirrorResolution = value => Math.max(252, Math.min(4088, 14 * Math.round(value / 14)));
 const DEFAULT_SETTINGS = Object.freeze({
@@ -925,11 +925,11 @@ class CGCreatorWidget {
                             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4l.7 2.8 2 .9 2.6-.9 2 3.4-2 2v2.6l2 2-2 3.4-2.6-.9-2 .9L14 22h-4l-.7-2.8-2-.9-2.6.9-2-3.4 2-2v-2.6l-2-2 2-3.4 2.6.9 2-.9z"/><circle cx="12" cy="12.5" r="3.2"/></svg>
                         </button>
                         <button class="vnccs-common-creator-btn vnccs-common-creator-btn-primary" data-action="model">Generate model</button>
+                        <button class="vnccs-common-creator-model-card-download" data-expand-scene title="Generate the model to save reconstruction frames">Expand Scene</button>
                     </div>
                     <div class="bg-camera-toolbar">
                         <label>FOV <input type="range" min="5" max="120" step="0.1" value="60" class="vnccs-common-creator-slider" data-fov aria-label="Camera field of view"><input type="number" min="5" max="120" step="0.1" value="60" class="vnccs-common-creator-input" data-fov-number aria-label="Exact camera field of view"></label>
                         <button class="vnccs-common-creator-model-card-download" data-add-character>Add Character</button>
-                        <button class="vnccs-common-creator-model-card-download" data-expand-scene title="Generate the model to save reconstruction frames" hidden>Expand Scene</button>
                         <button class="vnccs-common-creator-model-card-download" data-recenter>Recenter</button>
                     </div>
                     <div class="bg-viewport" data-vnccs-own-navigation>

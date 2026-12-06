@@ -31,6 +31,7 @@ def test_generator_preserves_zero_guidance():
 
 
 @pytest.mark.parametrize("qi2", [False, True])
+@pytest.mark.usefixtures("cached_face_detector")
 def test_emotion_explicit_zero_seed_reaches_sampler(monkeypatch, qi2):
     node = generator.VNCCS_EmotionsGenerator()
     node._extract_pipe = lambda pipe: {"model": "model", "clip": "clip", "vae": "vae",
