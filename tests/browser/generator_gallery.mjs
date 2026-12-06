@@ -51,7 +51,7 @@ window.setup = async fixture => {
   localStorage.clear();
   const host=document.querySelector('#host');host.replaceChildren();
   host.style.width=fixture.node.size[0]+'px';host.style.height=fixture.node.size[1]+'px';host.style.transform='scale('+fixture.zoom+')';
-  app.canvas.ds.scale=fixture.zoom;app.graph._nodes=fixture.sources||[];app.graph.links=fixture.links||{};app.graph.extra={};
+  app.canvas.ds.scale=fixture.zoom;app.graph._nodes=[];app.graph.extra={};
   class Node {
     constructor(){this.id=fixture.node.id;this.type=fixture.node.type;this.inputs=fixture.node.inputs;this.widgets=[{name:'widget_data',value:'{}'}];this.properties={};this.graph=app.graph;this.size=[0,0];}
     setSize(size){this.size=[...size];this.widgets.find(widget=>widget.element)?.triggerDraw();}
@@ -115,8 +115,7 @@ const server = createServer(async (req, res) => {
     } catch(error){res.writeHead(500).end(String(error));}
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-const executablePath = process.argv.slice(2).find(argument => !argument.startsWith("--"));
-const browser=await chromium.launch({headless:true,...(executablePath?{executablePath}:{})}).catch(error=>{server.close();throw error;});
+const browser=await chromium.launch({headless:true,...(process.argv[2]?{executablePath:process.argv[2]}:{})}).catch(error=>{server.close();throw error;});
 const page=await browser.newPage({deviceScaleFactor:2});
 const errors=[];
 page.on('pageerror',error=>errors.push(String(error)));
@@ -406,7 +405,7 @@ async function runScenarios() {
             assert.equal(await page.evaluate(()=>[...widget.previewGrid.children].every((tile,index)=>index===3||tile.dataset.src.includes('v=new'))),true);
             stable(before,await measure(zoom));await page.keyboard.press('Escape');
             if(fixture.node.type!=='VNCCS_EmotionsGenerator'){
-                const toggles=page.locator('.vnccs-pipe-upscaler-block .vnccs-pipe-mode-tab');await toggles.filter({hasText:'OFF'}).click();
+                const toggles=page.locator('.vnccs-pipe-mode-tab');await toggles.filter({hasText:'OFF'}).click();
                 for(let frame=0;frame<5;frame++){await page.waitForTimeout(70);stable(before,await measure(zoom));}
                 await toggles.filter({hasText:'SeedVR'}).click();await page.waitForTimeout(360);stable(before,await measure(zoom));
             }
@@ -510,161 +509,8 @@ async function runScenarios() {
     await writeFile(join(output,'report.json'),JSON.stringify({report,layoutReport,deviceScaleFactor:2,reducedMotion:true,errors},null,2));
     console.log(JSON.stringify({scenarios:report.length,nodeSizes:fixtures.map(f=>({type:f.node.type,size:f.node.size,scale:f.scale})),errors,output}));
 }
-async function verifyEyesDetailerSettings() {
-    const supported = ["CharacterGenerator", "AdditionalPosesGenerator", "CharacterCloneGenerator", "ClothesGenerator"];
-    const excluded = ["BackgroundGenerator", "EmotionsGenerator"];
-    const report = [];
-    await page.setViewportSize({ width: 1800, height: 1150 });
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    for (const [index, type] of [...supported, ...excluded].entries()) {
-        const available = supported.includes(type);
-        const height = type === "CharacterCloneGenerator" ? 840 : 760;
-        const additional = type === "AdditionalPosesGenerator";
-        const fixture = {
-            node: { id: index + 1, type: `VNCCS_${type}`, size: [1180, height],
-                inputs: additional ? [{ name: "sheets_path", link: 1 }] : [], widgets_values: ["{}"] },
-            zoom: 1,
-        };
-        if (additional) {
-            fixture.links = { 1: { origin_id: 100 } };
-            fixture.sources = [{ id: 100, type: "VNCCS_AdditionalPoses", widgets: [{ name: "widget_data",
-                value: JSON.stringify({ character: "Ada", costume: "Original", emotion: "Neutral", sprite: "01" }) }] }];
-        }
-        await page.evaluate(fixture => setup(fixture), fixture);
-        const toggle = page.getByRole("group", { name: "Eyes Detailer" });
-        assert.equal(await toggle.count(), Number(available), type);
-        const stageKeys = () => page.evaluate(() => [...widget.chainEl.querySelectorAll(".vnccs-pipe-stage")]
-            .map(stage => stage.dataset.focusKey.slice("stage-".length)));
-        const eyeStages = !available ? [] : type === "CharacterCloneGenerator"
-            ? ["original_eyes_detailer", "naked_eyes_detailer"] : ["eyes_detailer"];
-        const checkStageOrder = async anchor => {
-            const keys = await stageKeys();
-            assert.deepEqual(keys.filter(key => key.endsWith("eyes_detailer")), eyeStages);
-            for (const eye of eyeStages) {
-                assert.equal(keys[keys.indexOf(eye) - 1], eye.replace("eyes_detailer", anchor));
-                assert.equal(await page.locator(`[data-focus-key="preview-${eye}"]`).count(), 1);
-            }
-        };
-        await checkStageOrder("upscaler");
-        const settingsButton = page.getByRole("button", { name: "Generator Settings" });
-        const modal = page.locator(".vnccs-pipe-modal.is-settings");
-        const eyeSettings = modal.locator(".vnccs-pipe-settings-group").filter({
-            has: page.getByText("Eyes Detailer", { exact: true }),
-        });
-        await settingsButton.click();
-        assert.equal(await eyeSettings.count(), Number(available), type);
-        await modal.getByRole("button", { name: "Cancel" }).click();
-        if (!available) continue;
-        const on = toggle.getByRole("button", { name: "ON", exact: true });
-        const off = toggle.getByRole("button", { name: "OFF", exact: true });
-        assert.equal(await on.getAttribute("aria-pressed"), "true");
-        const upscale = page.locator(".vnccs-pipe-upscaler-block");
-        await upscale.getByRole("button", { name: "OFF", exact: true }).click();
-        await checkStageOrder("pose_generation");
-        await upscale.getByRole("button", { name: "SeedVR", exact: true }).click();
-        await checkStageOrder("upscaler");
-        const eyeStage = eyeStages[0];
-        const bgStage = eyeStage.replace("eyes_detailer", "bg_remove");
-        const stageCard = page.locator(`[data-focus-key="stage-${eyeStage}"]`);
-        await page.evaluate(stage => emit(stage, { current: 0, total: 1, message: "Detecting eyes" }), eyeStage);
-        assert.equal(await stageCard.getAttribute("data-stage-status"), "running");
-        assert.equal(await page.locator(`[data-focus-key="stage-${bgStage}"]`).getAttribute("data-stage-status"), "waiting");
-        await page.evaluate(stage => emit(stage, { status: "done", current: 1, total: 1, images: urls("eyes", 1) }), eyeStage);
-        assert.equal(await stageCard.getByRole("button", { name: "Regenerate" }).count(), Number(type !== "AdditionalPosesGenerator"));
-        await page.waitForFunction(stage => widget.selectedPreview === stage && widget.previewGrid.children[0]?.dataset.src, eyeStage);
-        const cardsFit = await page.evaluate(() => {
-            const chain = widget.chainEl.getBoundingClientRect();
-            return [...widget.chainEl.children].every(card => {
-                const box = card.getBoundingClientRect();
-                return box.left >= chain.left && box.right <= chain.right && box.bottom <= chain.bottom;
-            });
-        });
-        assert.ok(cardsFit, `All stages are visible in ${type}`);
-        assert.ok(await stageCard.evaluate(card => {
-            const title = card.querySelector(".vnccs-pipe-stage-name");
-            const action = card.querySelector(".vnccs-pipe-regen");
-            return title.scrollWidth <= title.clientWidth + 1
-                && (!action || action.getBoundingClientRect().top >= title.getBoundingClientRect().bottom - 1);
-        }), `The completed eyes stage title fits in ${type}`);
-        const measure = () => page.evaluate(() => {
-            const input = widget.settingsEl.querySelector('[data-focus-key="mode-eyes_detailer-enabled-true"]');
-            const row = input.closest(".vnccs-pipe-block");
-            const bg = row.nextElementSibling;
-            const bounds = element => element.getBoundingClientRect().toJSON();
-            return { root: bounds(widget.root), form: bounds(widget.settingsEl), preview: bounds(widget.previewEl),
-                row: bounds(row), bg: bounds(bg), footer: bounds(widget.settingsButton),
-                title: bg.querySelector(".vnccs-pipe-block-h").textContent };
-        });
-        const defaultLayout = await measure();
-        assert.equal(defaultLayout.title, "BG Remove");
-        assert.ok(defaultLayout.row.bottom <= defaultLayout.bg.top);
-        assert.ok(defaultLayout.row.left >= defaultLayout.form.left && defaultLayout.row.right <= defaultLayout.form.right);
-        assert.ok(defaultLayout.bg.bottom <= defaultLayout.footer.top);
-        await page.locator("#host").screenshot({ path: join(output, `eyes-detailer-${type}-segmented.png`) });
-        await off.focus();
-        await page.keyboard.press("Space");
-        assert.equal(await off.getAttribute("aria-pressed"), "true");
-        assert.equal(await on.getAttribute("aria-pressed"), "false");
-        assert.deepEqual(await measure(), defaultLayout);
-        const disabledKeys = await stageKeys();
-        assert.ok(disabledKeys.every(key => !key.endsWith("eyes_detailer")));
-        assert.equal(await page.locator('.vnccs-pipe-preview-head [data-focus-key$="eyes_detailer"]').count(), 0);
-
-        await settingsButton.click();
-        assert.equal(await eyeSettings.getByRole("spinbutton").count(), 6);
-        const threshold = eyeSettings.getByRole("spinbutton", { name: "Detector threshold" });
-        const sam3 = eyeSettings.getByRole("spinbutton", { name: "SAM3 threshold" });
-        assert.equal(await threshold.inputValue(), "0.5");
-        assert.equal(await sam3.inputValue(), "0.4");
-        await threshold.fill("0.62");
-        await sam3.fill("0.55");
-        await modal.getByRole("button", { name: "Apply" }).click();
-        const saved = await page.evaluate(() => widget.node.widgets[0].value);
-        const eyeData = JSON.parse(saved).eyes_detailer;
-        assert.deepEqual([eyeData.enabled, eyeData.bbox_threshold, eyeData.sam3_threshold], [false, 0.62, 0.55]);
-        for (const [label, size, zoom] of [["narrow", [950, height], 0.75], ["wide", [1470, 900], 0.9]]) {
-            await page.evaluate(fixture => setup(fixture), {
-                ...fixture, node: { ...fixture.node, size, widgets_values: [saved] }, zoom,
-            });
-            assert.equal(await off.getAttribute("aria-pressed"), "true", `Saved OFF on ${type} at ${label} size`);
-            const layout = await measure();
-            assert.ok(layout.bg.bottom <= layout.footer.top);
-            assert.ok(layout.row.bottom <= layout.bg.top);
-            assert.ok(layout.preview.right <= layout.root.right + 1);
-            report.push({ type, label, zoom, ...layout });
-            if (type === "CharacterGenerator") await page.locator("#host").screenshot({ path: join(output, `eyes-detailer-${label}-segmented.png`) });
-            await settingsButton.click();
-            assert.equal(await threshold.inputValue(), "0.62");
-            assert.equal(await sam3.inputValue(), "0.55");
-            await eyeSettings.scrollIntoViewIfNeeded();
-            const groupFits = await eyeSettings.evaluate(section => {
-                const group = section.getBoundingClientRect();
-                const body = section.closest(".vnccs-pipe-modal-body").getBoundingClientRect();
-                return group.top >= body.top - 1 && group.bottom <= body.bottom + 1
-                    && group.left >= body.left && group.right <= body.right;
-            });
-            assert.ok(groupFits, `Eyes Detailer fields fit the ${label} settings dialog`);
-            if (type === "CharacterGenerator" || label === "wide") {
-                await page.locator("#host").screenshot({ path: join(output, `eyes-detailer-${type}-${label}-advanced.png`) });
-            }
-            await modal.getByRole("button", { name: "Load Defaults" }).click();
-            assert.equal(await threshold.inputValue(), "0.5");
-            assert.equal(await sam3.inputValue(), "0.4");
-            await modal.getByRole("button", { name: "Cancel" }).click();
-            assert.equal(await page.evaluate(() => JSON.parse(widget.node.widgets[0].value).eyes_detailer.bbox_threshold), 0.62);
-        }
-    }
-    assert.deepEqual(errors, []);
-    await writeFile(join(output, "eyes-detailer-geometry.json"), JSON.stringify(report, null, 2));
-    console.log(`Eyes Detailer settings verified in four character generators. Screenshots in ${output}`);
-}
-
 try {
-    if (process.argv.includes("--eyes-detailer")) {
-        await page.goto(`http://127.0.0.1:${server.address().port}/`);
-        await page.waitForFunction(() => window.ready);
-        await verifyEyesDetailerSettings();
-    } else await runScenarios();
+    await runScenarios();
 } catch(error){
     await page.screenshot({path:join(output,'failure.png')});console.error(await page.evaluate(()=>({type:widget?.node.type,geometry:geometry(),grids:widget?.previewEl.querySelectorAll('.vnccs-pipe-grid').length})));throw error;
 } finally{await browser.close();server.close();}

@@ -14,16 +14,6 @@ const QI2_EMOTION_BBOX_DEFAULTS = Object.freeze({
     bbox_threshold: 0.3,
     drop_size: 10,
 });
-const EYES_DETAILER_DEFAULTS = Object.freeze({
-    settings_version: 2,
-    enabled: true,
-    bbox_threshold: 0.5,
-    bbox_crop_factor: 1.0,
-    drop_size: 10,
-    sam3_threshold: 0.4,
-    min_mask_overlap: 0.65,
-    feather: -1,
-});
 const DEFAULT_DATA = {
     nsfw_enabled: true,
     emotion_pairs: [],
@@ -852,7 +842,7 @@ ${SAKURA_THEME_CSS}
 }
 .vnccs-pipe-chain {
     display: grid;
-    grid-template-columns: repeat(var(--vnccs-stage-count, 3), minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
     padding: 10px 12px 12px;
     min-width: 0;
@@ -863,7 +853,7 @@ ${SAKURA_THEME_CSS}
     border-top: 1px solid rgba(255,143,163,0.14);
 }
 .vnccs-pipe-chain.is-clone {
-    grid-template-columns: repeat(var(--vnccs-stage-columns, 4), minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     grid-auto-rows: minmax(0, 1fr);
     min-height: 0;
     box-sizing: border-box;
@@ -913,6 +903,9 @@ ${SAKURA_THEME_CSS}
 .vnccs-pipe-chain.is-clone-sfw .vnccs-pipe-stage-actions {
     top: 6px;
     bottom: auto;
+}
+.vnccs-pipe-chain.is-clothes {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 .vnccs-pipe-chain.is-emotions {
     grid-template-columns: repeat(var(--vnccs-stage-count, 1), minmax(0, 1fr));
@@ -1033,16 +1026,6 @@ ${SAKURA_THEME_CSS}
 }
 .vnccs-pipe-chain.is-clone .vnccs-pipe-stage-actions {
     position: static;
-}
-.vnccs-pipe-chain:is(.is-clone, .is-clone-sfw) .vnccs-pipe-stage[data-focus-key$="eyes_detailer"] .vnccs-pipe-stage-name {
-    grid-column: 1 / -1;
-    padding-right: 0;
-}
-.vnccs-pipe-chain:is(.is-clone, .is-clone-sfw) .vnccs-pipe-stage[data-focus-key$="eyes_detailer"] .vnccs-pipe-stage-actions {
-    position: absolute;
-    top: auto;
-    right: 8px;
-    bottom: 6px;
 }
 .vnccs-pipe-regen {
     border: 1px solid rgba(255,143,163,0.36);
@@ -1262,26 +1245,17 @@ function normalizeUpscalerSettings(data) {
     delete upscaler.gan_model;
 }
 
-function readData(node, hasEyesDetailer) {
+function readData(node) {
     const widget = node.widgets?.find(w => w.name === "widget_data");
-    const defaults = hasEyesDetailer ? { ...DEFAULT_DATA, eyes_detailer: EYES_DETAILER_DEFAULTS } : DEFAULT_DATA;
     try {
         const parsed = JSON.parse(widget?.value || "{}");
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Generator settings must be an object.");
-        for (const [section, sectionDefaults] of Object.entries(defaults)) {
-            if (typeof sectionDefaults !== "object" || Array.isArray(sectionDefaults) || !(section in parsed)) continue;
+        for (const [section, defaults] of Object.entries(DEFAULT_DATA)) {
+            if (typeof defaults !== "object" || Array.isArray(defaults) || !(section in parsed)) continue;
             const value = parsed[section];
             if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${section} settings must be an object.`);
         }
-        const data = deepMerge(defaults, parsed);
-        if (hasEyesDetailer) {
-            const eyes = data.eyes_detailer;
-            if (parsed.eyes_detailer?.settings_version === undefined
-                && [1.25, "1.25"].includes(eyes.bbox_crop_factor)) {
-                eyes.bbox_crop_factor = EYES_DETAILER_DEFAULTS.bbox_crop_factor;
-            }
-            eyes.enabled = booleanValue(eyes.enabled ?? true, false);
-        }
+        const data = deepMerge(DEFAULT_DATA, parsed);
         if (
             parsed?.emotion_generation
             && parsed.emotion_generation.use_sam === undefined
@@ -1303,7 +1277,7 @@ function readData(node, hasEyesDetailer) {
         return data;
     } catch (error) {
         node._vnccsGeneratorStateError = `Unable to restore generator settings: ${error.message}. The saved data is preserved. Reload a valid workflow before editing or running.`;
-        return JSON.parse(JSON.stringify(defaults));
+        return JSON.parse(JSON.stringify(DEFAULT_DATA));
     }
 }
 
@@ -1348,10 +1322,9 @@ class CharacterGeneratorWidget {
         this.isAdditionalPoses = Boolean(options.isAdditionalPoses);
         this.isEmotions = Boolean(options.isEmotions);
         this.isBackground = Boolean(options.isBackground);
-        this.hasEyesDetailer = !this.isEmotions && !this.isBackground;
         this.qi2EmotionDefaultsPending = this.isEmotions;
         this.title = options.title || "VNCCS Character Generator";
-        this.data = readData(node, this.hasEyesDetailer);
+        this.data = readData(node);
         this.seedvrAttention = { current: null, available: SEEDVR_ATTENTION_MODES };
         this.seedvrAssets = null;
         this.seedvrDownloads = {};
@@ -1772,8 +1745,6 @@ class CharacterGeneratorWidget {
         const rerenderBgRemove = section === "bg_remove"
             && key === "preset"
             && this.data.bg_remove.preset !== value;
-        const stageOrderChanged = this.hasEyesDetailer && this.data[section][key] !== value
-            && ((section === "eyes_detailer" && key === "enabled") || (section === "upscaler" && key === "mode"));
         this.data[section][key] = value;
         if (section === "bg_remove" && key === "preset") {
             if (String(value).trim().toLowerCase() === "native" && !this.bgRemoveModes().includes("Native")) {
@@ -1786,14 +1757,9 @@ class CharacterGeneratorWidget {
             this.data.remove_clothes.target_size = value;
         }
         this.rememberModelResolution(key === "target_size" && section === (this.isClone ? "common" : "pose_generation"));
-        if (stageOrderChanged) this.syncStagesFromData();
         writeData(this.node, this.data, { notify: false, trackChange: true });
         this.saveBrowserState();
         if (rerenderBgRemove) this.renderSettings();
-        if (stageOrderChanged) {
-            this.renderPreview();
-            this.renderChain();
-        }
     }
 
     isNativeBgRemove() {
@@ -2023,25 +1989,6 @@ class CharacterGeneratorWidget {
             return { title: "Background Generation", fields: [resolutionScale("pose_generation")] };
         });
 
-        if (this.hasEyesDetailer) {
-            groups.push({
-                title: "Eyes Detailer",
-                fields: [
-                    number("eyes_detailer", "bbox_threshold", "Detector threshold", 0, 1, 0.01),
-                    number("eyes_detailer", "bbox_crop_factor", "Crop factor", 1, 4, 0.01),
-                    number("eyes_detailer", "drop_size", "Minimum detection size", 1, 4096, 1),
-                    number("eyes_detailer", "sam3_threshold", "SAM3 threshold", 0, 1, 0.01),
-                    number("eyes_detailer", "min_mask_overlap", "Minimum mask overlap", 0, 1, 0.01, {
-                        help: "Minimum overlap between the original and redrawn eye masks. A crop below this value is skipped.",
-                    }),
-                    number("eyes_detailer", "feather", "Edge feather (px)", -1, 64, 1, {
-                        help: "Use -1 for automatic feathering or 0 to disable feathering.",
-                    }),
-                ],
-                note: "Model, sampling settings and Resolution Scale follow Pose Generation.",
-            });
-        }
-
         groups.push({
             title: "VNCCS Chroma Key",
             fields: [
@@ -2260,7 +2207,7 @@ class CharacterGeneratorWidget {
         reset.onclick = () => {
             for (const group of groups) {
                 for (const field of group.fields) {
-                    const sectionDefaults = field.section === "eyes_detailer" ? EYES_DETAILER_DEFAULTS : DEFAULT_DATA[field.section];
+                    const sectionDefaults = DEFAULT_DATA[field.section];
                     if (!sectionDefaults || !(field.key in sectionDefaults)) continue;
                     draft[field.section] = draft[field.section] || {};
                     draft[field.section][field.key] = sectionDefaults[field.key];
@@ -2279,7 +2226,6 @@ class CharacterGeneratorWidget {
         apply.textContent = "Apply";
         apply.onclick = () => {
             if (this._disposed || this.modalEl !== backdrop || this.data !== data || this.node._vnccsGeneratorStateError) return;
-            const stageOrderChanged = this.hasEyesDetailer && this.data.upscaler.mode !== draft.upscaler.mode;
             for (const group of groups) {
                 for (const field of group.fields) {
                     this.data[field.section] ||= {};
@@ -2287,14 +2233,9 @@ class CharacterGeneratorWidget {
                 }
             }
             this.syncModelResolution();
-            if (stageOrderChanged) this.syncStagesFromData();
             writeData(this.node, this.data, { trackChange: true });
             this.saveBrowserState();
             this.renderSettings();
-            if (stageOrderChanged) {
-                this.renderPreview();
-                this.renderChain();
-            }
             this.closeModal();
         };
         this.protectNativeControl(reset);
@@ -2803,6 +2744,7 @@ class CharacterGeneratorWidget {
 
     currentStages() {
         if (this.isBackground) return BACKGROUND_STAGES;
+        if (this.isClone) return this.isCloneNsfwEnabled() ? CLONE_STAGES : CLONE_SFW_STAGES;
         if (this.isEmotions) {
             const pairs = Array.isArray(this.data.emotion_pairs) ? this.data.emotion_pairs : [];
             if (!pairs.length) return DEFAULT_EMOTION_STAGES;
@@ -2812,15 +2754,7 @@ class CharacterGeneratorWidget {
                 return [`${key}_bg_remove`, label];
             });
         }
-        const stages = this.isClone ? (this.isCloneNsfwEnabled() ? CLONE_STAGES : CLONE_SFW_STAGES)
-            : this.isClothes ? CLOTHES_STAGES : STAGES;
-        if (!this.hasEyesDetailer || !this.data.eyes_detailer.enabled) return stages;
-        const anchor = this.data.upscaler.mode === "off" ? "pose_generation" : "upscaler";
-        const eyeStages = { "": "Eyes Detailer", original_: "Original Eyes", naked_: "Naked Eyes" };
-        return stages.flatMap(stage => {
-            const prefix = Object.keys(eyeStages).find(candidate => stage[0] === `${candidate}${anchor}`);
-            return prefix === undefined ? [stage] : [stage, [`${prefix}eyes_detailer`, eyeStages[prefix]]];
-        });
+        return this.isClothes ? CLOTHES_STAGES : STAGES;
     }
 
     defaultPreviewStage() {
@@ -2838,13 +2772,9 @@ class CharacterGeneratorWidget {
             : 1;
         this.root?.style.setProperty("--vnccs-stage-count", String(stageCount));
         this.root?.style.setProperty("--vnccs-stage-scale", String(stageScale));
-        this.root?.style.setProperty("--vnccs-stage-columns", String(Math.ceil(stageCount / 2)));
         const nextKeys = new Set(nextStages.map(([key]) => key));
         this.stages = nextStages;
         if (!this.stageState) this.stageState = {};
-        for (const key of Object.keys(this.stageState)) {
-            if (key.endsWith("eyes_detailer") && !nextKeys.has(key)) delete this.stageState[key];
-        }
         for (const [key] of nextStages) {
             if (!this.stageState[key]) {
                 this.stageState[key] = { status: "waiting", images: null, message: "" };
@@ -3242,13 +3172,13 @@ class CharacterGeneratorWidget {
             btn.dataset.focusKey = `mode-${section}-${key}-${value}`;
             btn.onclick = () => {
                 this.set(section, key, value);
-                for (let index = 0; index < options.length; index++) {
-                    wrap.children[index].classList.toggle("is-active", this.data[section][key] === options[index][0]);
-                }
-                this._ui?.syncSelection(wrap);
                 if (section === "upscaler" && key === "mode" && this.upscalerPanel?.isConnected) {
+                    for (let index = 0; index < options.length; index++) {
+                        wrap.children[index].classList.toggle("is-active", this.data[section][key] === options[index][0]);
+                    }
+                    this._ui?.syncSelection(wrap);
                     this.setDisclosureOpen(this.upscalerPanel, this.isBackground || this.data.upscaler.mode !== "off");
-                }
+                } else this.renderSettings();
             };
             wrap.appendChild(btn);
         }
@@ -3883,13 +3813,6 @@ class CharacterGeneratorWidget {
         const upscalerBlock = this.block("Upscaler", upscalerFields);
         upscalerBlock.classList.add("vnccs-pipe-upscaler-block");
         this.settingsEl.appendChild(upscalerBlock);
-        if (this.hasEyesDetailer) {
-            const eyesModes = this.modeTabs("eyes_detailer", "enabled", [[true, "ON"], [false, "OFF"]]);
-            eyesModes.setAttribute("role", "group");
-            eyesModes.ariaLabel = "Eyes Detailer";
-            setHelpText(eyesModes, "Refines eyes on generated sprites before background removal, after upscaling when enabled.");
-            this.settingsEl.appendChild(this.block("Eyes Detailer", [eyesModes]));
-        }
         if (!this.isBackground) this.settingsEl.appendChild(this.block("BG Remove", this.bgRemoveFields()));
         if (this._ui) {
             this._ui.syncSelects();
@@ -4966,7 +4889,7 @@ app.registerExtension({
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             onNodeCreated?.apply(this, arguments);
-            this.setSize([1180, isCloneGenerator ? 840 : 760]);
+            this.setSize([1180, 760]);
             this._vnccsCharacterGeneratorWidget = new CharacterGeneratorWidget(this, {
                 isClone: isCloneGenerator,
                 isClothes: isClothesGenerator,
@@ -4989,7 +4912,7 @@ app.registerExtension({
                 widget.finishRegenerate({ render: false });
                 // Loading a saved workflow must preserve its explicit values.
                 this._vnccsCharacterGeneratorWidget.qi2EmotionDefaultsPending = false;
-                widget.data = readData(this, widget.hasEyesDetailer);
+                this._vnccsCharacterGeneratorWidget.data = readData(this);
                 widget.closeViewer();
                 widget.viewer = null;
                 widget.viewerFocus = null;
