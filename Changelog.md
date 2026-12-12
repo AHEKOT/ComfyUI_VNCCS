@@ -1,3 +1,44 @@
+# VNCCS 3.4.6 Changelog
+
+## Characters and Clothes
+
+- **Character Creator** and **Clothes Designer** now remember the pose number from the sprite filename. Removing an earlier pose no longer shifts the saved reference to a different image. Older drafts that store only a list position still load.
+- **Character Cloner** now distinguishes a missing upload, a deleted file, an unreadable image, and a reference belonging to another character.
+- **Clothes Designer** keeps browser drafts separate by workflow. Costumes such as `Red Dress` and `Red_Dress` now have distinct preview caches.
+- **Clothes Designer** checks for existing sprites, faces, and sheets before creating a costume. Saving a draft can no longer recreate a deleted character. If the save fails, VNCCS removes only the empty folders created by that attempt.
+- Deleting a character or background now removes it from the library before clearing its files. If cleanup fails, VNCCS reports the problem and keeps the partially deleted entry out of the library.
+- Fixed overflowing columns in **Character Creator**. A malformed character preset file now produces a warning and leaves the rest of VNCCS available.
+- **Qwen Image 2.1** previews now account for changes to the prompt enhancement template and generation settings. Character and background style libraries hide outdated user previews when the recorded prompt or reference no longer matches the style.
+
+## Emotions and Poses
+
+- **Emotion Studio** shows the actual pose numbers available across the selected costumes, including additional poses and gaps in numbering. The generation count reflects the poses available for each costume.
+- **Emotion Studio** and **Additional Poses** preserve unavailable selections so you can restore the missing files or choose a replacement.
+- Custom emotion names now avoid version folders such as `V1`. If saving the emotion fails, VNCCS removes the newly written artwork.
+- **Pose Manager** reports incompatible VNCCS-Utils installations. The pose set library loads individual thumbnails without copying the entire set and processes large preview batches in smaller groups.
+- Removing a pose set repository during a refresh now prevents the pending download from adding it back. The preview source picker checks that the costume has every numbered sprite needed to save the set.
+
+## Generation and Image Processing
+
+- VNCCS checks the editors and generators before randomizing seeds or preparing the gallery for a queued run. Unrelated interruption events no longer stop an active background preview or mark gallery stages as stopped.
+- Related sprite writes now roll back together if a later write fails. This covers the Original and Naked sets from **Character Clone Generator** and the sprite and face crop from **Emotions Generator**.
+- Regeneration reuses decoded inputs and avoids rewriting unchanged cache files. Updating sprites also avoids copying the contents of older version folders.
+- VNCCS now normalizes each image in a batch independently and preserves alpha values in the 0–1 range when RGB values use the 0–255 range. **Screen Matte** uses less temporary memory for batches.
+
+## Backgrounds and CG Creator
+
+- **Background Creator** keeps the draft when its saved background is missing and attempts to finish pending saves when the editor closes. An unreadable folder no longer blocks the entire background library.
+- **Background Generator** checks that the input image still matches the saved source and clears regeneration state after a failed run.
+- **CG Creator** now counts only active CGs toward the 512-CG limit per background. Cancelled or rejected generations clean up newly written dataset files.
+- Camera movement and gallery scrolling trigger fewer saves. If scene settings grow too large to reload, CG Creator warns you and keeps the last valid save.
+- **MoGe** reads vertex and triangle data using the layout recorded in the GLB file. **WorldMirror** limits cached position data and restores temporary memory settings after reconstruction.
+
+## Models and Diagnostics
+
+- **Control Center** avoids invalidating the selected model cache when unrelated models or LoRAs change. Widgets share simultaneous catalog and download status requests and retry less often after repeated failures.
+- VNCCS verifies existing managed model files against their pinned checksums when available. A mismatch leaves the file in place and reports the problem.
+- Standard logs now show prompt lengths and operation details. Set the `VNCCS` logger to `DEBUG` to see complete prompts and wizard responses.
+
 # VNCCS 3.4.5 Changelog
 
 ## CG Creator

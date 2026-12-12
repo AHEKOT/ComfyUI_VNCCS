@@ -392,6 +392,31 @@ def test_failed_emotion_replacement_preserves_current_output(tmp_path, monkeypat
     assert not list(root.rglob("*.tmp"))
 
 
+def test_emotion_face_failure_rolls_back_sprite_and_archive(tmp_path, monkeypatch):
+    root = tmp_path / "VNCCS" / "Characters" / "Alice"
+    monkeypatch.setattr(generator.folder_paths, "get_output_directory", lambda: str(tmp_path))
+    node = generator.VNCCS_EmotionsGenerator()
+    prefix = str(root / "Sprites" / "Coat" / "smile" / "sprite_smile_")
+    image = torch.zeros(1, 8, 8, 3)
+    path = Path(node._save_rgba_image(image, None, prefix, 1, "Alice"))
+    original = path.read_bytes()
+    save = node._save_rgba_image
+
+    def fail_face(*args, **kwargs):
+        if kwargs.get("root_name") == "Faces":
+            raise OSError("Face write failed")
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(node, "_save_rgba_image", fail_face)
+    record = {"save_index": 1, "face_crop": image}
+    with pytest.raises(OSError, match="Face write failed"):
+        node._publish_emotion(record, torch.ones_like(image), prefix, "Alice", {})
+    assert path.read_bytes() == original
+    assert list(root.rglob("*.png")) == [path]
+    with pytest.raises(ValueError, match="Cannot save the emotion sprite"):
+        node._publish_emotion(record, image, str(tmp_path / "invalid_"), "Alice", {})
+
+
 def test_repeated_emotion_task_keeps_the_original_run_snapshot(tmp_path, monkeypatch):
     root = tmp_path / "VNCCS" / "Characters" / "Alice"
     monkeypatch.setattr(generator.folder_paths, "get_output_directory", lambda: str(tmp_path))

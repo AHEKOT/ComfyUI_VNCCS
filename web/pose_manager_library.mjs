@@ -65,6 +65,7 @@ export function mountPoseLibrary(widget) {
     widget.showLibraryModal = function () { return openPoseLibrary(this, show, selection); };
     for (const name of ["showImportProgressModal", "showMessage"]) {
         const original = widget[name];
+        if (typeof original !== "function") continue;
         widget[name] = function () {
             const previous = this.canvasContainer.lastElementChild;
             const result = original.apply(this, arguments);

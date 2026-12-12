@@ -13,7 +13,6 @@ from .additional_poses import destination as additional_poses_destination, sprit
 
 import base64
 import gc
-import inspect
 import io
 import json
 import math
@@ -25,7 +24,6 @@ import threading
 import uuid
 import time
 from copy import deepcopy
-from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import numpy as np
@@ -54,7 +52,7 @@ try:
 except Exception:  # pragma: no cover
     model_management = None
 
-from .runtime_cleanup import inference_stage
+from .runtime_cleanup import inference_stage, invoke_node
 from .runtime_model_download import ensure_runtime_model
 from .h3_still import h3_still_samples, require_h3_still_support
 from .vnccs_pipe import VNCCS_Pipe
@@ -70,7 +68,7 @@ from .vnccs_control_center import (
     _download_with_progress,
 )
 from .qi2_viggle import viggle_turbo_sigmas
-from .vnccs_utils import VNCCSChromaKey, VNCCS_MaskExtractor, _flatten_image_tensors, _as_bool
+from .vnccs_utils import VNCCSChromaKey, VNCCS_MaskExtractor, _flatten_image_tensors, _as_bool, _ensure_float01
 from ..utils import (
     atomic_output_path,
     basename_agnostic,
@@ -84,6 +82,7 @@ from ..utils import (
     normalize_filesystem_path,
     safe_join_under,
     staged_image_batch,
+    image_publication,
     archive_current_image_batch,
     privileged_route,
     character_storage_lock,
@@ -159,11 +158,9 @@ def _coerce_image_batch(item):
         tensor = tensor.unsqueeze(0)
     if tensor.ndim != 4:
         return None
-    if not torch.is_floating_point(tensor):
-        tensor = tensor.float()
-    if tensor.numel() and tensor.detach().max() > 1.5:
-        tensor = tensor / 255.0
-    return tensor.clamp(0.0, 1.0)
+    if tensor.shape[-1] not in (1, 3, 4):
+        raise ValueError("Expected grayscale, RGB or RGBA images")
+    return _ensure_float01(tensor)
 
 
 def _resize_image_batch(batch, target_hw, mode="bilinear"):
@@ -291,48 +288,11 @@ def _call_comfy_node(class_name, **kwargs):
     cls = mappings.get(class_name)
     if cls is None:
         cls = {"VNCCS_Flux_Klein_Encoder": VNCCS_Flux_Klein_Encoder}.get(class_name)
-    if cls is None:
-        raise RuntimeError(f"Required node '{class_name}' is not available")
-
-    instance = cls()
-    method_name = getattr(cls, "FUNCTION", None)
-    method = getattr(instance, method_name, None) if method_name else None
-    if method is None:
-        for candidate in ("execute", "process", "process_image", "load_model", "loadmodel", "load", "sample", "decode"):
-            method = getattr(instance, candidate, None)
-            if method is not None:
-                break
-    if method is None:
-        raise RuntimeError(f"Node '{class_name}' has no callable FUNCTION")
-
-    signature = inspect.signature(method)
-    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
-    accepted = kwargs if accepts_kwargs else {k: v for k, v in kwargs.items() if k in signature.parameters}
     if class_name in {"TextEncodeQwenImage21", "MiniMaxH3ReferenceToVideo"}:
-        log_prompts(class_name, positive=accepted.get("prompt"), negative=accepted.get("negative_prompt"))
+        log_prompts(class_name, positive=kwargs.get("prompt"), negative=kwargs.get("negative_prompt"))
     elif class_name == "TextGenerate":
-        log_prompts("Text generation", system=accepted.get("system_prompt"), user=accepted.get("prompt"))
-    try:
-        result = method(**accepted)
-    except AttributeError as exc:
-        if vnccs_node_id is None or "'NoneType' object has no attribute 'node_id'" not in str(exc):
-            raise
-        module = inspect.getmodule(cls) or inspect.getmodule(method)
-        context_getter = getattr(module, "get_executing_context", None) if module is not None else None
-        if context_getter is None:
-            raise
-        context = SimpleNamespace(node_id=str(vnccs_node_id))
-        setattr(module, "get_executing_context", lambda: context)
-        try:
-            result = method(**accepted)
-        finally:
-            setattr(module, "get_executing_context", context_getter)
-    if hasattr(result, "result") and type(result).__name__ == "NodeOutput":
-        block_execution = getattr(result, "block_execution", None)
-        if block_execution:
-            raise RuntimeError(str(block_execution))
-        result = result.result
-    return result if isinstance(result, tuple) else (result,)
+        log_prompts("Text generation", system=kwargs.get("system_prompt"), user=kwargs.get("prompt"))
+    return invoke_node(cls, class_name, kwargs, node_id=vnccs_node_id)
 
 
 def apply_viggle_turbo_lora(model, lora_name, strength=1.0):
@@ -2846,7 +2806,31 @@ class VNCCS_CharacterGenerator:
                 return candidate
             version += 1
 
-    def _save_final_sprites(self, images, sheets_path, character_name="", sprite_set="Naked", version_existing=True, normalized=False):
+    def _prepare_sprite_inputs(self, pipe, cache_dir, widget_payload, regenerate_from,
+                               poses, character, prompt, background, sheets_path):
+        is_qi2 = self._is_qi2_pipe(self._extract_pipe(pipe))
+        if regenerate_from:
+            # The HTTP handler has already decoded and validated this snapshot.
+            cached_inputs = self.__dict__.pop("_regeneration_inputs", None) or _load_run_inputs(cache_dir)
+            poses = cached_inputs.get("poses", poses)
+            character = cached_inputs.get("character", character)
+            prompt = cached_inputs.get("prompt", prompt)
+            background = cached_inputs.get("background", background)
+            sheets_path = cached_inputs.get("sheets_path", sheets_path)
+        else:
+            _rotate_preview_cache(cache_dir)
+            _save_run_inputs(
+                cache_dir,
+                poses=self._image_list(poses) if is_qi2 else self._list_to_batch(poses),
+                character=character if is_qi2 else self._list_to_batch(character),
+                prompt=prompt if isinstance(prompt, list) else str(prompt or ""),
+                background=str(background or ""),
+                sheets_path=str(sheets_path or ""),
+                widget_payload=widget_payload,
+            )
+        return poses, character, prompt, background, sheets_path, is_qi2
+
+    def _save_final_sprites(self, images, sheets_path, character_name="", sprite_set="Naked", version_existing=True, normalized=False, publication=None):
         character_root = _character_root_from_sheets_path(sheets_path, character_name)
         if not character_root:
             return []
@@ -2862,7 +2846,7 @@ class VNCCS_CharacterGenerator:
         sprite_set = _safe_sprite_set(sprite_set, "Naked")
         target_dir = safe_join_under(character_root, "Sprites", sprite_set, "Neutral")
         saved = []
-        with staged_image_batch(target_dir, version_existing=version_existing, lock_root=character_root) as stage:
+        with staged_image_batch(target_dir, version_existing=version_existing, lock_root=character_root, publication=publication) as stage:
             for index, image in enumerate(images, start=1):
                 filename = f"sprite_pose_{index:04d}.png"
                 path = os.path.join(stage, filename)
@@ -2889,25 +2873,8 @@ class VNCCS_CharacterGenerator:
             sheets_path = self._unwrap_scalar(sheets_path)
             cache_dir = _character_cache_dir_from_sheets_path(sheets_path, widget_payload.get("character_name", ""), unique_id, self._progress_scope)
             _remember_generator_context(unique_id, self._generator_type, cache_dir, pipe, self._progress_scope)
-            if regenerate_from:
-                cached_inputs = _load_run_inputs(cache_dir)
-                poses = cached_inputs.get("poses", poses)
-                character = cached_inputs.get("character", character)
-                prompt = cached_inputs.get("prompt", prompt)
-                background = cached_inputs.get("background", background)
-                sheets_path = cached_inputs.get("sheets_path", sheets_path)
-            if not regenerate_from:
-                _rotate_preview_cache(cache_dir)
-            is_qi2 = self._is_qi2_pipe(self._extract_pipe(pipe))
-            _save_run_inputs(
-                cache_dir,
-                poses=self._image_list(poses) if is_qi2 else self._list_to_batch(poses),
-                character=character if is_qi2 else self._list_to_batch(character),
-                prompt=prompt if isinstance(prompt, list) else str(prompt or ""),
-                background=str(background or ""),
-                sheets_path=str(sheets_path or ""),
-                widget_payload=widget_payload,
-            )
+            poses, character, prompt, background, sheets_path, is_qi2 = self._prepare_sprite_inputs(
+                pipe, cache_dir, widget_payload, regenerate_from, poses, character, prompt, background, sheets_path)
             pose_lora_info = self._find_pose_lora(pipe)
             order = ("pose_generation", "upscaler", "bg_remove")
             if not self._should_regenerate_stage(order, regenerate_from, "pose_generation"):
@@ -2987,16 +2954,15 @@ class VNCCS_CharacterGenerator:
             if regenerate_index is not None:
                 final_images = self._replace_batch_item(_load_cached_images(cache_dir, "bg_remove"), regenerate_index, final_images)
             self._save_stage(cache_dir, "bg_remove", final_images, normalized=bg_disabled)
-            saved_paths = self._save_final_sprites(final_images, sheets_path, character_name, version_existing=not regenerate_from, normalized=bg_disabled)
             character_root = _character_root_from_sheets_path(sheets_path, character_name)
-            if saved_paths and character_root and self._archive_original_sprites:
-                original_root = safe_join_under(character_root, "Sprites", "Original")
-                for source_dir in (
-                    safe_join_under(original_root, "Neutral"),
-                    safe_join_under(original_root, "neutral"),
-                    original_root,
-                ):
-                    archive_current_image_batch(source_dir, lock_root=character_root)
+            with image_publication(character_root) as publication:
+                saved_paths = self._save_final_sprites(final_images, sheets_path, character_name,
+                    version_existing=not regenerate_from, normalized=bg_disabled, publication=publication)
+                if saved_paths and character_root and self._archive_original_sprites:
+                    original_root = safe_join_under(character_root, "Sprites", "Original")
+                    for source_dir in (original_root, safe_join_under(original_root, "Neutral"),
+                                       safe_join_under(original_root, "neutral")):
+                        archive_current_image_batch(source_dir, lock_root=character_root, publication=publication)
             saved_suffix = f"; saved {len(saved_paths)} sprites" if saved_paths else ""
             bg_done = "Chroma key skipped for" if bg_disabled else "Background removed from"
             self._emit(unique_id, "bg_remove", "done", final_images, f"{bg_done} {bg_total} images{saved_suffix}", bg_total, bg_total, cache_dir=cache_dir, preview_paths=saved_paths if bg_disabled else None)
@@ -3048,7 +3014,7 @@ class VNCCS_AdditionalPosesGenerator(VNCCS_CharacterGenerator):
             bg_remove["preset"] = "balanced"
         return super().process(poses, character, pipe, prompt, background, json.dumps(data), sheets_path, unique_id)
 
-    def _save_final_sprites(self, images, sheets_path, character_name="", sprite_set="Naked", version_existing=True, normalized=False):
+    def _save_final_sprites(self, images, sheets_path, character_name="", sprite_set="Naked", version_existing=True, normalized=False, publication=None):
         character, costume, emotion = additional_poses_destination(sheets_path)
         root = character_dir(character)
         batch = self._image_list(images)
@@ -3062,7 +3028,7 @@ class VNCCS_AdditionalPosesGenerator(VNCCS_CharacterGenerator):
             numbers = (re.search(r"_(\d+)$", entry.stem) for entry in directory.iterdir())
             start = 1 + max((int(match[1]) for match in numbers if match), default=0)
             saved = []
-            with staged_image_batch(directory, version_existing=False, lock_root=root) as stage:
+            with staged_image_batch(directory, version_existing=False, lock_root=root, publication=publication) as stage:
                 for index, image in enumerate(batch, start):
                     filename = f"sprite_pose_{index:04d}.png"
                     path = os.path.join(stage, filename)
@@ -3167,8 +3133,9 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
                 # Creator may have replaced the source after workflow serialization.
                 image_id = document["selected_image_id"]
             payload = {**payload, "background_source_image_id": image_id}
-            backgrounds.image_path(background_id, image_id)
             source_signature = backgrounds.background_storage.fingerprint(backgrounds.image_path(background_id, image_id))
+            if getattr(background, "_vnccs_source_signature", source_signature) != source_signature:
+                raise ValueError("The source changed after Background Creator ran. Run the workflow again.")
             values = self._extract_pipe(pipe)
             if not (self._is_qi2_pipe(values) or self._is_klein_pipe(values) or self._is_h3_pipe(values)):
                 raise ValueError("Select a QI2, Klein9b or MiniMax H3 editing model in Control Center")
@@ -3176,7 +3143,8 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
             _remember_generator_context(unique_id, "VNCCS_BackgroundGenerator", cache_dir, pipe, self._progress_scope)
             order = ("source_upscaler", "background_generation", "upscaler")
             start, selected = self._regenerate_from(payload), self._regenerate_index(payload)
-            if start and _load_run_inputs(cache_dir).get("widget_payload", {}).get("background_source_signature") != source_signature:
+            snapshot = self.__dict__.pop("_regeneration_inputs", None)
+            if start and (snapshot or _load_run_inputs(cache_dir, keys={"widget_payload"})).get("widget_payload", {}).get("background_source_signature") != source_signature:
                 raise ValueError("The background source changed; run Background Generator normally before regenerating")
             payload["background_source_signature"] = source_signature
             self._should_regenerate_stage(order, start, order[0])
@@ -3246,6 +3214,7 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
                            cache_dir=cache_dir, preview_start=index, replace_images=True, labels=labels, preview_paths=[str(path)])
             return (final, source, results[order[1]])
         except Exception as exc:
+            _forget_generator_context(unique_id, self._progress_scope)
             self._emit(unique_id, "error", "error", message=str(exc))
             raise
         finally:
@@ -3422,25 +3391,8 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
             sheets_path = self._unwrap_scalar(sheets_path)
             cache_dir = _character_cache_dir_from_sheets_path(sheets_path, widget_payload.get("character_name", ""), unique_id, self._progress_scope)
             _remember_generator_context(unique_id, "VNCCS_CharacterCloneGenerator", cache_dir, pipe, self._progress_scope)
-            if regenerate_from:
-                cached_inputs = _load_run_inputs(cache_dir)
-                poses = cached_inputs.get("poses", poses)
-                character = cached_inputs.get("character", character)
-                prompt = cached_inputs.get("prompt", prompt)
-                background = cached_inputs.get("background", background)
-                sheets_path = cached_inputs.get("sheets_path", sheets_path)
-            if not regenerate_from:
-                _rotate_preview_cache(cache_dir)
-            is_qi2 = self._is_qi2_pipe(self._extract_pipe(pipe))
-            _save_run_inputs(
-                cache_dir,
-                poses=self._image_list(poses) if is_qi2 else self._list_to_batch(poses),
-                character=character if is_qi2 else self._list_to_batch(character),
-                prompt=prompt if isinstance(prompt, list) else str(prompt or ""),
-                background=str(background or ""),
-                sheets_path=str(sheets_path or ""),
-                widget_payload=widget_payload,
-            )
+            poses, character, prompt, background, sheets_path, is_qi2 = self._prepare_sprite_inputs(
+                pipe, cache_dir, widget_payload, regenerate_from, poses, character, prompt, background, sheets_path)
             pose_lora_info = self._find_pose_lora(pipe)
 
             bg_disabled = self._bg_remove_disabled(settings["bg_remove"])
@@ -3458,11 +3410,10 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
                 regenerate_from=regenerate_from,
                 regenerate_index=regenerate_index,
             )
-            original_saved = self._save_final_sprites(original_final, sheets_path, character_name, "Original", version_existing=not regenerate_from, normalized=bg_disabled)
-            if original_saved or bg_disabled:
-                self._emit(unique_id, "original_bg_remove", "done", original_final, f"Saved {len(original_saved)} original sprites", cache_dir=cache_dir, preview_paths=original_saved if bg_disabled else None)
-
             if not nsfw_enabled:
+                original_saved = self._save_final_sprites(original_final, sheets_path, character_name, "Original", version_existing=not regenerate_from, normalized=bg_disabled)
+                if original_saved or bg_disabled:
+                    self._emit(unique_id, "original_bg_remove", "done", original_final, f"Saved {len(original_saved)} original sprites", cache_dir=cache_dir, preview_paths=original_saved if bg_disabled else None)
                 return original_final, original_final, original_final, original_pose, original_upscaled, character, original_pose
 
             clothes_lora_info = self._find_clothes_lora(pipe)
@@ -3528,7 +3479,11 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
                 regenerate_from=regenerate_from,
                 regenerate_index=regenerate_index,
             )
-            naked_saved = self._save_final_sprites(naked_final, sheets_path, character_name, "Naked", version_existing=not regenerate_from, normalized=bg_disabled)
+            with image_publication(_character_root_from_sheets_path(sheets_path, character_name)) as publication:
+                original_saved = self._save_final_sprites(original_final, sheets_path, character_name, "Original", version_existing=not regenerate_from, normalized=bg_disabled, publication=publication)
+                naked_saved = self._save_final_sprites(naked_final, sheets_path, character_name, "Naked", version_existing=not regenerate_from, normalized=bg_disabled, publication=publication)
+            if original_saved or bg_disabled:
+                self._emit(unique_id, "original_bg_remove", "done", original_final, f"Saved {len(original_saved)} original sprites", cache_dir=cache_dir, preview_paths=original_saved if bg_disabled else None)
             if naked_saved or bg_disabled:
                 self._emit(unique_id, "naked_bg_remove", "done", naked_final, f"Saved {len(naked_saved)} naked sprites", cache_dir=cache_dir, preview_paths=naked_saved if bg_disabled else None)
 
@@ -3574,25 +3529,8 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
             require_existing_costume(os.path.basename(character_root or ""), costume_name)
             cache_dir = _character_cache_dir_from_sheets_path(sheets_path, widget_payload.get("character_name", ""), unique_id, self._progress_scope)
             _remember_generator_context(unique_id, "VNCCS_ClothesGenerator", cache_dir, pipe, self._progress_scope)
-            if regenerate_from:
-                cached_inputs = _load_run_inputs(cache_dir)
-                poses = cached_inputs.get("poses", poses)
-                character = cached_inputs.get("character", character)
-                prompt = cached_inputs.get("prompt", prompt)
-                background = cached_inputs.get("background", background)
-                sheets_path = cached_inputs.get("sheets_path", sheets_path)
-            if not regenerate_from:
-                _rotate_preview_cache(cache_dir)
-            is_qi2 = self._is_qi2_pipe(self._extract_pipe(pipe))
-            _save_run_inputs(
-                cache_dir,
-                poses=self._image_list(poses) if is_qi2 else self._list_to_batch(poses),
-                character=character if is_qi2 else self._list_to_batch(character),
-                prompt=prompt if isinstance(prompt, list) else str(prompt or ""),
-                background=str(background or ""),
-                sheets_path=str(sheets_path or ""),
-                widget_payload=widget_payload,
-            )
+            poses, character, prompt, background, sheets_path, is_qi2 = self._prepare_sprite_inputs(
+                pipe, cache_dir, widget_payload, regenerate_from, poses, character, prompt, background, sheets_path)
             pose_lora_info = self._find_pose_lora(pipe)
             order = ("source_upscaler", "pose_generation", "upscaler", "bg_remove")
 
@@ -4420,7 +4358,24 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
             labels.append((f"emotion_{index:04d}", label[:64]))
         return labels
 
-    def _save_rgba_image(self, image, mask, prefix, index, character_name="", root_name="Sprites", *, version_dirs=None):
+    def _publish_emotion(self, record, image, sprite_prefix, character_name, version_dirs):
+        if not sprite_prefix:
+            return  # Preview-only input.
+        index = record["save_index"]
+        face = record["face_crop"]
+        with image_publication(_safe_character_root(character_name)) as publication:
+            saved = self._save_rgba_image(image, None, sprite_prefix, index, character_name,
+                                          version_dirs=version_dirs, publication=publication if face is not None else None)
+            if not saved:
+                raise ValueError("Cannot save the emotion sprite outside the selected character's sprite directory.")
+            if face is not None:
+                face_prefix = self._face_prefix_from_sprite_prefix(sprite_prefix, character_name)
+                if not self._save_rgba_image(face, None, face_prefix, index, character_name, root_name="Faces",
+                                             version_dirs=version_dirs, publication=publication):
+                    raise ValueError("Cannot save the emotion face for the selected character.")
+
+    def _save_rgba_image(self, image, mask, prefix, index, character_name="", root_name="Sprites", *,
+                         version_dirs=None, publication=None):
         prefix = _safe_emotion_output_prefix(prefix, character_name, root_name=root_name)
         if not prefix:
             return ""
@@ -4449,6 +4404,29 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                 alpha = np.array(Image.fromarray(alpha).resize((rgb_arr.shape[1], rgb_arr.shape[0]), Image.Resampling.LANCZOS))
 
         with character_storage_lock(_safe_character_root(character_name)):
+            previous = None
+            if publication is not None:
+                backup = os.path.join(directory, ".vnccs-rollback-" + uuid.uuid4().hex) if os.path.isfile(path) else None
+                if backup:
+                    _link_or_copy(path, backup)
+
+                def finish(error_type, error, traceback):
+                    if error_type is not None:
+                        if backup:
+                            os.replace(backup, path)
+                        elif os.path.exists(path):
+                            os.unlink(path)
+                        if previous and os.path.isfile(previous):
+                            os.unlink(previous)
+                    # Replacing two hard links to the same inode can leave the backup in place.
+                    if backup and os.path.exists(backup):
+                        try:
+                            os.unlink(backup)
+                        except OSError as cleanup_error:
+                            log_event("cleanup_warning", component="Storage", level="warning",
+                                      path=backup, error=str(cleanup_error))
+
+                publication.push(finish)
             with atomic_output_path(path) as temporary:
                 Image.fromarray(np.dstack([rgb_arr[..., :3], alpha]), mode="RGBA").save(temporary, format="PNG")
                 if version_dirs is not None and os.path.isfile(path):
@@ -4457,9 +4435,10 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                         version_dir = self._version_dir(directory)
                         os.makedirs(version_dir, exist_ok=True)
                         version_dirs[directory] = version_dir
-                    previous = os.path.join(version_dir, filename)
-                    if not os.path.exists(previous):
-                        _link_or_copy(path, previous)
+                    destination = os.path.join(version_dir, filename)
+                    if not os.path.exists(destination):
+                        _link_or_copy(path, destination)
+                        previous = destination
         return path
 
     def _run_emotion_generation_one(
@@ -4752,11 +4731,7 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                 raise ValueError("Selected emotion image is unavailable. Run the generator normally before regenerating one image.")
             if not regenerate_from:
                 _rotate_preview_cache(cache_dir)
-            _save_run_inputs(
-                cache_dir,
-                emotion_data=data_items,
-                widget_payload=widget_payload,
-            )
+                _save_run_inputs(cache_dir, emotion_data=data_items, widget_payload=widget_payload)
 
             unique_poses = {
                 (
@@ -4998,30 +4973,8 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                     for record in records:
                         final_result = record["final"] if record["final"] is not None else record["raw_result"]
                         if record["generated_final"]:
-                            self._save_rgba_image(
-                                final_result,
-                                None,
-                                sprite_paths[record["index"]],
-                                record["save_index"],
-                                character_name,
-                                version_dirs=output_version_dirs,
-                            )
-                            face_prefix = self._face_prefix_from_sprite_prefix(sprite_paths[record["index"]], character_name)
-                            face_prefix = _safe_emotion_output_prefix(
-                                face_prefix,
-                                character_name,
-                                root_name="Faces",
-                            )
-                            if face_prefix and record["face_crop"] is not None:
-                                self._save_rgba_image(
-                                    record["face_crop"],
-                                    None,
-                                    face_prefix,
-                                    record["save_index"],
-                                    character_name,
-                                    root_name="Faces",
-                                    version_dirs=output_version_dirs,
-                                )
+                            self._publish_emotion(record, final_result, sprite_paths[record["index"]],
+                                                  character_name, output_version_dirs)
                         preview = self._emotion_preview_tensor(final_result)
                         if preview is not None:
                             final_previews.append(preview)
@@ -5323,13 +5276,15 @@ if server is not None:
             restore_pipe_seed = _temporarily_shift_pipe_seed(pipe, seed_shift)
             try:
                 with torch.inference_mode():
+                    generator = generator_cls()
+                    generator._regeneration_inputs = cached_inputs
                     if generator_type == "VNCCS_BackgroundGenerator":
-                        generator_cls().process(
+                        generator.process(
                             pipe, cached_inputs.get("background"), cached_inputs.get("prompt", []),
                             widget_data=widget_data, unique_id=unique_id,
                         )
                     elif generator_type == "VNCCS_EmotionsGenerator":
-                        generator_cls().process(
+                        generator.process(
                             cached_inputs.get("images"),
                             pipe,
                             _shift_emotion_data_seeds(cached_inputs.get("emotion_data", []), seed_shift),
@@ -5337,7 +5292,7 @@ if server is not None:
                             unique_id=unique_id,
                         )
                     else:
-                        generator_cls().process(
+                        generator.process(
                             cached_inputs.get("poses"),
                             cached_inputs.get("character"),
                             pipe,

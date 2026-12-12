@@ -222,6 +222,7 @@ def test_official_creator_enhancer_reports_invalid_output_and_keeps_input(creato
 
 
 def test_creator_logs_readable_prompts_and_only_relevant_settings(creator, caplog):
+    caplog.set_level("DEBUG", logger="VNCCS")
     info = character(style="fortiche_arcane", style_label="Fortiche / Arcane")
     settings = creator.normalize_gen_settings({
         "generation_mode": "qi2", "seed": 123, "qi2_prompt_enhancement": False,

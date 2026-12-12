@@ -13,6 +13,14 @@ const deferred = () => {
 };
 const response = data => ({ ok: true, json: async () => data });
 
+test('concurrent catalog reads share transport and each reader owns a consumable body', async () => {
+    let calls = 0;
+    const context = createWidgetContext({ api: { fetchApi: () => Response.json({ revision: ++calls }) } });
+    const read = vm.runInContext('async () => (await vnccsApi.fetchApi("/vnccs/context_lists")).json()', context);
+    assert.deepEqual(await Promise.all([read(), read()]), [{ revision: 1 }, { revision: 1 }]);
+    assert.deepEqual(await read(), { revision: 2 });
+});
+
 test('shared input helpers retain resolution presets, age bounds and upload contents', async () => {
     const context = createWidgetContext({ File });
     for (const [input, expected] of [[1.3, 1344], [1.5, 1536], [1.7, 1741], [0, 1024], [9, 4096], [Infinity, 4096], ['invalid', 1024]]) {
@@ -309,8 +317,9 @@ for (const initiator of ['creator client', 'Control Center widget']) {
 
 test('a failed status read releases the poll guard for a later successful read', async () => {
     const timers = new Map(), node = {};
-    let failed = true, reads = 0;
+    let failed = true, reads = 0, now = 0;
     const context = createWidgetContext({
+        Date: { now: () => now },
         setInterval(callback) { timers.set(1, callback); return 1; }, clearInterval: id => timers.delete(id),
         api: { fetchApi: async () => { reads++; if (failed) throw new Error('Offline'); return response({ model: { status: 'downloading' } }); } },
     });
@@ -321,6 +330,9 @@ test('a failed status read releases the poll guard for a later successful read',
     await timers.get(1)();
     assert.deepEqual(state.downloadStatus, {});
     failed = false;
+    await timers.get(1)();
+    assert.equal(reads, 1);
+    now = 2100;
     await timers.get(1)();
     assert.equal(reads, 2);
     assert.equal(state.downloadStatus.model.status, 'downloading');

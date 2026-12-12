@@ -154,7 +154,8 @@ async function assertPackedRows(zoom){
 const report=[];
 const targetedOnly=process.env.VNCCS_BROWSER_SCENARIO==='clone-naked';
 async function verifyClothesEncoderResolution() {
-    const fixture = fixtures.find(item => item.node.type === 'VNCCS_ClothesGenerator');
+    const fixture = structuredClone(fixtures.find(item => item.node.type === 'VNCCS_ClothesGenerator'));
+    fixture.node.widgets_values = [JSON.stringify({ui:{resolution_model_kind:'qi2'},pose_generation:{target_size:2048}})];
     for (const [size, zoom] of [[[980,760], 1], [[1180,760], 1], [fixture.node.size, fixture.scale]]) {
         await page.setViewportSize({width: Math.ceil(size[0]*zoom)+36, height: Math.ceil(size[1]*zoom)+36});
         await page.evaluate(item => setup(item), {...fixture, node: {...fixture.node, size}, zoom});
@@ -368,7 +369,7 @@ async function runScenarios() {
             assert.ok(stageLayout.stages.every(stage=>stage.top>=stageLayout.chain.top-1&&stage.bottom<=stageLayout.chain.bottom+1),'Completed stages must stay inside the footer');
             assert.ok(Math.max(...stageLayout.stages.map(stage=>stage.width))-Math.min(...stageLayout.stages.map(stage=>stage.width))<=1,'Completed stages must keep the same width');
             if(fixture.node.type==='VNCCS_EmotionsGenerator'){
-                await page.evaluate(()=>{widget.data.emotion_pairs.push({...widget.data.emotion_pairs[0],emotion:'Browser next stage'});widget.renderPreview();widget.renderChain();});
+                await page.evaluate(()=>{widget.data.emotion_pairs=[{costume:'Test',emotion:'Smile'},{costume:'Test',emotion:'Surprise'}];widget.syncStagesFromData();widget.renderPreview();widget.renderChain();});
             }
             const next=await page.evaluate(()=>widget.stages[1][0]);
             const entranceCount=await page.evaluate(()=>cardEntrances.length);

@@ -1,6 +1,6 @@
 """Flux Klein conditioning encoder assembled from native ComfyUI nodes."""
 
-import inspect
+from .runtime_cleanup import invoke_node
 from ..operation_logger import log_prompts
 
 try:
@@ -9,44 +9,10 @@ except Exception:  # pragma: no cover - only used outside ComfyUI
     comfy_nodes = None
 
 
-def _unwrap_node_output(value):
-    if hasattr(value, "result") and type(value).__name__ == "NodeOutput":
-        block_execution = getattr(value, "block_execution", None)
-        if block_execution:
-            raise RuntimeError(str(block_execution))
-        value = value.result
-    return value
-
-
 def _call_comfy_node(class_name, **kwargs):
     mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}) if comfy_nodes else {}
-    node_class = mappings.get(class_name)
-    if node_class is None:
-        raise RuntimeError(f"Required node '{class_name}' is not available. Update ComfyUI and restart it.")
-
-    instance = node_class()
-    candidates = []
-    function_name = getattr(node_class, "FUNCTION", None)
-    if function_name:
-        candidates.append(function_name)
-    candidates.extend(("encode", "upscale", "zero_out", "append", "generate", "get_size", "execute"))
-
-    for method_name in candidates:
-        method = getattr(instance, method_name, None)
-        if method is None:
-            continue
-        signature = inspect.signature(method)
-        accepts_kwargs = any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in signature.parameters.values()
-        )
-        accepted = kwargs if accepts_kwargs else {
-            key: value for key, value in kwargs.items() if key in signature.parameters
-        }
-        result = _unwrap_node_output(method(**accepted))
-        return result if isinstance(result, tuple) else (result,)
-
-    raise RuntimeError(f"Node '{class_name}' has no callable FUNCTION")
+    return invoke_node(mappings.get(class_name), class_name, kwargs,
+                       methods=("encode", "upscale", "zero_out", "append", "generate", "get_size"))
 
 
 def _image_dimensions(image, multiple=1):
@@ -168,12 +134,12 @@ class VNCCS_Flux_Klein_Encoder:
 
         conditioned = positive
         first_scaled_image = None
-        for image in (image1, image2, image3):
-            if image is None:
-                continue
-
+        references = (image for image in (image1, image2, image3) if image is not None)
+        for index, image in enumerate(references):
+            # Generation aligns the first available reference and keeps later references native.
+            align_reference = align_image1 and index == 0
             scaled = image
-            if not align_image1 or first_scaled_image is None:
+            if not align_image1 or align_reference:
                 scaled = _call_comfy_node(
                     "ImageScaleToTotalPixels",
                     image=image,
@@ -181,7 +147,7 @@ class VNCCS_Flux_Klein_Encoder:
                     megapixels=float(megapixels),
                     resolution_steps=int(resolution_steps),
                 )[0]
-            if align_image1 and first_scaled_image is None:
+            if align_reference:
                 width, height = _image_dimensions(scaled, multiple=32)
                 if (width, height) != _image_dimensions(scaled):
                     scaled = _call_comfy_node(

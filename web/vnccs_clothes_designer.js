@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON, storage, refreshPreviewImage, watchConnection, workflowScope } from "./vnccs_transport.js";
-import { createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, animateWizardRows, resolutionScaleMegapixels, resolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
+import { createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, animateWizardRows, resolutionScaleMegapixels, resolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
 
 const STYLE = `
 @import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
@@ -814,20 +814,7 @@ app.registerExtension({
     name: "VNCCS.ClothesDesigner",
 
     async setup() {
-        if (app._vnccsClothesQueuePatched) return;
-        app._vnccsClothesQueuePatched = true;
-        const queuePrompt = app.queuePrompt;
-        const origQueuePrompt = (...args) => queuePrompt.apply(app, args);
-        app.queuePrompt = async function(...args) {
-            const nodes = app.graph?._nodes?.filter(n => n.type === "ClothesDesigner") || [];
-            for (const node of nodes) {
-                if ([2, 4].includes(node.mode)) continue;
-                if (node._vnccsStateRestoreError) throw new Error(node._vnccsStateRestoreError);
-                if (node._vnccsClothesSelectionPending) throw new Error("Clothes Designer metadata is loading. Wait before running the workflow.");
-                node._randomizeSeedIfNeeded?.();
-            }
-            return origQueuePrompt(...args);
-        };
+        installQueuePreparation(app);
     },
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -886,7 +873,10 @@ app.registerExtension({
                     }
                 };
 
-                // Restore State Logic
+                const draftKey = () => {
+                    const owner = node.id != null && node.id !== -1 && workflowScope(node);
+                    return owner ? "VNCCS_ClothesDesigner_State:" + owner : null;
+                };
                 let saved = {};
                 try {
                     // Priority 1: Widget Data (Graph)
@@ -894,8 +884,13 @@ app.registerExtension({
                         saved = JSON.parse(dataWidget.value);
                     } else {
                         // Priority 2: LocalStorage (Session)
-                        const ls = storage.getItem("VNCCS_ClothesDesigner_State");
-                        if (ls) saved = JSON.parse(ls);
+                        const key = draftKey();
+                        const draft = key && storage.getItem(key);
+                        if (draft) saved = JSON.parse(draft);
+                        else {
+                            const legacy = storage.getItem("VNCCS_ClothesDesigner_State");
+                            if (legacy) saved = { gen_settings: JSON.parse(legacy)?.gen_settings };
+                        }
                     }
                     if (!saved || typeof saved !== "object" || Array.isArray(saved)
                         || ["costume_info", "character_info", "gen_settings"].some(key => saved[key] !== undefined
@@ -933,12 +928,17 @@ app.registerExtension({
                 const beginClothesWizardRequest = createRequestGuard(node);
                 const beginClothesUploadRequest = createRequestGuard(node);
 
+                let draftFailed = false;
                 const saveState = () => {
                     if (node._vnccsStateRestoreError) return;
-                    if (dataWidget) dataWidget.value = JSON.stringify(state);
-                    try {
-                        storage.setItem("VNCCS_ClothesDesigner_State", JSON.stringify(state));
-                    } catch (e) { console.warn("[VNCCS] ClothesDesigner: Error saving to localStorage", e); }
+                    const raw = JSON.stringify(state);
+                    if (dataWidget) dataWidget.value = raw;
+                    if (node.id == null || node.id === -1) return;
+                    const key = draftKey();
+                    if (key && !storage.setItem(key, raw)) {
+                        if (!draftFailed) console.warn("[VNCCS] Clothes Designer browser recovery unavailable. Save the current workflow to keep these changes.");
+                        draftFailed = true;
+                    } else draftFailed = false;
                 };
 
                 node._randomizeSeedIfNeeded = () => {
@@ -2419,15 +2419,12 @@ app.registerExtension({
                                 character: previewState.character,
                                 costume: previewState.costume || "",
                                 index: previewState.index,
+                                pose_id: previewState.poseIds?.[previewState.index] ?? null,
                                 count: previewState.count,
                             };
                         } else {
                             state.selected_preview_sprite = null;
                         }
-                        saveState();
-                    },
-                    onMissing: () => {
-                        state.selected_preview_sprite = null;
                         saveState();
                     },
                 });
@@ -2578,7 +2575,6 @@ app.registerExtension({
 
                 // Initial Load
                 const loadCharList = async () => {
-                    const isMounted = createRequestGuard(node)();
                     const currentList = beginCharacterListRequest();
                     const currentSelection = beginSelectionRequest();
                     const currentPreview = beginPreviewRequest();
@@ -2586,17 +2582,17 @@ app.registerExtension({
                     syncCostumeEditControls();
                     try {
                         const d = await checkedJSON("/vnccs/context_lists");
-                        if (!isMounted() || !currentList() || node._vnccsStateRestoreError) return;
+                        if (!currentList() || node._vnccsStateRestoreError) return;
                         if (!Array.isArray(d.characters)) throw new Error("Invalid character list.");
                         setClothesCoreLora();
                         syncGenerationControls();
 
                         const selectedCharacter = currentSelection()
-                            ? (d.characters.includes(state.character) ? state.character : d.characters[0] || "")
+                            ? (state.character || d.characters[0] || "")
                             : els.charSelect.value;
                         els.charSelect.innerHTML = "";
                         d.characters.forEach(c => els.charSelect.add(new Option(c, c)));
-                        if (!currentSelection()) {
+                        if (!currentSelection() || (selectedCharacter && !d.characters.includes(selectedCharacter))) {
                             if (selectedCharacter && !d.characters.includes(selectedCharacter)) {
                                 els.charSelect.add(new Option(selectedCharacter, selectedCharacter));
                             }
@@ -2618,9 +2614,9 @@ app.registerExtension({
                         if (currentPreview()) updatePreviewImage();
                         saveState();
                     } catch (error) {
-                        if (isMounted() && currentSelection()) showInfo("Character List Failed", error.message || String(error));
+                        if (currentSelection()) showInfo("Character List Failed", error.message || String(error));
                     } finally {
-                        if (isMounted() && currentSelection()) {
+                        if (currentSelection()) {
                             node._vnccsClothesSelectionPending = false;
                             syncCostumeEditControls();
                         }
@@ -2797,7 +2793,7 @@ app.registerExtension({
                         && (selectedPreview.costume || "") === previewCostume ? selectedPreview.index : undefined;
                     let url = `/vnccs/get_preview?character=${encodeURIComponent(character)}&costume=${encodeURIComponent(previewCostume)}&ts=${ts}`;
                     if (forceCache) url += "&force_cache=true";
-                    if (!forceCache) {
+                    if (!forceCache && selectedPreviewIndex == null) {
                         state.selected_preview_sprite = null;
                         saveState();
                     }
@@ -2809,6 +2805,7 @@ app.registerExtension({
                         await spritePreviewNavigator?.load(character, {
                             costume: previewCostume,
                             index: selectedPreviewIndex,
+                            poseId: selectedPreviewIndex == null ? null : selectedPreview.pose_id,
                             fallbackUrl: mediaURL(url),
                         });
                     }
@@ -2874,7 +2871,7 @@ app.registerExtension({
                 }, registerCleanup);
 
                 enableMiddleMouseCanvasPan(container);
-                attachHelpTooltips(container);
+                attachHelpTooltips(container, { owner: node });
                 node.addDOMWidget("clothes_designer_ui", "ui", container, {
                     serialize: false,
                     hideOnZoom: false

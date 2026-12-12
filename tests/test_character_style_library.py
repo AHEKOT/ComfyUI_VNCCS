@@ -353,7 +353,9 @@ def test_edited_style_rejects_late_render_and_preserves_current_preview(monkeypa
     saved = library.save_user_style_preview(old["id"], Image.new("RGB", (32, 32), "red"), old["revision"])
     preview = Path(saved["path"])
     original = preview.read_bytes()
+    assert library.style_preview_url(old["id"], style=old)
     current = library.save_user_style({**old, "prompt": "Blue paint"})
+    assert not library.style_preview_url(current["id"], style=current)
     library_bytes = Path(library.USER_CHARACTER_STYLES_PATH).read_bytes()
     with pytest.raises(library.StorageConflictError, match="changed during rendering"):
         library.save_user_style_preview(old["id"], Image.new("RGB", (32, 32), "red"), old["revision"])

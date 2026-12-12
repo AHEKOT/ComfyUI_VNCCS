@@ -140,17 +140,16 @@ test(`Clothes field saves keep the newest draft after an earlier ${firstFails ? 
 }
 
 for (const characters of [[], ['Alice']]) {
-    test(`Clothes inventory ${JSON.stringify(characters)} replaces the restored missing character`, async () => {
+    test(`Clothes inventory ${JSON.stringify(characters)} retains the restored missing character`, async () => {
         const contexts = deferred(), h = setup({ contexts, nativeCharacterSelect: true });
         h.configure({ character: 'Missing Bob', costume: 'Dress', costume_info: { top: 'authored silk' } });
         contexts.resolve(response({ characters }));
         await h.context.initialLoad;
-        const expected = characters[0] || '';
-        assert.equal(h.els.charSelect.value, expected);
-        assert.equal(h.serialize().character, expected);
-        assert.equal(h.serialize().costume_info.top, expected ? 'disk cotton' : '');
-        assert.ok(!h.els.charSelect.options.some(option => option.value === 'Missing Bob'));
-        if (!expected) assert.equal(h.els.costSel.options.length, 0);
+        assert.equal(h.els.charSelect.value, 'Missing Bob');
+        assert.equal(h.serialize().character, 'Missing Bob');
+        assert.equal(h.serialize().costume_info.top, 'authored silk');
+        assert.ok(h.els.charSelect.options.some(option => option.value === 'Missing Bob'));
+        for (const name of characters) assert.ok(h.els.charSelect.options.some(option => option.value === name));
     });
 }
 
@@ -159,9 +158,9 @@ test('Clothes configure rechecks an unavailable character after inventory has lo
     await h.context.initialLoad;
     h.configure({ character: 'Missing Bob', costume: 'Dress', costume_info: { top: 'restored wool' } });
     await h.context.initialLoad;
-    assert.equal(h.els.charSelect.value, 'Alice');
-    assert.equal(h.serialize().character, 'Alice');
-    assert.equal(h.serialize().costume_info.top, 'disk cotton');
+    assert.equal(h.els.charSelect.value, 'Missing Bob');
+    assert.equal(h.serialize().character, 'Missing Bob');
+    assert.equal(h.serialize().costume_info.top, 'restored wool');
 });
 
 for (const failure of ['http', 'schema', 'network']) {

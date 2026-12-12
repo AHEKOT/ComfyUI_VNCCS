@@ -76,7 +76,7 @@ def test_debug_failure_preserves_traceback(caplog):
     assert caplog.records[-1].exc_info[0] is ValueError
 
 
-def test_full_info_diagnostics_preserve_prompts_and_error_tracebacks(caplog):
+def test_info_reports_prompt_length_and_preserves_error_tracebacks(caplog):
     prompt = "Framing: full body\n" + "character detail " * 300
     with caplog.at_level(logging.INFO, logger="VNCCS"):
         log_event("prompts", component="Creator", positive=prompt, truncate=False)
@@ -84,14 +84,30 @@ def test_full_info_diagnostics_preserve_prompts_and_error_tracebacks(caplog):
             raise ValueError("generation failed")
         except ValueError:
             log_event("exception", component="Creator", level="error", exc_info=True, truncate=False)
-    assert summaries(caplog)[0]["positive"] == prompt
-    assert json.dumps(prompt, ensure_ascii=False) in caplog.records[0].getMessage()
+    assert summaries(caplog)[0]["positive_chars"] == len(prompt)
+    assert "positive" not in summaries(caplog)[0]
+    assert "character detail" not in caplog.records[0].getMessage()
     assert caplog.records[-1].exc_info[0] is ValueError
+
+
+def test_info_omits_model_text_and_editor_state_even_from_structured_logs(caplog):
+    text = "Private clothing brief"
+    with caplog.at_level(logging.INFO, logger="VNCCS"):
+        log_prompts("Wizard", system=text, user=text, negative="")
+        log_event("text_generation_input", system_prompt=text, prompt=text, display_text=text)
+        log_event("text_generation_output", output=text, display_text=text)
+        log_event("generation_settings", settings={"details": text}, width=512, display_text=text)
+    records = summaries(caplog)
+    assert len(records) == 4
+    assert text not in caplog.text and text not in json.dumps(records)
+    assert records[0]["negative_chars"] == 0
+    assert records[1]["prompt_chars"] == records[2]["output_chars"] == len(text)
+    assert records[3]["width"] == 512
 
 
 def test_readable_blocks_keep_real_line_breaks_and_complete_text(caplog):
     prompt = "Draw an image of a character in the following style: Ink\nStyle reference: Example\n" + "Detailed description " * 300
-    with caplog.at_level(logging.INFO, logger="VNCCS"):
+    with caplog.at_level(logging.DEBUG, logger="VNCCS"):
         log_event("prompts", component="Creator", context="QI2 encoded preview", positive=prompt,
                   truncate=False, display_text=f"Positive prompt:\n{prompt}")
     message = caplog.records[-1].getMessage()
@@ -101,17 +117,17 @@ def test_readable_blocks_keep_real_line_breaks_and_complete_text(caplog):
     assert summaries(caplog)[0]["positive"] == prompt
 
 
-def test_model_prompt_blocks_are_complete_scoped_and_visible_at_info(caplog):
+def test_model_prompt_blocks_are_complete_scoped_and_visible_at_debug(caplog):
     positive = "Tailored coat\n" + "silver embroidery " * 400
 
     @logged_operation("ClothesDesigner", "preview")
     def generate(unique_id):
         log_prompts("QI2 conditioning", positive=positive, negative="", system=None)
 
-    with caplog.at_level(logging.INFO, logger="VNCCS"):
+    with caplog.at_level(logging.DEBUG, logger="VNCCS"):
         generate("753")
     record = next(record for record in caplog.records if record.vnccs["event"] == "prompts")
-    assert record.levelno == logging.INFO
+    assert record.levelno == logging.DEBUG
     assert record.vnccs["positive"] == positive
     assert record.vnccs["negative"] == ""
     assert "system" not in record.vnccs

@@ -414,6 +414,8 @@ try {
                 const host=document.createElement('div');host.className='vnccs-creator-container';
                 Object.assign(host.style,{position:'fixed',left:'-100000px',width:(1280/.67)+'px',height:'800px'});
                 const row=document.createElement('div');row.className='vnccs-creator-top-row';
+                // Background's width reference is the original Creator panel, before its grid gap correction.
+                row.style.gridTemplateColumns='30% 35% 35%';
                 for(let i=0;i<3;i++)row.appendChild(document.createElement('div'));host.append(row);document.body.append(host);
                 const generation=row.lastElementChild.getBoundingClientRect().width;host.remove();
                 const old=document.createElement('div');Object.assign(old.style,{position:'fixed',left:'-100000px',display:'grid',zoom:'.67',gap:'12px',width:widget.container.querySelector('.bg-background').clientWidth+'px',gridTemplateColumns:'minmax(360px,1fr) minmax(240px,calc((100% - 24px)*.21875)) '+(generation/.67)+'px'});

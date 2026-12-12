@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON } from "./vnccs_transport.js";
 import { presetSelection } from "./character_presets.mjs";
-import { createTraitInput, createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, createLoadingOverlay, injectStyles, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, registerCleanup, animateWizardRows, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
+import { createTraitInput, createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, createLoadingOverlay, injectStyles, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, registerCleanup, animateWizardRows, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
 
 // --- STYLES: Sakura Archive Design System ---
 const STYLE = `
@@ -953,17 +953,7 @@ ${SAKURA_THEME_CSS}
 app.registerExtension({
     name: "VNCCS.CharacterCloner",
     async setup() {
-        if (app._vnccsClonerQueuePatched) return;
-        app._vnccsClonerQueuePatched = true;
-        const queuePrompt = app.queuePrompt;
-        app.queuePrompt = async function (...args) {
-            for (const node of app.graph?._nodes || []) {
-                if (node.type === "CharacterCloner" && ![2, 4].includes(node.mode) && node._vnccsStateRestoreError) {
-                    throw new Error(node._vnccsStateRestoreError);
-                }
-            }
-            return queuePrompt.apply(app, args);
-        };
+        installQueuePreparation(app);
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name === "CharacterCloner") {
@@ -1163,7 +1153,6 @@ app.registerExtension({
                     restoredInfoCharacter = null;
                     if (dataWidget) {
                         try {
-                            console.log("[VNCCS] Loading State from widget_data:", dataWidget.value);
                             const hasStoredState = !!dataWidget.value && dataWidget.value !== "{}";
                             const parsed = JSON.parse(dataWidget.value || "{}");
                             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
@@ -2271,14 +2260,12 @@ app.registerExtension({
                         if (r.ok) {
                             const data = await r.json();
                             if (!isCurrent()) return;
-                            console.log("[VNCCS] Auto-Gen Success. Data:", data);
 
                             const rowKeys = ["race", "skin_color", "body", "face", "hair", "eyes", "additional_details", "aesthetics"];
                             const nextSex = String(data.sex || data.gender || state.character_info.sex || "").trim().toLowerCase();
                             const wizardRows = typeof els === "undefined" ? [] : rowKeys.map(key => els._wizardRows?.[key]);
                             animateWizardRows(wizardRows, () => {
                                 Object.assign(state.character_info, data);
-                                console.log("[VNCCS] State Updated:", state.character_info);
                                 updateUIFromState();
                                 console.log("[VNCCS] UI Updated.");
                                 saveState();
@@ -2408,7 +2395,7 @@ app.registerExtension({
 
                 // ADD WIDGET
                 enableMiddleMouseCanvasPan(container);
-                attachHelpTooltips(container);
+                attachHelpTooltips(container, { owner: node });
                 node.addDOMWidget("ui", "ui", container, { serialize: false, hideOnZoom: false });
                 syncDOMWidgetWidthSoon(node, "ui");
 

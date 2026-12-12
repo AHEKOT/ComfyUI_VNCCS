@@ -10,6 +10,7 @@ from test_proxy_runtime import generator_module
 @pytest.mark.parametrize("class_name", ["TextEncodeQwenImage21", "MiniMaxH3ReferenceToVideo", "TextGenerate"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_native_inference_logs_exact_prompts_before_execution(generator_module, monkeypatch, caplog, class_name, fail):
+    caplog.set_level("DEBUG", logger="VNCCS")
     prompt = "A winter outfit\n" + "embroidered coat " * 350
     negative = "unwanted background " * 300
     system = "Preserve every requested clothing detail.\n" * 100

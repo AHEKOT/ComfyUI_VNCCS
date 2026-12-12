@@ -319,15 +319,15 @@ def screen_matte_batch(images, tolerance=0.15, softness=0.12, despill_strength=0
                        edge_width=3, matte_cleanup=0.1, foreground_recover=0.35,
                        edge_decontaminate=0.75, edge_choke=0.08,
                        output_mode="straight_rgba", processing_device=None):
-    """Process one BHWC batch with a single host/device transfer each way."""
+    """Keep only one frame and its intermediate results on the processing device."""
     if images.ndim != 4:
         raise ValueError("screen_matte_batch expects a BHWC image tensor")
     output_device = images.device
     device = processing_device if processing_device is not None else _processing_device(images)
-    working = images.to(device=device, dtype=torch.float32).clamp(0, 1)
-    results = [
-        screen_matte(
-            frame,
+    outputs = None
+    for index, frame in enumerate(images):
+        results = screen_matte(
+            frame.to(device=device, dtype=torch.float32).clamp(0, 1),
             tolerance=tolerance,
             softness=softness,
             despill_strength=despill_strength,
@@ -339,6 +339,9 @@ def screen_matte_batch(images, tolerance=0.15, softness=0.12, despill_strength=0
             output_mode=output_mode,
             processing_device=device,
         )
-        for frame in working
-    ]
-    return tuple(torch.stack(items).to(output_device) for items in zip(*results))
+        if outputs is None:
+            outputs = tuple(item.new_empty((len(images), *item.shape), device=output_device) for item in results)
+        for target, result in zip(outputs, results):
+            target[index].copy_(result)
+        del result, results
+    return outputs or ()

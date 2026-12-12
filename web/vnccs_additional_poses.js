@@ -11,7 +11,7 @@ const NODE = "VNCCS_AdditionalPoses";
 const WIDGET = "additional_poses_ui";
 const CATALOG = "/vnccs/additional_poses/catalog";
 const FIELDS = ["character", "costume", "emotion"];
-const availableSelection = (choices, saved) => choices.includes(saved) ? saved : choices[0] || "";
+const availableSelection = (choices, saved) => saved || choices[0] || "";
 const CSS = `
 @import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
 ${SAKURA_INTERACTION_CSS}
@@ -244,7 +244,7 @@ class AdditionalPosesWidget {
             const character = this.restoreError ? "" : availableSelection(characters, this.state.character);
             this.renderChoices();
             let costumes = [], costume = "", emotions = [], profile = null;
-            if (character) {
+            if (character && characters.includes(character)) {
                 const query = new URLSearchParams({ character });
                 [{ costumes }, profile] = await Promise.all([
                     checkedJSON(`${CATALOG}?${query}`),
@@ -252,7 +252,7 @@ class AdditionalPosesWidget {
                 ]);
                 if (!current()) return;
                 costume = availableSelection(costumes, character === this.state.character ? this.state.costume : "");
-                if (costume) {
+                if (costume && costumes.includes(costume)) {
                     query.set("costume", costume);
                     ({ emotions } = await checkedJSON(`${CATALOG}?${query}`));
                     if (!current()) return;
@@ -260,6 +260,7 @@ class AdditionalPosesWidget {
             }
             const previous = this.state;
             const sameCharacter = character === previous.character;
+            if (sameCharacter && character && !characters.includes(character)) costume = previous.costume;
             const sameCostume = sameCharacter && costume === previous.costume;
             const emotion = availableSelection(emotions.map(item => item.name), sameCostume ? previous.emotion : "");
             const sprites = emotions.find(item => item.name === emotion)?.sprites || [];
@@ -298,6 +299,7 @@ class AdditionalPosesWidget {
         const index = sprites.findIndex(sprite => sprite.name === this.state.sprite);
         let message;
         if (this.restoreError) message = "Could not restore the saved selection. Choose a character to continue.";
+        else if (this.state.sprite && index < 0) message = "Saved selection unavailable. Choose another sprite or refresh the library.";
         else if (!this.state.character) message = "No saved characters.";
         else if (!this.state.costume) message = "No saved costumes.";
         else message = "No sprites in this costume.";

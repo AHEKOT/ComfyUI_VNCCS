@@ -376,6 +376,7 @@ def test_empty_custom_style_does_not_create_an_empty_reference_block(monkeypatch
 
 @pytest.mark.parametrize("mode", ["illustrious", "anima"])
 def test_non_qi2_conditioning_keeps_direct_style_prompt(monkeypatch, caplog, mode):
+    caplog.set_level("DEBUG", logger="VNCCS")
     info = {"style": "fortiche_arcane", "age": 30, "eyes": "blue eyes"}
     positive, negative = creator.CharacterCreatorV2.construct_prompt(info, mode)
     encoded = []

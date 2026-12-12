@@ -5,7 +5,7 @@ def studio_node():
     import nodes
 
     studio = getattr(nodes, "NODE_CLASS_MAPPINGS", {}).get("VNCCS_PoseStudio")
-    if studio is None:
+    if studio is None or not all(callable(getattr(studio, name, None)) for name in ("INPUT_TYPES", "IS_CHANGED", "generate")):
         raise RuntimeError("VNCCS Pose Manager requires VNCCS-Utils Pose Studio. Install or enable VNCCS-Utils.")
     return studio
 
@@ -21,7 +21,10 @@ class VNCCS_PoseManager:
     def INPUT_TYPES(cls):
         try:
             inputs = studio_node().INPUT_TYPES()
-        except RuntimeError:
+            kind, options = inputs["required"]["pose_data"]
+            if not isinstance(options, dict):
+                raise TypeError("Invalid Pose Studio input")
+        except (RuntimeError, KeyError, TypeError, ValueError):
             # Keep existing workflows readable while the dependency is unavailable.
             inputs = {
                 "required": {"pose_data": ("STRING", {"multiline": True, "dynamicPrompts": False})},
@@ -30,7 +33,7 @@ class VNCCS_PoseManager:
                              "animation_image_batch": ("BOOLEAN", {"default": False})},
                 "hidden": {"unique_id": "UNIQUE_ID"},
             }
-        kind, options = inputs["required"]["pose_data"]
+            kind, options = inputs["required"]["pose_data"]
         return {**inputs, "required": {**inputs["required"], "pose_data":
             (kind, {**options, "default": '{"export":{"interface_mode":"manager"}}'})}}
 

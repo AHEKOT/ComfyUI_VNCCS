@@ -2,7 +2,7 @@
 from ..operation_logger import log_event, log_stage, log_prompts
 
 import os
-import inspect
+from .runtime_cleanup import invoke_node, node_outputs, NodeUnavailable
 import math
 import platform
 import threading
@@ -66,15 +66,7 @@ def _flatten_image_tensors(value):
     return []
 
 def _normalize_image_batch(value, target_hw=None, stage="utils batch"):
-    items = []
-    for item in _flatten_image_tensors(value):
-        if not torch.is_tensor(item):
-            continue
-        if not torch.is_floating_point(item):
-            item = item.float()
-        if item.numel() and item.max() > 1.5:
-            item = item / 255.0
-        items.append(item.clamp(0.0, 1.0))
+    items = [_ensure_float01(item) for item in _flatten_image_tensors(value)]
     if not items:
         return value
     if target_hw is None:
@@ -103,13 +95,22 @@ def _normalize_image_batch(value, target_hw=None, stage="utils batch"):
     return torch.cat(normalized, dim=0)
 
 def _ensure_float01(tensor: torch.Tensor) -> torch.Tensor:
-    """Normalize tensor to float in [0, 1] range."""
-    t = tensor
-    if not torch.is_floating_point(t):
-        t = t.float()
-    if t.max() > 1.5:
-        t = t / 255.0
-    return t.clamp(0.0, 1.0)
+    """Normalize each image independently, preserving unit alpha on float RGB data."""
+    if tensor.dtype == torch.uint8:
+        return tensor.float() / 255.0
+    t = tensor if torch.is_floating_point(tensor) else tensor.float()
+    if not t.numel():
+        return t
+
+    def normalize(values):
+        axes = (1, 2, 3) if values.ndim == 4 else tuple(range(values.ndim))
+        byte_range = values.detach().amax(dim=axes, keepdim=True) > 1.5
+        return (values / torch.where(byte_range, 255.0, 1.0).to(values.dtype)).clamp(0, 1)
+
+    if t.ndim == 4 and t.shape[-1] == 4:
+        return torch.cat((normalize(t[..., :3]), normalize(t[..., 3:])), dim=-1)
+    return normalize(t)
+
 
 def _box_blur_2d(mask: torch.Tensor, radius: int) -> torch.Tensor:
     if radius <= 0:
@@ -160,57 +161,17 @@ def _get_comfy_node_class(class_names):
             return cls
     return None
 
-def _is_comfy_node_output(value):
-    return hasattr(value, "result") and hasattr(value, "args") and type(value).__name__ == "NodeOutput"
-
 def _unwrap_node_result(value):
-    if _is_comfy_node_output(value):
-        block_execution = getattr(value, "block_execution", None)
-        if block_execution:
-            raise RuntimeError(str(block_execution))
-        value = getattr(value, "result", None)
-    if isinstance(value, tuple) and len(value) == 1:
-        return value[0]
-    return value
+    result = value if isinstance(value, tuple) else node_outputs(value)
+    return result[0] if len(result) == 1 else result
+
 
 def _call_registered_node(class_names, method_names=None, **kwargs):
     cls = _get_comfy_node_class(class_names)
-    if cls is None:
-        raise RuntimeError(f"Required node '{'/'.join(class_names)}' is not available")
+    methods = (*tuple(method_names or ()), "segment", "segment_image")
+    result = invoke_node(cls, "/".join(class_names), kwargs, methods=methods)
+    return _unwrap_node_result(result)
 
-    instance = cls()
-    candidates = []
-    function_name = getattr(cls, "FUNCTION", None)
-    if function_name:
-        candidates.append(function_name)
-    if method_names:
-        candidates.extend(method_names)
-    candidates.extend(("execute", "process", "process_image", "load_model", "loadmodel", "load", "segment", "segment_image"))
-
-    for method_name in candidates:
-        method = getattr(instance, method_name, None)
-        if method is None:
-            continue
-        signature = inspect.signature(method)
-        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
-        accepted = kwargs if accepts_kwargs else {key: value for key, value in kwargs.items() if key in signature.parameters}
-        while True:
-            try:
-                result = method(**accepted)
-                break
-            except TypeError as exc:
-                message = str(exc)
-                marker = "unexpected keyword argument "
-                if marker not in message:
-                    raise
-                unexpected = message.split(marker, 1)[1].strip().strip("'\"")
-                if unexpected not in accepted:
-                    raise
-                accepted = dict(accepted)
-                accepted.pop(unexpected, None)
-        return _unwrap_node_result(result)
-
-    raise RuntimeError(f"Node '{'/'.join(class_names)}' has no callable FUNCTION")
 
 def _sam3_model_dir():
     if folder_paths is None or not getattr(folder_paths, "models_dir", None):
@@ -242,7 +203,7 @@ def _ensure_sam3_model_available():
     if existing:
         return filename
     if hf_hub_download is None:
-        raise RuntimeError(
+        raise NodeUnavailable(
             "SAM3 model is missing and huggingface_hub is not installed. "
             f"Install huggingface_hub or place '{filename}' in '{_sam3_model_dir()}'."
         )
@@ -265,15 +226,15 @@ def _ensure_sam3_model_available():
                 local_dir=target_dir,
                 token=False,
             )
-        except Exception as exc:
-            raise RuntimeError(
+        except OSError as exc:
+            raise NodeUnavailable(
                 "Failed to download SAM3 model. "
                 f"Place '{filename}' in '{target_dir}' manually or check access to Hugging Face repo '{repo_id}'. "
                 f"Original error: {exc}"
             ) from exc
 
         if not os.path.exists(path):
-            raise RuntimeError(f"SAM3 download completed but '{path}' was not created")
+            raise NodeUnavailable(f"SAM3 download completed but '{path}' was not created")
         log_event("asset_ready", component="SAM3", file=os.path.basename(path))
         return filename
 
@@ -359,8 +320,10 @@ class VNCCS_MaskExtractor:
         if img.ndim == 3:
             img = img.unsqueeze(0)
             added_batch = True
+        if img.ndim != 4 or img.shape[-1] not in (1, 3, 4):
+            raise ValueError("Expected grayscale, RGB or RGBA images")
         if img.shape[-1] < 4:
-            out = img[..., :3]
+            out = img.expand(*img.shape[:-1], 3) if img.shape[-1] == 1 else img
             return (out.squeeze(0) if added_batch else out,)
         rgb = img[..., :3]
         alpha = img[..., 3]
@@ -462,7 +425,7 @@ class VNCCSChromaKey:
                         output_mode=output_mode,
                         sam3_settings=sam3_settings,
                     )
-                except Exception as exc:
+                except (NodeUnavailable, ImportError, FileNotFoundError, NotImplementedError) as exc:
                     log_event('fallback', component='ImageProcessing', level='warning', message=f'SAM3 recovery failed; using chroma key without recovery: {type(exc).__name__}: {exc}', error=str(exc))
 
         if len(image.shape) == 4 and matte_method == "screen_matte":

@@ -21,9 +21,24 @@ if logger.level == logging.NOTSET:
 _current_operation = ContextVar("vnccs_log_operation", default=None)
 
 
+_TEXT_EVENTS = {"prompts", "text_generation_input", "text_generation_output", "conditioning", "wizard_output"}
+_TEXT_FIELDS = {"positive", "negative", "system", "user", "prompt", "system_prompt", "negative_prompt", "output"}
+
+
 def log_event(event, *, component=None, level="info", exc_info=False, truncate=True, display_text=None, **fields):
     """Emit one searchable line; full diagnostics use truncate=False."""
     severity = getattr(logging, level.upper())
+    if severity == logging.INFO and (event in _TEXT_EVENTS or event == "generation_settings"):
+        # Keep both the rendered message and LogRecord.vnccs free of creative text at INFO.
+        if logger.isEnabledFor(logging.DEBUG):
+            severity = logging.DEBUG
+        else:
+            display_text = None
+            fields.pop("settings", None)
+            for key in sorted(_TEXT_FIELDS.intersection(fields)):
+                value = fields.pop(key)
+                if value is not None:
+                    fields[f"{key}_chars"] = len(str(value))
     if not logger.isEnabledFor(severity):
         return
     context = _current_operation.get() or {}
@@ -73,7 +88,7 @@ def log_stage(stage, status="running", *, current=None, total=None, **fields):
 
 
 def log_prompts(context, **prompts):
-    """Show the exact text sent to a model at INFO, including empty negatives."""
+    """Log prompt lengths by default and exact model inputs at DEBUG, including empty negatives."""
     prompts = {role: text for role, text in prompts.items() if text is not None}
     component = (_current_operation.get() or {}).get("component", "Generation")
     log_event("prompts", component=component, context=context, truncate=False,

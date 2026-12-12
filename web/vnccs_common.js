@@ -280,6 +280,31 @@ export function animateWizardRows(rows, apply, options = {}) {
     });
 }
 
+export function installQueuePreparation(app) {
+    if (app._vnccsQueuePrepared || typeof app.queuePrompt !== "function") return;
+    const queuePrompt = app.queuePrompt;
+    app._vnccsQueuePrepared = true;
+    app.queuePrompt = async function (...args) {
+        const nodes = (app.graph?._nodes || []).filter(node => ![2, 4].includes(node.mode));
+        for (const node of nodes) {
+            if (node._vnccsStateRestoreError) throw new Error(node._vnccsStateRestoreError);
+            if (node._vnccsClothesSelectionPending) throw new Error("Clothes Designer metadata is loading. Wait before running the workflow.");
+            if (node.backgroundCreator?.restoring || node.backgroundCreator?.busy) throw new Error("Wait for Background Creator to finish its current operation.");
+            if (node.backgroundCreator?.missingBackground) throw new Error("Select an available background before running.");
+            if (node.type === "EmotionGeneratorV2" && node._validateBeforeQueue?.() === false) return;
+        }
+        for (const node of nodes) {
+            if (node._vnccsCharacterGeneratorSyncBeforeQueue && await node._vnccsCharacterGeneratorSyncBeforeQueue() === false) return;
+        }
+        for (const node of nodes) {
+            if (["CharacterCreatorV2", "ClothesDesigner", "EmotionGeneratorV2"].includes(node.type)) node._randomizeSeedIfNeeded?.();
+            node.backgroundCreator?.randomizeSeedIfNeeded();
+        }
+        for (const node of nodes) node._vnccsCharacterGeneratorWidget?.prepareQueuedRun();
+        return queuePrompt.apply(this, args);
+    };
+}
+
 export function installResolvedSeedTransport(app, nodeTypes, inputName = "widget_data") {
     if (typeof app.graphToPrompt !== "function") return;
     if (!app._vnccsResolvedSeedInputs) {
@@ -314,6 +339,7 @@ export function createControlCenterClient(repoId, hasRequiredFamilies, state, re
     let configRequest = 0;
     let polling = false;
     let pollingRevision = 0;
+    let failures = 0, retryAfter = 0;
     const fetchConfig = async (force = false) => {
         if (!isMounted()) return state.config;
         const request = ++configRequest;
@@ -374,13 +400,14 @@ export function createControlCenterClient(repoId, hasRequiredFamilies, state, re
     };
 
     const refreshDownloadStatus = async () => {
-        if (!isMounted() || polling) return;
+        if (!isMounted() || polling || Date.now() < retryAfter) return;
         polling = true;
         const revision = pollingRevision;
         try {
             const response = await api.fetchApi(`/vnccs/manager/status?repo_id=${encodeURIComponent(repoId)}`);
-            if (!response.ok) return;
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const status = await response.json();
+            failures = 0;
             if (!isMounted() || revision !== pollingRevision) return;
             state.downloadStatus = status;
             const active = Object.values(state.downloadStatus || {}).some(item => ["queued", "downloading"].includes(item?.status));
@@ -390,8 +417,11 @@ export function createControlCenterClient(repoId, hasRequiredFamilies, state, re
             } else {
                 render();
             }
-        } catch (_) {}
-        finally { polling = false; }
+        } catch (error) {
+            if (!isMounted() || revision !== pollingRevision) return;
+            if (!failures) console.warn("[VNCCS] Download status unavailable. Showing last known state.", error);
+            retryAfter = Date.now() + Math.min(30000, 2000 * 2 ** failures++);
+        } finally { polling = false; }
     };
 
     const startPolling = () => {
@@ -934,7 +964,7 @@ export function createSpritePreviewNavigator({
         else show(index);
     };
 
-    const load = async (character, { costume = "", index, fallbackUrl = "" } = {}) => {
+    const load = async (character, { costume = "", index, poseId, fallbackUrl = "" } = {}) => {
         if (disposed) return;
         invalidate();
         spriteUrls = null;
@@ -955,6 +985,8 @@ export function createSpritePreviewNavigator({
 
         setLoading(true);
         // Display the image independently of the optional navigation count, including retries.
+        const explicit = poseId != null || index != null;
+        if (explicit) state.fallbackUrl = "";
         const loadingFallback = !!state.fallbackUrl;
         if (loadingFallback) showFallback(state.fallbackUrl);
         const loadRequestId = state.requestId;
@@ -965,7 +997,15 @@ export function createSpritePreviewNavigator({
             if (!isCurrent(loadRequestId)) return;
             const meta = response.ok ? await response.json() : {};
             if (!isCurrent(loadRequestId)) return;
+            state.poseIds = Array.isArray(meta.pose_ids) ? meta.pose_ids : [];
             state.count = Number(meta.count || 0);
+            if (poseId != null) index = state.poseIds.indexOf(poseId);
+            if (explicit && !(index >= 0 && index < state.count)) {
+                state.index = -1;
+                applyMissing("Selected pose unavailable. Select another pose.", true);
+                onError?.({ ...state, error: new Error("Selected pose is unavailable") });
+                return;
+            }
             if (state.count <= 0) {
                 if (!loadingFallback) showFallback(state.fallbackUrl);
                 return;
@@ -1298,7 +1338,7 @@ export function setHelpText(element, text) {
     return element;
 }
 
-export function attachHelpTooltips(root, { delay = 1800 } = {}) {
+export function attachHelpTooltips(root, { delay = 1800, owner = null } = {}) {
     if (!root || root._vnccsHelpTooltipsAttached) return;
     root._vnccsHelpTooltipsAttached = true;
 
@@ -1327,29 +1367,25 @@ export function attachHelpTooltips(root, { delay = 1800 } = {}) {
         }, delay);
     };
 
-    root.addEventListener("mouseover", (event) => {
+    const enter = event => {
         const anchor = event.target?.closest?.("[data-vnccs-help]");
-        if (!anchor || !root.contains(anchor)) return;
-        schedule(anchor);
-    }, true);
-
-    root.addEventListener("focusin", (event) => {
-        const anchor = event.target?.closest?.("[data-vnccs-help]");
-        if (!anchor || !root.contains(anchor)) return;
-        schedule(anchor);
-    }, true);
-
-    root.addEventListener("mouseout", (event) => {
-        if (!activeAnchor) return;
-        if (event.relatedTarget && activeAnchor.contains(event.relatedTarget)) return;
-        clear();
-    }, true);
-
-    root.addEventListener("focusout", clear, true);
-    root.addEventListener("mousedown", clear, true);
-    root.addEventListener("wheel", clear, true);
+        if (anchor && root.contains(anchor)) schedule(anchor);
+    };
+    const leave = event => {
+        if (activeAnchor && !activeAnchor.contains(event.relatedTarget)) clear();
+    };
+    const listeners = { mouseover: enter, focusin: enter, mouseout: leave, focusout: clear, mousedown: clear, wheel: clear };
+    for (const [type, listener] of Object.entries(listeners)) root.addEventListener(type, listener, true);
     window.addEventListener("blur", clear);
-    registerCleanup(root._node || root, () => window.removeEventListener("blur", clear));
+    const dispose = () => {
+        if (!root._vnccsHelpTooltipsAttached) return;
+        delete root._vnccsHelpTooltipsAttached;
+        clear();
+        for (const [type, listener] of Object.entries(listeners)) root.removeEventListener(type, listener, true);
+        window.removeEventListener("blur", clear);
+    };
+    if (owner) registerCleanup(owner, dispose);
+    return dispose;
 }
 
 // Shared CSS for modal/loading overlay (injected once)

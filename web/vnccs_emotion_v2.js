@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, storage } from "./vnccs_transport.js";
-import { showModal as showCommonModal, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, createRequestGuard, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, createSpritePreviewNavigator, createControlCenterClient, showModelDownloadDialog, installResolvedSeedTransport } from "./vnccs_common.js";
+import { showModal as showCommonModal, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, createRequestGuard, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createControlCenterClient, showModelDownloadDialog, installResolvedSeedTransport } from "./vnccs_common.js";
 
 // --- CSS STYLES: Sakura Archive Design System ---
 const STYLE = `
@@ -1120,18 +1120,7 @@ app.registerExtension({
 
     async setup() {
         installResolvedSeedTransport(app, ["EmotionGeneratorV2"], "generation_settings");
-        const queuePrompt = app.queuePrompt;
-        const origQueuePrompt = (...args) => queuePrompt.apply(app, args);
-        app.queuePrompt = async function(...args) {
-            const nodes = app.graph?._nodes?.filter(n => n.type === "EmotionGeneratorV2" && n.mode !== 2 && n.mode !== 4) || [];
-            for (const node of nodes) {
-                node._randomizeSeedIfNeeded?.();
-                if (node._validateBeforeQueue && !node._validateBeforeQueue()) {
-                    return; // block queue, modal already shown inside _validateBeforeQueue
-                }
-            }
-            return origQueuePrompt(...args);
-        };
+        installQueuePreparation(app);
     },
 
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
@@ -1318,6 +1307,8 @@ app.registerExtension({
                     selectedPreviewSprite: null,
                     selectedPoseIndices: null,
                     poseCount: 0,
+                    poseIds: null,
+                    costumePoses: null,
                     gen: parseGenerationSettings()
                 };
                 restorePoseSelectionFromGenerationSettings();
@@ -1441,7 +1432,7 @@ app.registerExtension({
                     const poseCount = Math.max(0, Number(state.poseCount) || 0);
                     return Array.from(state.selectedPoseIndices)
                         .filter(index => Number.isInteger(index) && index > 0
-                            && (poseCount <= 0 || index <= poseCount))
+                            && (state.poseIds || poseCount <= 0 || index <= poseCount))
                         .sort((a, b) => a - b);
                 }
 
@@ -1468,6 +1459,7 @@ app.registerExtension({
 
                 function selectedPoseCount() {
                     if (state.poseCount <= 0) return 0;
+                    if (state.poseIds) return state.poseIds.filter(isPoseSelected).length;
                     return state.selectedPoseIndices === null
                         ? state.poseCount
                         : selectedPoseIndexList().filter(index => index <= state.poseCount).length;
@@ -1481,8 +1473,9 @@ app.registerExtension({
                         ? `${selectedCount}/${count} selected`
                         : "No poses";
                     poseSelectionGrid.innerHTML = "";
-                    const currentIndex = Number(state.selectedPreviewSprite?.index ?? -1) + 1;
-                    for (let index = 1; index <= count; index++) {
+                    const ids = state.poseIds ?? Array.from({ length: count }, (_, i) => i + 1);
+                    const currentIndex = ids[state.selectedPreviewSprite?.index ?? -1];
+                    for (const [position, index] of ids.entries()) {
                         const chip = document.createElement("button");
                         chip.type = "button";
                         chip.className = "ems-pose-chip";
@@ -1492,13 +1485,11 @@ app.registerExtension({
                         chip.title = `Pose ${index}: click to ${isPoseSelected(index) ? "exclude" : "include"}`;
                         chip.onclick = () => {
                             if (state.selectedPoseIndices === null) {
-                                state.selectedPoseIndices = new Set(
-                                    Array.from({ length: state.poseCount }, (_, itemIndex) => itemIndex + 1)
-                                );
+                                state.selectedPoseIndices = new Set(ids);
                             }
                             if (state.selectedPoseIndices.has(index)) state.selectedPoseIndices.delete(index);
                             else state.selectedPoseIndices.add(index);
-                            spritePreviewNavigator?.show(index - 1);
+                            spritePreviewNavigator?.show(position);
                             saveGenerationSettings();
                             renderPoseSelection();
                         };
@@ -2394,6 +2385,7 @@ app.registerExtension({
                                 character: previewState.character,
                                 costume: previewState.costume || "",
                                 index: previewState.index,
+                                pose: state.poseIds?.[previewState.index],
                                 count: previewState.count,
                             }
                             : null;
@@ -2402,6 +2394,10 @@ app.registerExtension({
                         renderPoseSelection();
                     },
                     onMissing: () => {
+                        if (state.poseIds) {
+                            renderPoseSelection();
+                            return;
+                        }
                         state.poseCount = 0;
                         state.selectedPreviewSprite = null;
                         delete state.gen.selected_preview_sprite;
@@ -2651,6 +2647,7 @@ app.registerExtension({
                     if (!Array.isArray(characters)) throw new Error("Invalid character list.");
                     const previous = preferred || state.character || charWidget?.value || charSelect.value || "";
                     const values = characters.filter(Boolean);
+                    if (previous && previous !== "Character Name" && !values.includes(previous)) values.unshift(previous);
                     charSelect.innerHTML = "";
                     if (charWidget) charWidget.options.values = values;
                     if (!values.length) {
@@ -2676,9 +2673,10 @@ app.registerExtension({
                     if (disposed) return;
                     const token = ++characterListRefreshToken;
                     try {
-                        const response = await api.fetchApi("/vnccs/list_characters", { cache: "no-store" });
+                        const response = await api.fetchApi("/vnccs/context_lists", { cache: "no-store" });
                         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                        const characters = await response.json();
+                        const catalog = await response.json();
+                        const characters = Array.isArray(catalog) ? catalog : catalog?.characters;
                         if (disposed || token !== characterListRefreshToken) return;
                         const before = state.character || charSelect.value || "";
                         const selected = setCharacterOptions(characters, before);
@@ -2738,7 +2736,7 @@ app.registerExtension({
 
 
                 enableMiddleMouseCanvasPan(container);
-                attachHelpTooltips(container);
+                attachHelpTooltips(container, { owner: node });
                 const widget = node.addDOMWidget("emotion_ui_v2", "ui", container, {
                     serialize: false,
                     hideOnZoom: false,
@@ -2976,11 +2974,16 @@ app.registerExtension({
                         showModalText("No costumes selected", "Please enable at least one costume.");
                         return false;
                     }
+                    const missing = state.costumePoses && [...state.selectedCostumes].filter(name => !state.costumes.includes(name));
+                    if (missing?.length) {
+                        showModalText("Missing sprites", `Restore or deselect these costumes before running: ${missing.join(", ")}.`);
+                        return false;
+                    }
                     if (state.selectedEmotions.size === 0) {
                         showModalText("No emotions selected", "Please select at least one emotion.");
                         return false;
                     }
-                    if (state.selectedPoseIndices !== null && selectedPoseIndexList().length === 0) {
+                    if (state.poseIds ? !selectedPoseCount() : state.selectedPoseIndices !== null && selectedPoseIndexList().length === 0) {
                         showModalText("No poses selected", "Select at least one pose in Generate poses.");
                         return false;
                     }
@@ -3110,7 +3113,10 @@ app.registerExtension({
                         const numEmotions = filtered.length;
                         const numCostumes = state.selectedCostumes.size;
                         const numPoses = selectedPoseCount();
-                        const total = numEmotions * numCostumes * numPoses;
+                        const total = numEmotions * (state.costumePoses
+                            ? Array.from(state.selectedCostumes).reduce((n, costume) =>
+                                n + (state.costumePoses[costume] ?? []).filter(isPoseSelected).length, 0)
+                            : numCostumes * numPoses);
                         const isCurrent = beginSelectionRequest();
                         const character = state.character;
 
@@ -3127,6 +3133,7 @@ app.registerExtension({
                 function updateCostumesData() {
                     const list = Array.from(state.selectedCostumes);
                     commitWidget(costumesDataWidget, JSON.stringify(list));
+                    if (state.costumePoses) refreshPosePreviews();
                 }
 
                 function updateEmotionsData() {
@@ -3138,9 +3145,14 @@ app.registerExtension({
                 function resetSelectedEmotionsForCharacterChange() {
                     beginSelectionRequest();
                     state.selectedEmotions = new Set();
+                    state.selectedCostumes = new Set();
+                    state.costumes = [];
                     state.selectedPoseIndices = null;
                     state.poseCount = 0;
+                    state.poseIds = state.costumePoses = null;
                     delete state.gen.selected_pose_indices;
+                    updateCostumesData();
+                    renderCostumes();
                     updateEmotionsData();
                     renderEmotions();
                     saveGenerationSettings(false);
@@ -3216,7 +3228,6 @@ app.registerExtension({
                     const view = ui.captureView();
                     costumesList.innerHTML = "";
                     new Set([...state.costumes, ...state.selectedCostumes]).forEach(c => {
-                        if (c === "Original" && !state.costumes.includes(c)) return;
                         const lbl = document.createElement("label");
                         lbl.className = "ems-checkbox-item";
                         lbl.dataset.focusKey = `costume-toggle-${c}`;
@@ -3283,30 +3294,62 @@ app.registerExtension({
                     ui.restoreView(view);
                 }
 
+                function refreshPosePreviews() {
+                    const costumes = state.selectedCostumes.size ? state.selectedCostumes : state.costumes;
+                    const owners = new Map();
+                    for (const costume of costumes) {
+                        for (const id of state.costumePoses[costume] ?? []) {
+                            if (!owners.has(id)) owners.set(id, costume);
+                        }
+                    }
+                    const ids = [...owners.keys()].sort((a, b) => a - b);
+                    const preview = state.selectedPreviewSprite || state.gen?.selected_preview_sprite;
+                    const previous = preview?.character === state.character ? preview : null;
+                    const position = previous?.pose != null ? ids.indexOf(previous.pose) : previous?.index;
+                    const urls = ids.map(pose => {
+                        const query = new URLSearchParams({ character: state.character, costume: owners.get(pose), pose });
+                        return `/vnccs/get_character_sheet_preview?${query}`;
+                    });
+                    state.poseIds = ids;
+                    state.poseCount = ids.length;
+                    renderPoseSelection();
+                    spritePreviewNavigator.loadList(state.character, urls, position >= 0 && position < ids.length ? position : 0,
+                        "No poses available");
+                }
+
                 async function fetchCharacterData(charName) {
                     if (disposed || !charName || charName === "Character Name") return;
                     const token = ++characterFetchToken;
 
                     const selectedPreview = state.selectedPreviewSprite || state.gen?.selected_preview_sprite;
-                    spritePreviewNavigator?.load(charName, {
-                        index: selectedPreview?.character === charName ? selectedPreview.index : undefined,
-                    });
+                    spritePreviewNavigator?.invalidate?.();
 
                     // Costumes
                     try {
-                        const res = await api.fetchApi(`/vnccs/get_character_costumes?character=${encodeURIComponent(charName)}`);
+                        const res = await api.fetchApi(`/vnccs/get_character_costumes?character=${encodeURIComponent(charName)}&poses=1`);
                         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                        const validCostumes = await res.json();
+                        const catalog = await res.json();
                         if (disposed || token !== characterFetchToken || charName !== state.character) return;
+                        const validCostumes = Array.isArray(catalog) ? catalog : catalog?.costumes;
                         if (!Array.isArray(validCostumes)) throw new Error("Costume list must be an array.");
+                        if (catalog.poses) {
+                            if (!validCostumes.every(name => Array.isArray(catalog.poses[name]) &&
+                                    catalog.poses[name].every(id => Number.isSafeInteger(id) && id > 0))) {
+                                throw new Error("Invalid costume pose list.");
+                            }
+                            state.costumePoses = catalog.poses;
+                        } else {
+                            state.poseIds = state.costumePoses = null;
+                            spritePreviewNavigator?.load(charName, {
+                                index: selectedPreview?.character === charName ? selectedPreview.index : undefined,
+                            });
+                        }
                         state.costumes = validCostumes;
 
                         if (costumesDataWidget && costumesDataWidget.value) {
                             const saved = parseSelection(costumesDataWidget);
                             if (restoreErrors.size) return;
-                            state.selectedCostumes = new Set(
-                                [...saved].filter(costume => state.costumes.includes(costume))
-                            );
+                            state.selectedCostumes = new Set(saved);
                         } else {
                             state.selectedCostumes = new Set(state.costumes);
                         }

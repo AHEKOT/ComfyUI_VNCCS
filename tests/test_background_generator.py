@@ -55,7 +55,7 @@ def pipeline(tmp_path, monkeypatch):
         "_safe_cache_part": lambda value: str(value), "scoped_cache_dir": lambda path, scope: path,
         "_remember_generator_context": lambda *args: None, "_rotate_preview_cache": lambda path: None,
         "_save_run_inputs": lambda path, **kwargs: inputs.update(kwargs),
-        "_load_run_inputs": lambda path: inputs,
+        "_load_run_inputs": lambda path, keys=None: inputs, "_forget_generator_context": lambda *args: None,
         "_save_cached_images": lambda path, key, value: cache.__setitem__(key, value),
         "_load_cached_images": lambda path, key: cache.get(key), "_upscaler_mode": lambda value: value.get("mode", "seedvr"),
         "require_h3_still_support": lambda: None, "H3_FRAME_COUNT": 5}
@@ -125,6 +125,17 @@ def test_background_generator_owns_workspace_until_failure_and_releases_it(pipel
         p.node.process([object()], [tensor()], p.prompts, ["{}"], ["node-7"])
     backgrounds.ensure_idle(identity)
     assert set(p.node.INPUT_TYPES()["required"]) == {"pipe", "background", "prompt", "widget_data"}
+
+
+def test_replaced_source_invalidates_the_live_run_before_sampling(pipeline, monkeypatch):
+    image = tensor()
+    image._vnccs_source_signature = "old-image"
+    forgotten = []
+    monkeypatch.setitem(pipeline.node.process.__globals__, "_forget_generator_context", lambda *args: forgotten.append(args))
+    with pytest.raises(ValueError, match="source changed"):
+        pipeline.node.process(object(), image, pipeline.prompts, "{}", "node-7")
+    assert forgotten == [("node-7", None)]
+    assert not pipeline.upscales
 
 
 def test_regenerating_one_variant_uses_caches_and_preserves_the_others(pipeline, monkeypatch):
@@ -284,7 +295,7 @@ def test_regeneration_rejects_edited_card_parameters_without_touching_saved_sets
 
 def test_each_variant_logs_its_full_actual_prompt_before_model_execution(pipeline, caplog):
     p = pipeline
-    caplog.set_level(logging.INFO, logger="VNCCS")
+    caplog.set_level(logging.DEBUG, logger="VNCCS")
     entries = [json.loads(value) for value in p.prompts]
     entries[0]["weather"] = "Light rain"
     entries[0]["additional_details"] = "Keep the blue curtains open and preserve every existing object. " * 20
@@ -298,7 +309,7 @@ def test_each_variant_logs_its_full_actual_prompt_before_model_execution(pipelin
         records = [record for record in caplog.records if getattr(record, "vnccs", {}).get("event") == "prompts"]
         assert len(records) == len(seen) + 1
         record = records[-1]
-        assert record.levelno == logging.INFO and record.vnccs["component"] == "BackgroundGenerator"
+        assert record.levelno == logging.DEBUG and record.vnccs["component"] == "BackgroundGenerator"
         assert record.vnccs["positive"] == prompt and record.vnccs["node_id"] == "node-7"
         assert record.vnccs["context"] == f"Variant {len(seen) + 1}/3: {entries[len(seen)]['name']}"
         assert prompt in record.getMessage()

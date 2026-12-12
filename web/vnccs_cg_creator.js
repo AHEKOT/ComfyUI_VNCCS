@@ -167,8 +167,9 @@ const DEFAULT_SETTINGS = Object.freeze({
 const clone = value => JSON.parse(JSON.stringify(value));
 const settingsDefaults = (value = {}) => ({ ...clone(DEFAULT_SETTINGS), ...value, generation: { ...clone(DEFAULT_SETTINGS.generation), ...value.generation, prompt_enhance: false } });
 
+const MAX_STATE_LENGTH = 256 * 1024;
 function readState(raw) {
-    if (typeof raw !== "string" || raw.length > 256 * 1024) throw new Error("CG Creator state is too large.");
+    if (typeof raw !== "string" || raw.length > MAX_STATE_LENGTH) throw new Error("CG Creator state is too large.");
     const value = JSON.parse(raw);
     if (!value || Array.isArray(value) || value.schema_version !== 1) throw new Error("Unsupported CG Creator workflow state.");
     for (const key of ["background_id", "selected_image_id", "model_id", "selected_cg_id"]) {
@@ -842,7 +843,7 @@ class CGQi2Controls {
         colRight.replaceChildren(modelPanel, samplingPanel);
 
         host.classList.add("vnccs-common-creator-container"); host.appendChild(colRight);
-        attachHelpTooltips(host);
+        this.tooltipCleanup = attachHelpTooltips(host);
         for (const [key, control] of Object.entries({ steps: els.steps.num, cfg: els.cfg.num, sampler: els.sampler, scheduler: els.scheduler,
             seed: els.seed, seed_mode: els.seed_mode, cache_device: els.cache_device, cache_dtype: els.cache_dtype })) {
             control.dataset.qi2Setting = `generation.${key}`; control.setAttribute("aria-label", key.replaceAll("_", " "));
@@ -869,7 +870,7 @@ class CGQi2Controls {
     }
     dispose() {
         if (this.disposed) return; this.disposed = true; this.events.abort();
-        this.onRemoved?.(); this.colRight.remove();
+        this.tooltipCleanup?.(); this.onRemoved?.(); this.colRight.remove();
     }
 }
 
@@ -997,12 +998,12 @@ class CGCreatorWidget {
         });
         for (const type of ["change", "blur", "keyup", "pointerup", "pointercancel"]) this.on(this.container, type, () => this.commitGesture());
         this.on(this.host, "pointerdown", () => this.beginCameraNavigation(), { capture: true });
-        this.on(this.host, "pointermove", () => { if (this.canEditCamera() && this.history?.pending) this.sync(); });
+        this.on(this.host, "pointermove", () => { if (this.canEditCamera() && this.history?.pending) this.scheduleSync(); });
         for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) this.on(this.host, type, () => this.commitGesture());
         this.on(this.host, "wheel", () => { this.beginCameraNavigation(); clearTimeout(this.wheelTimer); this.wheelTimer = setTimeout(() => this.commitGesture(), 180); }, { capture: true, passive: true });
         this.on(this.container, "keydown", event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z" && !event.target.closest("input,textarea")) { event.preventDefault(); if (this.canEditCamera()) this.history[event.shiftKey ? "redo" : "undo"](); } });
-        this.on(this.container.querySelector("[data-source-choices]"), "scroll", () => { this.updateSourceScroll(); if (!this.restoring) this.sync(); }, { passive: true });
-        this.on(this.container.querySelector("[data-cgs]"), "scroll", () => { if (!this.restoring) this.sync(); }, { passive: true });
+        this.on(this.container.querySelector("[data-source-choices]"), "scroll", () => { this.updateSourceScroll(); if (!this.restoring) this.scheduleSync(true); }, { passive: true });
+        this.on(this.container.querySelector("[data-cgs]"), "scroll", () => { if (!this.restoring) this.scheduleSync(true); }, { passive: true });
         this.on(window, "beforeunload", event => {
             this.commitGesture();
             if (this.draftFailed) { event.preventDefault(); event.returnValue = ""; }
@@ -1095,7 +1096,7 @@ class CGCreatorWidget {
         this.characters ||= new CGCharacterEditor(this.viewer, runtime, {
             getScene: () => this.selectedScene(),
             canEdit: () => this.canEditCamera() && !this.document?._recovery && !this.document?.archived,
-            onStart: () => this.beginGesture(), onChange: () => { this.sync(); this.characterPanel?.refresh(); }, onEnd: () => { this.commitGesture(); this.characterPanel?.refresh(); },
+            onStart: () => this.beginGesture(), onChange: () => { this.scheduleSync(); this.characterPanel?.refresh(); }, onEnd: () => { this.commitGesture(); this.characterPanel?.refresh(); },
         });
         this.characterPanel ||= new CGCharacterPanel(this);
         return this.characters;
@@ -1362,7 +1363,7 @@ class CGCreatorWidget {
                 } });
                 this.viewer = new this.factoryRuntime.Factory3DViewer(this.host, { cameraDragScale: 0.7, resolveAssetURL: path => this.api.apiURL(path),
                     onSelectionChange: () => this.viewer.select("", { emit: false }),
-                    onStateChange: value => { if (this.canEditCamera()) { if (!this.expansionId) this.state.camera = clone(value.camera); this.syncFov(value.camera); this.sync(); } },
+                    onStateChange: value => { if (this.canEditCamera()) { if (!this.expansionId) this.state.camera = clone(value.camera); this.syncFov(value.camera); this.scheduleSync(); } },
                     onError: error => this.message(String(error.message || error), true) });
                 const updateClipPlanes = this.viewer._updateClipPlanes;
                 if (updateClipPlanes) this.viewer._updateClipPlanes = (...args) => {
@@ -1642,9 +1643,20 @@ class CGCreatorWidget {
     }
 
     syncFov(camera) { this.fov.value = String(camera.fov); this.fovNumber.value = String(Math.round(camera.fov * 10) / 10); }
-    sync({ trackChange = true, sceneChanged = false } = {}) {
+    scheduleSync(skipSceneSnapshot = false) {
+        if (this.syncTimer != null) {
+            this.skipSceneSnapshot &&= skipSceneSnapshot;
+            return;
+        }
+        this.skipSceneSnapshot = skipSceneSnapshot;
+        this.syncTimer = setTimeout(() => this.sync({ skipSceneSnapshot: this.skipSceneSnapshot }), 80);
+    }
+
+    sync({ trackChange = true, sceneChanged = false, skipSceneSnapshot = false } = {}) {
+        clearTimeout(this.syncTimer);
+        this.syncTimer = null;
         if (this.disposed || this.restoring || this.backgroundTransition || !this.state) return;
-        const sceneReady = this.selectedScene() && !this.scene.expansion_frame_id && !this.expansionId && !this.busy && !this.loadingModel;
+        const sceneReady = !skipSceneSnapshot && this.selectedScene() && !this.scene.expansion_frame_id && !this.expansionId && !this.busy && !this.loadingModel;
         if (this.viewer && sceneReady) this.state.camera = this.viewer.getCameraState();
         if (this.characters && sceneReady) {
             this.state.characters ??= {}; this.state.characters[this.state.model_id] = this.characters.snapshot();
@@ -1652,6 +1664,11 @@ class CGCreatorWidget {
         const sources = this.container.querySelector("[data-source-choices]").scrollLeft, cgs = this.container.querySelector("[data-cgs]").scrollTop;
         if (sources || cgs || this.state.scroll) this.state.scroll = { sources, cgs };
         const raw = JSON.stringify(this.state), widget = this.node.widgets.find(item => item.name === "cg_data");
+        this.stateTooLarge = raw.length > MAX_STATE_LENGTH;
+        if (this.stateTooLarge) {
+            this.message("CG settings are too large to save. Reduce the scene or prompt. The previous saved state is intact.", true);
+            return;
+        }
         const changed = widget && widget.value !== raw;
         if (changed || sceneChanged) {
             const canvas = trackChange && !this.history?.pending ? app.canvas : null;
@@ -1698,8 +1715,8 @@ class CGCreatorWidget {
     }
     markEdited() {
         this.state.settings_revision = (this.state.settings_revision ?? 0) + 1;
-        this.retainDraft();
         this.sync();
+        if (!this.stateTooLarge) this.retainDraft();
     }
 
     async dialog(title, fields, submitLabel = "Save", { message = "", danger = false } = {}) {
@@ -1966,6 +1983,7 @@ class CGCreatorWidget {
         if (control.hasAttribute("data-expansion-split")) this.expansionCompare.style.setProperty("--split", control.value + "%");
         else if (control === this.fov || control === this.fovNumber) { const value = Number(control.value); if (!this.canEditCamera() || !control.value || !Number.isFinite(value)) return;
             this.beginGesture(); this.viewer.setCameraState({ ...this.viewer.getCameraState(), fov: Math.max(5, Math.min(120, value)) }, { emit: true });
+            this.sync({ skipSceneSnapshot: true });
         } else if (control.dataset.modelSetting && control.value !== "" && Number.isFinite(Number(control.value))) { this.state.model_settings[control.dataset.modelSetting] = Number(control.value); this.markEdited(); }
     }
     async change(event) {
@@ -2016,6 +2034,7 @@ class CGCreatorWidget {
     async runJob(action, extra = {}, raw = null) {
         if (!this.document) throw new Error("Select a saved background first."); const epoch = this.epoch, id = this.state.background_id;
         const savedJob = this.state.job;
+        if (!savedJob && this.stateTooLarge) throw new Error("Reduce the CG settings before starting a job.");
         if (savedJob && savedJob.action !== action) throw new Error("Reconnect to the unfinished generation before starting another action.");
         let terminal = false;
         const title = action === "model" ? "Creating model" : action === "cg" ? "Generating CG"
@@ -2246,7 +2265,7 @@ class CGCreatorWidget {
         this.disposed = true;
         this.showJobProgress();
         this.clearPendingCG();
-        ++this.epoch; this.canvasNavigation?.(); this.events.abort(); clearTimeout(this.wheelTimer); clearTimeout(this.pollTimer); this.pollResolve?.();
+        ++this.epoch; this.canvasNavigation?.(); this.events.abort(); clearTimeout(this.wheelTimer); clearTimeout(this.syncTimer); clearTimeout(this.pollTimer); this.pollResolve?.();
         this.clearSourceLoad();
         this.galleryObserver?.disconnect();
         for (const finish of [...this.dialogs]) finish(null); this.observer.disconnect(); this.customSelects.dispose(); this.qi2.dispose(); this.characterPanel?.dispose(); this.characters?.dispose(); this.viewer?.dispose(); this.frame.remove();
@@ -2288,6 +2307,7 @@ app.registerExtension({
                     if (this.cgCreator.restoring) throw new Error("CG Creator is still restoring its scene.");
                     if (this.cgCreator.busy || this.cgCreator.state?.job) throw new Error("Wait for CG Creator to finish its current operation.");
                     this.cgCreator.sync({ trackChange: false });
+                    if (this.cgCreator.stateTooLarge) throw new Error("Reduce the CG settings before queueing.");
                 };
                 const serializeValue = state.serializeValue;
                 state.serializeValue = (...args) => {

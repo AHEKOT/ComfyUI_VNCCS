@@ -268,6 +268,7 @@ def _run_wizard(monkeypatch, tmp_path, content, image=None):
 
 
 def test_wizard_requests_visible_character_traits_only(monkeypatch, tmp_path, caplog):
+    caplog.set_level("DEBUG", logger="VNCCS")
     traits = {"skin_color": "red skin", "face": "", "additional_details": "monster arm"}
     response, calls = _run_wizard(monkeypatch, tmp_path, json.dumps(traits))
     assert response.status == 200

@@ -655,7 +655,7 @@ def test_chroma_key_falls_back_when_sam3_nodes_are_unavailable(monkeypatch):
     monkeypatch.setattr(
         node,
         "_chroma_key_with_sam3_recovery",
-        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("Required node 'easy sam3ModelLoader' is not available")),
+        lambda **_kwargs: (_ for _ in ()).throw(vnccs_utils.NodeUnavailable("Required node 'easy sam3ModelLoader' is not available")),
     )
     monkeypatch.setattr(vnccs_utils.platform, "system", lambda: "Linux")
     monkeypatch.setattr(node, "_process_single", lambda *_args, **_kwargs: expected)
@@ -719,8 +719,18 @@ def test_chroma_key_never_calls_sam3_recovery_on_macos(monkeypatch):
     assert debug.shape == (1, 4, 4, 3)
 
 
-@pytest.mark.parametrize("error", [ImportError("triton unavailable"), ValueError("unsupported device")])
-def test_chroma_key_falls_back_for_any_optional_sam3_failure(monkeypatch, error):
+@pytest.mark.parametrize("error", [ValueError("invalid mask"), RuntimeError("cancelled"), MemoryError("capacity")])
+def test_sam3_does_not_hide_processing_failures(monkeypatch, error):
+    node = VNCCSChromaKey()
+    monkeypatch.setattr(vnccs_utils.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(node, "_chroma_key_with_sam3_recovery", lambda **kwargs: (_ for _ in ()).throw(error))
+    with pytest.raises(type(error), match=str(error)):
+        node.chroma_key(torch.zeros((1, 4, 4, 3)), .15, .12, .65, 3, .1, .35, .75, .08,
+                        "guided_edge", "auto", "straight_rgba", True)
+
+
+@pytest.mark.parametrize("error", [ImportError("triton unavailable"), NotImplementedError("unsupported device")])
+def test_chroma_key_falls_back_for_unavailable_sam3_capabilities(monkeypatch, error):
     node = VNCCSChromaKey()
     image = torch.zeros((1, 4, 4, 3), dtype=torch.float32)
     expected = (
@@ -787,6 +797,12 @@ def test_edge_color_bleed_uses_interior_anchor_for_opaque_boundary_spill():
 # ── _ensure_float01 ───────────────────────────────────────────────────────────
 
 class TestEnsureFloat01:
+    def test_frame_ranges_and_alpha_are_independent(self):
+        frames = torch.tensor([[[[0.25, 0.5, 1, 0.75]]], [[[255, 0, 255, 0.5]]]])
+        result = _ensure_float01(frames)
+        torch.testing.assert_close(result[0], frames[0])
+        torch.testing.assert_close(result[1, 0, 0], torch.tensor([1., 0., 1., 0.5]))
+
     def test_uint8_normalized(self):
         t = torch.tensor([0, 128, 255], dtype=torch.uint8)
         result = _ensure_float01(t)

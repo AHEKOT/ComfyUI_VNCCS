@@ -62,7 +62,7 @@ def _sprite_groups(root):
 def catalog(character="", costume=""):
     if not character:
         characters = []
-        for name in list_characters():
+        for name in list_characters(strict=True):
             try:
                 if ensure_safe_name(name, "character") == name and os.path.isfile(config_path(name)):
                     characters.append(name)

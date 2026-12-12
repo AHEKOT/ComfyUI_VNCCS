@@ -5,6 +5,7 @@ import io
 import json
 import re
 import time
+import threading
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
@@ -12,10 +13,14 @@ from PIL import Image
 
 from .pose_repository import checkout_repository, read_repository_file
 from .pose_sets import read_json, write_json
-from ..utils import atomic_output_path, character_storage_lock, safe_join_under
+from ..utils import atomic_output_path, safe_join_under
 
 ROOT = Path(__file__).resolve().parents[1] / "PoseSetLibrary" / "sprites"
 REPOSITORY = "MIUProject/VNCCS_PoseLibrary_Sprites"
+
+
+# Serialize catalog mutations without tying up shared character storage during a checkout.
+_catalog_writer = threading.Lock()
 
 
 def path(name):
@@ -99,7 +104,7 @@ def refreshed(repo, progress=None):
 
 
 def ensure(refresh=False, progress=None):
-    with character_storage_lock(str(ROOT)):
+    with _catalog_writer:
         repos = repositories()
         repos = [refreshed(repo, progress) if refresh or (repo["enabled"] and not repo.get("checkout_complete")) else repo for repo in repos]
         write_json(path("repositories.json"), {"repositories": repos})
@@ -122,7 +127,7 @@ def catalog():
 
 def repository_action(action, repo_id, enabled=None, progress=None):
     repo_id = repository_id(repo_id)
-    with character_storage_lock(str(ROOT)):
+    with _catalog_writer:
         repos = repositories()
         index = next((i for i, repo in enumerate(repos) if repo["repo_id"] == repo_id), None)
         if action == "add":

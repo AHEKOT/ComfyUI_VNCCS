@@ -18,7 +18,6 @@ from PIL import Image, ImageOps, PngImagePlugin
 import io
 import base64
 import numpy as np
-import inspect
 import random
 import re
 import math
@@ -32,10 +31,10 @@ from ..utils import (
     sheets_dir, faces_dir, normalize_hair_tags, ensure_safe_name,
     get_full_path_agnostic, atomic_output_path, safe_join_under,
     privileged_route, file_fingerprint, config_path,
-    character_storage_lock, list_pose_preview_files,
+    character_storage_lock, list_pose_preview_files, indexed_pose_paths,
     StorageConflictError,
 )
-from .runtime_cleanup import inference_stage
+from .runtime_cleanup import inference_stage, call_node_method
 from .generator_context import serialized_generator
 from .qwen_vl import QWEN_VL_MODEL_FILENAME, _local_wizard_model, generate_wizard_text, parse_wizard_json, normalize_character_wizard_traits
 from .character_presets import CHARACTER_PRESETS, RACE_PRESETS, preset_key, race_features, race_prompt
@@ -55,7 +54,7 @@ def pil2tensor(image):
 def tensor2pil(image):
     return Image.fromarray(np.clip(255. * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
 
-def get_pose_preview(character_name, index=None, costume=None):
+def get_pose_preview(character_name, index=None, costume=None, pose_id=None):
     """
     Pick a current pose image from the selected character's Sprites folder.
     Returns: (torch.Tensor (1,H,W,3), index, count) or (None, None, 0)
@@ -66,10 +65,14 @@ def get_pose_preview(character_name, index=None, costume=None):
             return None, None, 0
 
         count = len(files)
-        if index is None:
+        if pose_id is not None:
+            selected_index = files.index(indexed_pose_paths(files)[int(pose_id)])
+        elif index is None:
             selected_index = random.randrange(count)
         else:
-            selected_index = int(index) % count
+            selected_index = int(index)
+            if not 0 <= selected_index < count:
+                return None, None, count
         selected_file = files[selected_index]
         log_event("pose_preview_selected", component="Creator", level="debug", character=character_name, index=selected_index, count=count)
         with Image.open(selected_file) as img:
@@ -710,6 +713,13 @@ def _generation_asset_signatures(settings):
     )) for category, field in fields)
 
 
+def _qi2_system_prompt():
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                        "character_template", "qwen_image_21_t2i_system_prompt.txt")
+    with open(path, "r", encoding="utf-8") as prompt_file:
+        return prompt_file.read().strip()
+
+
 def _generation_file_signatures(settings):
     mode = settings.get("generation_mode", "illustrious")
     lora_names = [settings.get("dmd_lora_name"), settings.get("age_lora_name"),
@@ -724,8 +734,11 @@ def _generation_file_signatures(settings):
                          for entry in config.get("lora", [])
                          if control_center._entry_kind(entry) == "qi2"
                          and control_center._entry_type(entry) == "turbolora")
-    return {"assets": _generation_asset_signatures(settings),
-            "loras": tuple(control_center._model_file_signature(path or "") for path in paths)}
+    signatures = {"assets": _generation_asset_signatures(settings),
+                  "loras": tuple(control_center._model_file_signature(path or "") for path in dict.fromkeys(paths))}
+    if mode == "qi2" and settings.get("qi2_prompt_enhancement", True) is not False:
+        signatures["enhancement"] = (_qi2_system_prompt(), QI2_TEXT_GENERATION_DEFAULTS)
+    return signatures
 
 
 def _preview_cache_key(info, gen_settings):
@@ -797,12 +810,7 @@ def _invoke_node_method(class_names, method_names, **kwargs):
             method = getattr(node_instance, method_name, None)
             if method is None:
                 continue
-            signature = inspect.signature(method)
-            accepted_kwargs = {
-                key: value for key, value in kwargs.items()
-                if key in signature.parameters
-            }
-            return method(**accepted_kwargs)
+            return call_node_method(method, class_name, kwargs)
     return None
 
 
@@ -1279,10 +1287,7 @@ def generate_creator_qi2_prompt(clip, character_prompt, style_reference="", char
         request = original_prompt.rsplit("\nLoRA triggers:", 1)[0]
     else:
         request = original_prompt
-    prompt_path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
-                               "character_template", "qwen_image_21_t2i_system_prompt.txt")
-    with open(prompt_path, "r", encoding="utf-8") as prompt_file:
-        system_prompt = prompt_file.read().strip()
+    system_prompt = _qi2_system_prompt()
     generated_text = _call_comfy_node(
         "TextGenerate",
         clip=clip,
@@ -1535,7 +1540,7 @@ if server:
         try:
             styles = await asyncio.to_thread(load_user_styles)
             groups = [
-                {**group, "styles": [{**style, "image": style_preview_url(style["id"])} for style in group["styles"]]}
+                {**group, "styles": [{**style, "image": style_preview_url(style["id"], style=style)} for style in group["styles"]]}
                 for group in catalog["groups"] + ([{"label": "My styles", "styles": styles}] if styles else [])
             ]
             return web.json_response({**catalog, "groups": groups, "custom_preview": style_preview_url("custom"), "preview_directory": STYLE_PREVIEWS_DIR})
@@ -1554,7 +1559,7 @@ if server:
                 if len(body) > 70000:
                     return web.json_response({"error": "Style payload is too large"}, status=413)
             style = await asyncio.to_thread(save_user_style, json.loads(body))
-            return web.json_response({"style": {**style, "image": style_preview_url(style["id"])}})
+            return web.json_response({"style": {**style, "image": style_preview_url(style["id"], style=style)}})
         except StorageConflictError as error:
             return web.json_response({"error": str(error)}, status=409)
         except (ValueError, UnicodeError) as error:
@@ -1602,7 +1607,7 @@ if server:
             schedulers = comfy.samplers.KSampler.SCHEDULERS
             
             # Character List
-            characters = list_characters()
+            characters = list_characters(strict=True)
             
             # LoRA List
             loras = safe_filename_list("loras")
@@ -1707,7 +1712,8 @@ if server:
                 except ValueError:
                     return web.json_response({"count": 0}, status=400)
             files = list_pose_preview_files(character, costume=costume)
-            return web.json_response({"count": len(files)})
+            numbers = {path: index for index, path in indexed_pose_paths(files).items()}
+            return web.json_response({"count": len(files), "pose_ids": [numbers[path] for path in files]})
         except Exception as e:
             log_event('warning', component='Creator', level='warning', message=f'Error serving character pose preview metadata: {e}', error=str(e))
             return web.json_response({"count": 0, "error": str(e)}, status=500)
@@ -2252,8 +2258,6 @@ class CharacterCreatorV2:
     @staticmethod
     def log_generation_prompts(context, positive_prompt, negative_prompt, framing=None):
         label = str(context or "Generation").strip() or "Generation"
-        log_event("prompt_ready", component="Creator", context=label, framing=framing,
-                  positive_chars=len(positive_prompt), negative_chars=len(negative_prompt))
         log_event("prompts", component="Creator", context=label, framing=framing,
                   positive=positive_prompt, negative=negative_prompt, truncate=False,
                   display_text=f"Positive prompt:\n{positive_prompt}\n\nNegative prompt:\n{negative_prompt}")
@@ -2261,17 +2265,23 @@ class CharacterCreatorV2:
     @classmethod
     def IS_CHANGED(cls, widget_data="{}", **kwargs):
         data = json.loads(widget_data)
+        settings = normalize_gen_settings(data.get("gen_settings", {}))
         if (data.get("_vnccs_seed_resolved") is not True
-                and str(normalize_gen_settings(data.get("gen_settings", {})).get("seed_mode", "fixed")).lower() == "randomize"):
+                and str(settings.get("seed_mode", "fixed")).lower() == "randomize"):
             return float("nan")
         character = data.get("character", "Unknown")
         root = character_dir(character)
         paths = [config_path(character), safe_join_under(root, "cache", "preview.png")]
-        paths.extend(list_pose_preview_files(character))
+        if data.get("preview_source") != "gen":
+            files = list_pose_preview_files(character)
+            if data.get("sprite_pose_id") is not None:
+                path = indexed_pose_paths(files).get(data["sprite_pose_id"])
+                files = [path] if path else []
+            paths.extend(files)
         return json.dumps([_character_style_prompt(data.get("character_info", {}),
-                                                  include_secondary=normalize_gen_settings(data.get("gen_settings", {}))["generation_mode"] in CREATOR_TAG_PROMPT_DEFAULTS),
-                           [file_fingerprint(path) for path in paths],
-                           _generation_file_signatures(normalize_gen_settings(data.get("gen_settings", {})))])
+                                                  include_secondary=settings["generation_mode"] in CREATOR_TAG_PROMPT_DEFAULTS),
+                           [file_fingerprint(path) for path in dict.fromkeys(paths)],
+                           _generation_file_signatures(settings)])
 
     @logged_operation("Creator", "workflow")
     @serialized_generator
@@ -2371,16 +2381,7 @@ class CharacterCreatorV2:
         
         image = None
 
-        # Determine source
-        preview_source = "gen"
-        if widget_data:
-             if isinstance(data, dict):
-                # widget_data is a string (JSON), but here it seems passed as 'widget_data' argument which might be raw string
-                # logic above parsed it into 'data' dict. use that.
-                preview_source = data.get("preview_source", "gen")
-             else:
-                log_event("diagnostic", component="Creator", level="debug", message=f'Preview source ignored because widget data is not a dict: {type(data).__name__}')
-        
+        preview_source = data.get("preview_source", "gen")
         log_event("preview_source", component="Creator", character=character_name, source=preview_source, valid=preview_valid)
 
         # LOGIC:
@@ -2397,16 +2398,16 @@ class CharacterCreatorV2:
                   except (TypeError, ValueError):
                       selected_index = None
                   log_event("diagnostic", component="Creator", level="debug", message=f'Source is Pose. Force-loading selected pose preview index={selected_index}.')
-                  image, _selected_index, _count = get_pose_preview(character_name, index=selected_index)
+                  image, _selected_index, _count = get_pose_preview(character_name, index=selected_index, pose_id=data.get("sprite_pose_id"))
                   if image is not None:
                        log_event("diagnostic", component="Creator", level="debug", message='Pose preview loaded successfully. Overwriting Cache.')
                        c_img = tensor2pil(image)
                        with atomic_output_path(cache_path) as temporary:
                            c_img.save(temporary, format="PNG", pnginfo=pose_metadata)
                   else:
-                       log_event("warning", component="Creator", level="warning", message='Pose preview load failed. Will try cache/regen.')
+                       raise ValueError("The selected pose is unavailable. Select an existing pose or generate a new preview.")
 
-             # If image not set yet (source=gen OR pose load failed), try cache
+             # A generated preview must match its generation settings.
              if image is None and os.path.exists(cache_path):
                  try:
                      with Image.open(cache_path) as cached:
@@ -2422,8 +2423,8 @@ class CharacterCreatorV2:
                      log_event('fallback', component='Creator', level='warning', message=f'Failed to load cache: {e}. Regenerating.', error=str(e))
 
         if image is None:
-             # Fallback: If cache is missing (even if source=gen), try saved pose before regen
-             if preview_valid:
+             # Only legacy drafts lacking a source may use an arbitrary pose.
+             if preview_valid and "preview_source" not in data:
                  log_event("fallback", component="Creator", level="warning", message=f'Cache Miss. Attempting Pose Preview Fallback...')
                  image = get_random_pose_preview(character_name)
                  if image is not None:

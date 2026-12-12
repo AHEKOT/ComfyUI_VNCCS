@@ -149,7 +149,9 @@ def test_clothes_reference_never_uses_an_existing_costume_sprite(clothes_paths):
 
     for path in naked_paths:
         path.unlink()
-    assert clothes_paths.ClothesDesigner.reference_sprite_path("Alice", selected) == str(original / "pose.png")
+    with pytest.raises(ValueError, match="matching base sprite"):
+        clothes_paths.ClothesDesigner.reference_sprite_path("Alice", selected)
+    assert clothes_paths.ClothesDesigner.reference_sprite_path("Alice") == str(original / "pose.png")
 
 
 def test_clothes_reference_tensor_uses_displayed_exif_orientation(clothes_paths, monkeypatch, tmp_path):
@@ -316,7 +318,19 @@ def test_new_costume_cannot_replace_existing_or_base_metadata(clothes_paths, mon
     assert {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()} == original
 
 
+def test_costume_creation_respects_removed_parents_and_legacy_folders(clothes_paths):
+    root = Path(utils.character_dir("Alice"))
+    with pytest.raises(FileNotFoundError):
+        utils.save_costume_entry("Alice", "Dress", {}, create=True)
+    assert not root.exists()
+    (root / "Faces" / "Dress").mkdir(parents=True)
+    with pytest.raises(FileExistsError):
+        utils.save_costume_entry("Alice", "dress", {}, create=True)
+    assert not (root / "Sprites").exists()
+
+
 def test_create_only_costume_requests_are_atomic_and_regular_edits_still_work(clothes_paths, monkeypatch):
+    utils.ensure_character_structure("Alice")
     monkeypatch.setattr(clothes_paths.web, "json_response", lambda data, status=200:
         types.SimpleNamespace(data=data, status=status), raising=False)
     start = threading.Barrier(2)

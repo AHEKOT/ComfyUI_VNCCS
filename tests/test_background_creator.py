@@ -874,6 +874,10 @@ def test_runtime_model_installs_a_pinned_file_once(monkeypatch, tmp_path, checks
         assert downloader.ensure_runtime_model("ultralytics", name, **source, sha256=checksum) == name
         assert downloader.ensure_runtime_model("ultralytics", name, **source, sha256=checksum) == name
         assert target.read_bytes() == content
+        target.write_bytes(b"changed managed model")
+        with pytest.raises(ValueError, match="did not match the pinned file"):
+            downloader.ensure_runtime_model("ultralytics", name, **source, sha256=checksum)
+        assert target.read_bytes() == b"changed managed model"
     else:
         with pytest.raises(ValueError, match="did not match the pinned file"):
             downloader.ensure_runtime_model("ultralytics", name, **source, sha256=checksum)
@@ -1829,8 +1833,8 @@ def test_publishing_background_sets_does_not_expire_the_creators_comfy_cache(lib
 
 @pytest.mark.parametrize("model_type", ["qi2", "moss"])
 @pytest.mark.parametrize("enhance", [False, True])
-def test_complete_prompts_are_logged_at_info_before_encoding(runtime, monkeypatch, caplog, model_type, enhance):
-    caplog.set_level(logging.INFO, logger="VNCCS")
+def test_complete_prompts_are_logged_at_debug_before_encoding(runtime, monkeypatch, caplog, model_type, enhance):
+    caplog.set_level(logging.DEBUG, logger="VNCCS")
     description = "Preserve every original bedroom furnishing and its layout. " * 16
     enhanced = "A richly detailed bedroom with a blue wardrobe, patterned curtains and a wooden bed. " * 12
     negative = ("No people, text or logos. " * 20).strip()
@@ -1855,7 +1859,7 @@ def test_complete_prompts_are_logged_at_info_before_encoding(runtime, monkeypatc
             records = [record for record in caplog.records if getattr(record, "vnccs", {}).get("event") == "prompts"]
             assert len(records) == 1, "The actual inference prompt must be visible before encoding starts"
             record = records[0]
-            assert record.levelno == logging.INFO
+            assert record.levelno == logging.DEBUG
             assert record.vnccs["positive"] == expected
             assert record.vnccs["negative"] == negative
             assert record.vnccs["node_id"] == "logged-background"
@@ -1876,7 +1880,7 @@ def test_complete_prompts_are_logged_at_info_before_encoding(runtime, monkeypatc
 
 
 def test_wizard_logs_its_system_prompt_brief_and_complete_result(runtime, monkeypatch, caplog):
-    caplog.set_level(logging.INFO, logger="VNCCS")
+    caplog.set_level(logging.DEBUG, logger="VNCCS")
     result = json.dumps({"style": "Anime", "time": "Day", "scene_type": "Interior",
                          "scene_description": "A spacious bedroom with a central bed and open shelves. " * 20})
     def call(name, **kwargs):
@@ -1900,7 +1904,7 @@ def test_cached_run_logs_the_saved_enhanced_prompt_without_running_enhancer(work
     workspace.generated.return_value = (Image.new("RGB", (128, 64)), {"prompt": prompt, "negative": negative})
     run_background(workspace.document)
     document = storage.load_background(workspace.document["background_id"])
-    caplog.clear(); caplog.set_level(logging.INFO, logger="VNCCS")
+    caplog.clear(); caplog.set_level(logging.DEBUG, logger="VNCCS")
     result = run_background(document)
     records = [record for record in caplog.records if hasattr(record, "vnccs")]
     actual = next(record for record in records if record.vnccs["event"] == "prompts")

@@ -331,7 +331,9 @@ def test_cg_uses_creator_assets_fixed_prompt_ordered_images_and_scaled_frame(run
         assert (event["source"], event["width"], event["height"]) == (source, *reference.size)
         assert event["rgb_sha256"] == hashlib.sha256(reference.tobytes()).hexdigest()
     conditioning = next(event for event in events if event["event"] == "conditioning")
-    assert conditioning["prompt"] == generation.ANYANGLE_PROMPT and conditioning["negative_prompt"] == ""
+    assert conditioning["prompt_chars"] == len(generation.ANYANGLE_PROMPT)
+    assert conditioning["negative_prompt_chars"] == 0
+    assert "prompt" not in conditioning and "negative_prompt" not in conditioning
     assert conditioning["resolution"] == 1440
     latent = next(event for event in events if event["event"] == "latent")
     assert (latent["width"], latent["height"], latent["resolution_mp"]) == (1936, 1083, 2)

@@ -170,6 +170,46 @@ def test_multiview_meshing_aligns_depth_scale_and_textures_to_original_camera(co
     assert [mesh.texture[0, y, x, 0].item() for y, x in tile_origins] == list(colors)
 
 
+@pytest.mark.parametrize("strided", [False, True])
+def test_moge_mesh_respects_accessor_offsets_and_view_bounds(tmp_path, strided):
+    import struct
+    import numpy as np
+
+    reader = load("nodes.cg_moge_multiview")._read_moge_mesh
+    positions = np.eye(3, dtype="<f4")
+    vertices = np.pad(positions, ((0, 0), (1, 0))) if strided else positions
+    indices = struct.pack("<HHHxx", 0, 1, 2) if strided else struct.pack("<III", 0, 1, 2)
+    binary = vertices.tobytes() + indices
+    view = {"byteLength": vertices.nbytes}
+    if strided:
+        view["byteStride"] = 16
+    document = {
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "bufferViews": [view, {"byteOffset": vertices.nbytes, "byteLength": len(indices)}],
+        "accessors": [
+            {"bufferView": 0, "byteOffset": 4 if strided else 0, "count": 3, "componentType": 5126, "type": "VEC3"},
+            {"bufferView": 1, "count": 3, "componentType": 5123 if strided else 5125, "type": "SCALAR"},
+        ],
+    }
+    path = tmp_path / "triangle.glb"
+
+    def write():
+        metadata = json.dumps(document).encode()
+        metadata += b" " * (-len(metadata) % 4)
+        size = 28 + len(metadata) + len(binary)
+        path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, size, len(metadata), b"JSON") +
+                         metadata + struct.pack("<I4s", len(binary), b"BIN\0") + binary)
+
+    write()
+    points, faces = reader(path)
+    np.testing.assert_array_equal(points, positions)
+    np.testing.assert_array_equal(faces, [[0, 1, 2]])
+    view["byteLength"] -= 1
+    write()
+    with pytest.raises(ValueError, match="exceeds"):
+        reader(path)
+
+
 def test_moge_overlap_preserves_faces_at_the_boundary():
     import numpy as np
 
@@ -1039,14 +1079,18 @@ def test_sampling_cancellation_is_translated_to_factory_job_cancellation(workspa
     assert library.load_background(document["background_id"]) == document
 
 
-def test_stop_after_sampling_prevents_committing_a_finished_frame(workspace):
+def test_stop_after_sampling_prevents_committing_a_finished_frame(workspace, tmp_path):
     document = with_model(workspace)
-    def generate(_settings, _job_id, event, _reference, _background, *, character_references=()):
+    sample = tmp_path / "sample.png"
+    def generate(_settings, _job_id, event, _reference, _background, *, character_references=(), dataset_files):
+        sample.write_bytes(b"sample")
+        dataset_files.append(sample)
         event.set()
         return Image.new("RGB", (128, 64)), {}
     workspace.generated.side_effect = generate
     service.start_job(document["background_id"], job_payload(document), png())
     assert workspace.run_pending()["status"] == "cancelled"
+    assert not sample.exists()
     assert library.load_background(document["background_id"]) == document
 
 

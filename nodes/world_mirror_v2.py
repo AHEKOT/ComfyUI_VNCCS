@@ -4,6 +4,7 @@ Adapted from AHEKOT/ComfyUI_HYWorld2 and AHEKOT/ComfyUI_VNCCS_World.
 Copyright (c) 2025 MiuProject. Distributed under the MIT license in ../LICENSE.
 """
 
+from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
@@ -949,27 +950,35 @@ def _log_splat_stats(splats):
             print("[V2 DEBUG] splats." + _tensor_stats_line(key, value))
 
 
-def _set_worldmirror_head_frame_chunk_size(model, chunk_size):
+def _temporary_setting(restore, obj, name, value):
+    if hasattr(obj, name):
+        restore.callback(setattr, obj, name, getattr(obj, name))
+    else:
+        restore.callback(delattr, obj, name)
+    setattr(obj, name, value)
+
+
+def _set_worldmirror_head_frame_chunk_size(model, chunk_size, restore):
     chunk_size = max(1, int(chunk_size))
     for name in ("depth_head", "pts_head", "norm_head", "gs_head"):
         head = getattr(model, name, None)
         if head is not None:
-            setattr(head, "frames_chunk_size", chunk_size)
+            _temporary_setting(restore, head, "frames_chunk_size", chunk_size)
 
 
-def _set_worldmirror_gs_param_chunk_size(model, chunk_size):
+def _set_worldmirror_gs_param_chunk_size(model, chunk_size, restore):
     chunk_size = max(1, int(chunk_size))
     gs_renderer = getattr(model, "gs_renderer", None)
     if gs_renderer is not None:
-        setattr(gs_renderer, "gs_param_chunk_size", chunk_size)
+        _temporary_setting(restore, gs_renderer, "gs_param_chunk_size", chunk_size)
 
 
-def _set_worldmirror_transformer_mlp_chunk_size(model, chunk_size):
+def _set_worldmirror_transformer_mlp_chunk_size(model, chunk_size, restore):
     chunk_size = max(0, int(chunk_size))
     updated = 0
     for module in model.modules():
         if hasattr(module, "inference_chunk_size") and hasattr(module, "fc1") and hasattr(module, "fc2"):
-            setattr(module, "inference_chunk_size", chunk_size)
+            _temporary_setting(restore, module, "inference_chunk_size", chunk_size)
             updated += 1
     if chunk_size > 0:
         print(f"[V2] Transformer MLP chunking enabled: {updated} MLPs, chunk_size={chunk_size}")
@@ -1515,15 +1524,17 @@ class _WorldMirrorV2Inference:
             views["depthmap"] = depth_tensor
             cond_flags[1] = 1
 
-        _set_worldmirror_head_frame_chunk_size(worldmirror, head_frame_chunk_size)
-        _set_worldmirror_gs_param_chunk_size(worldmirror, gs_param_chunk_size)
-        _set_worldmirror_transformer_mlp_chunk_size(worldmirror, transformer_mlp_chunk_size)
-        original_heads = _apply_worldmirror_head_compute_mode(worldmirror, head_compute_mode, use_gsplat)
         cpu_offload = offload_scheme == "model_cpu_offload" and exec_dev.type == "cuda"
         stream_to_cpu = cpu_offload and low_vram_mode and head_compute_mode == "depth+gs"
         if stream_to_cpu:
             views["stream_to_cpu"] = True
+        restore = ExitStack()
         try:
+            _set_worldmirror_head_frame_chunk_size(worldmirror, head_frame_chunk_size, restore)
+            _set_worldmirror_gs_param_chunk_size(worldmirror, gs_param_chunk_size, restore)
+            _set_worldmirror_transformer_mlp_chunk_size(worldmirror, transformer_mlp_chunk_size, restore)
+            heads = _apply_worldmirror_head_compute_mode(worldmirror, head_compute_mode, use_gsplat)
+            restore.callback(_restore_worldmirror_head_compute_mode, worldmirror, heads)
             model_management.throw_exception_if_processing_interrupted()
             model_management.load_models_gpu(
                 [model], memory_required=imgs_tensor.numel() * 96, force_full_load=not cpu_offload,
@@ -1532,7 +1543,7 @@ class _WorldMirrorV2Inference:
             with torch.no_grad():
                 predictions = worldmirror(views, cond_flags=cond_flags)
         finally:
-            _restore_worldmirror_head_compute_mode(worldmirror, original_heads)
+            restore.close()
             if cpu_offload:
                 model_management.unload_model_and_clones(model, unload_additional_models=False)
 

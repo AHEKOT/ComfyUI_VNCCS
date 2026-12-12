@@ -25,7 +25,7 @@ app.registerExtension({
             const widget = node.studioWidget;
             if (node.type !== "VNCCS_PoseManager" || !widget || widget._disposed) return;
             if (!detail.active) return finishAnalysis(widget, token);
-            if (widget.interfaceMode !== "manager" || widget.exportParams.manager_auto_analyze_proportions === false) return;
+            if (!widget.managerGrid || widget.interfaceMode !== "manager" || widget.exportParams?.manager_auto_analyze_proportions === false) return;
             widget.container.dataset.vnccsPmAnalysis = token;
             widget.managerGrid.setAttribute("aria-busy", "true");
         });
@@ -58,7 +58,12 @@ app.registerExtension({
         const created = type.prototype.onNodeCreated;
         type.prototype.onNodeCreated = function () {
             const result = created?.apply(this, arguments);
-            mountManager(this.studioWidget);
+            if (mountManager(this.studioWidget) === false) {
+                const notice = document.createElement("p");
+                notice.setAttribute("role", "alert");
+                notice.textContent = "VNCCS Pose Manager requires a compatible VNCCS-Utils Pose Studio. Update VNCCS-Utils and reload ComfyUI.";
+                this.addDOMWidget("pose_manager_status", "ui", notice, { serialize: false });
+            }
             return result;
         };
         for (const hook of ["onConfigure", "onRemoved"]) {

@@ -28,9 +28,8 @@ window.fixtureApi=(route,options={})=>{
  if(route.includes('/seedvr_models'))return reply({models:[seed('models','seedvr2_3b_fp8_e4m3fn.safetensors')],vae:[seed('vae','ema_vae_fp16.safetensors')]});
  if(route.includes('/context_lists'))return reply({characters:['Alice'],checkpoints:[],diffusion_models:[],text_encoders:[],vae_models:[],loras:[],samplers:['euler','er_sde'],schedulers:['normal','simple']});
  if(route.includes('/list_costumes'))return reply(['Coat']);
- if(route.includes('/list_characters'))return reply({characters:['Alice']});
  if(route.includes('/character_styles'))return reply({default_style:'custom',groups:[]});
- if(route.includes('/get_tags'))return reply({});if(route.includes('/get_emotions'))return reply({emotions:[]});if(route.includes('/get_character_costumes'))return reply({costumes:['Original'],pose_count:1});
+ if(route.includes('/get_tags'))return reply({});if(route.includes('/get_emotions'))return reply({basic:[]});if(route.includes('/get_character_costumes'))return reply({costumes:['Original'],poses:{Original:[1]}});
  if(route.startsWith('/object_info'))return reply({UNETLoader:{input:{required:{unet_name:[[]]}}},VAELoader:{input:{required:{vae_name:[[]]}}},SeedVR2Preprocess:{},SeedVR2Conditioning:{},SeedVR2PostProcessing:{input:{required:{color_correction_method:[['lab','adain','none']]}}}});return reply({});
 };
 window.mountNode=async(type,width,height,scale)=>{
@@ -42,7 +41,7 @@ window.mountNode=async(type,width,height,scale)=>{
  const widget=node.widgets.find(w=>w.element);document.querySelector('#mount').append(widget.element);widget.triggerDraw();node.onDrawBackground?.({});
  const host=document.querySelector('#host');host.style.width=width+'px';host.style.height=height+'px';host.style.transform='scale('+scale+')';document.querySelector('#mount').style.width=width-20+'px';document.querySelector('#mount').style.height=height-60+'px';document.querySelector('#label').textContent=type;app.canvas.ds.scale=scale;
 };
-window.rects=()=>[...document.querySelectorAll('.vnccs-creator-top-row,.vnccs-creator-col,.vnccs-creator-bottom-row,.ems-left-col,.ems-right-col,.ems-generation-panel,.vnccs-pipe-settings,.vnccs-pipe-preview,.vnccs-pipe-chain')].map(e=>({class:e.className,rect:[e.getBoundingClientRect().x,e.getBoundingClientRect().y,e.getBoundingClientRect().width,e.getBoundingClientRect().height]}));window.ready=true;
+window.rects=()=>[...document.querySelectorAll('.vnccs-creator-top-row,.vnccs-creator-col,.vnccs-creator-bottom-row,.ems-left-col,.ems-right-col,.ems-generation-section,.vnccs-pipe-settings,.vnccs-pipe-preview,.vnccs-pipe-chain')].map(e=>({class:e.className,rect:[e.getBoundingClientRect().x,e.getBoundingClientRect().y,e.getBoundingClientRect().width,e.getBoundingClientRect().height]}));window.ready=true;
 </script>`;
 const server=createServer(async(req,res)=>{try{const path=new URL(req.url,'http://localhost').pathname;let body,type='text/javascript';
  if(path==='/'){body=html;type='text/html';}
@@ -57,10 +56,10 @@ const browser=await chromium.launch({headless:true,...(process.argv[2]?{executab
 const results=[],errors=[];
 const stable=(a,b,label)=>{assert.equal(a.length,b.length,label);a.forEach((entry,i)=>entry.rect.forEach((v,j)=>assert.ok(Math.abs(v-b[i].rect[j])<=1,label+' '+entry.class+' '+j+': '+v+' / '+b[i].rect[j])))};
 try{
- const types=previewScan ? [['CharacterCreatorV2',1280,800],['ClothesDesigner',710,920]] : details ? [['CharacterCreatorV2',1280,800,'Qwen Image 2.1'],['EmotionGeneratorV2',920,650,'Anima'],['CharacterCreatorV2',1280,800,'Illustrious'],['EmotionGeneratorV2',920,650,'Illustrious']] : [['CharacterCreatorV2',1280,800,'Anima'],['EmotionGeneratorV2',920,650,'Qwen Image 2.1'],['VNCCS_CharacterGenerator',1180,760],['VNCCS_CharacterCloneGenerator',1180,760],['VNCCS_ClothesGenerator',1180,760]];
+ const types=previewScan ? [['CharacterCreatorV2',1280,800],['ClothesDesigner',710,920]] : details ? [['CharacterCreatorV2',1280,800,'Qwen Image 2.1'],['EmotionGeneratorV2',1580,880,'Anima'],['CharacterCreatorV2',1280,800,'Illustrious'],['EmotionGeneratorV2',1580,880,'Illustrious']] : [['CharacterCreatorV2',1280,800,'Anima'],['EmotionGeneratorV2',1580,880,'Qwen Image 2.1'],['VNCCS_CharacterGenerator',1180,760],['VNCCS_CharacterCloneGenerator',1180,760],['VNCCS_ClothesGenerator',1180,760]];
  for(const[type,defaultWidth,height,mode]of types)for(const delta of details?[0]:[-80,0,160])for(const scale of details?[1]:[0.75,1]){
   const width=defaultWidth+delta,label=type+'-'+width+'-'+scale+(details?'-'+mode.replaceAll(' ','_'):'');let original;
-  for(const before of [true,false]){baseline=before;const page=await browser.newPage({viewport:{width:1700,height:1150},deviceScaleFactor:1});page.on('pageerror',error=>errors.push({type,before,error:String(error)}));
+  for(const before of [true,false]){baseline=before;const page=await browser.newPage({viewport:{width:1840,height:1150},deviceScaleFactor:1});page.on('pageerror',error=>errors.push({type,before,error:String(error)}));
    await page.route(/^https?:\/\/(?!127\.0\.0\.1)/,route=>route.abort());await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.ready);
    if(!before){await page.evaluate(value=>window.fileState=value,mode==='Illustrious'?'missing':'partial');if(details)await page.evaluate(()=>longNames());}
    await page.evaluate(args=>mountNode(...args),[type,width,height,scale]);await page.waitForTimeout(500);
@@ -92,9 +91,24 @@ try{
    }
    if(mode)await page.getByRole('button',{name:new RegExp('^'+mode+'$','i')}).click();await page.waitForTimeout(250);
    const frame=await page.evaluate(()=>rects());
+   if (type === 'EmotionGeneratorV2') {
+    const section=frame.find(item=>item.class.includes('ems-generation-section'));
+    const parent=frame.find(item=>item.class.includes('ems-right-col'));
+    assert.ok(section && parent && section.rect[2]>0 && section.rect[3]>0,'Generation settings are visible');
+    assert.ok(section.rect[0]>=parent.rect[0]-1 && section.rect[0]+section.rect[2]<=parent.rect[0]+parent.rect[2]+1,'Generation settings stay inside the editor');
+   }
    if(before){original=frame;await page.locator('#host').screenshot({path:join(output,label+'-before.png')});}
    else{
-    stable(original,frame,'Partial bundle keeps node composition');await page.locator('#host').screenshot({path:join(output,label+'-partial.png')});
+    if(type==='CharacterCreatorV2'){
+     const row=frame.find(item=>item.class.includes('vnccs-creator-top-row')).rect;
+     const cols=frame.filter(item=>item.class.split(' ').includes('vnccs-creator-col') && item.rect[1]<row[1]+row[3]);
+     assert.equal(cols.length,3);
+     assert.ok(cols[0].rect[0]>=row[0]-1 && cols[2].rect[0]+cols[2].rect[2]<=row[0]+row[2]+1,'Creator columns fit inside their row');
+     const width=cols.reduce((sum,item)=>sum+item.rect[2],0);
+     cols.forEach((item,i)=>assert.ok(Math.abs(item.rect[2]-width*[.30,.35,.35][i])<=1,'Columns divide the usable width'));
+     const rows=items=>items.filter(item=>!item.class.split(' ').includes('vnccs-creator-col'));
+     stable(rows(original),rows(frame),'Partial bundle keeps Creator bounds');
+    }else stable(original,frame,'Partial bundle keeps node composition');await page.locator('#host').screenshot({path:join(output,label+'-partial.png')});
     if(type.startsWith('VNCCS_'))await page.locator('.vnccs-seedvr-card.is-picker-head').click();
     const selector=type==='CharacterCreatorV2'?'.vnccs-creator-model-card-download:visible':type==='EmotionGeneratorV2'?'.ems-model-card-download:visible':'.vnccs-seedvr-download:visible';
     await page.locator(selector).first().click();await page.waitForFunction(()=>window.installs>0);

@@ -142,7 +142,7 @@ def test_modern_hub_does_not_require_file_download_tqdm(monkeypatch, hub_progres
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_http_progress_remains_live_and_transport_override_is_scoped(monkeypatch, hub_progress, fail):
+def test_modern_progress_remains_live_without_overriding_hub_transport(monkeypatch, hub_progress, fail):
     original_constants = hub_progress.constants
     original_xet_available = hub_progress.is_xet_available
     other_thread_state = []
@@ -151,11 +151,9 @@ def test_http_progress_remains_live_and_transport_override_is_scoped(monkeypatch
 
     def transfer(*, tqdm_class, token, **kwargs):
         assert token is False
-        assert hub_progress.is_xet_available() is False
-        assert hub_progress.constants.HF_HUB_DISABLE_XET is True
-        assert hub_progress.constants.HF_HUB_ENABLE_HF_TRANSFER is False
+        assert hub_progress.is_xet_available is original_xet_available
+        assert hub_progress.constants is original_constants
         chunk_size = hub_progress.constants.DOWNLOAD_CHUNK_SIZE
-        assert chunk_size == 1024 * 1024
 
         def unrelated_download():
             other_thread_state.append((hub_progress.is_xet_available(),

@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { fitPreviewGrid } from "./preview_grid_layout.mjs?v=pose-manager-11";
 import { createSakuraInteractions, mountSakuraDialogMotion } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON, storage, workflowScope, cacheIdentity, watchConnection } from "./vnccs_transport.js";
-import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, showModelDownloadDialog, registerCleanup, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, resolutionScaleMegapixels, finiteResolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
+import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, showModelDownloadDialog, registerCleanup, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, resolutionScaleMegapixels, finiteResolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
 
 const CHARACTER_MANNEQUIN_URL = new URL("./assets/VNCCS_Character_Mannequin.png", import.meta.url).href;
 const CHARACTER_MANNEQUIN_MALE_URL = new URL("./assets/VNCCS_Character_Mannequin_Male.png", import.meta.url).href;
@@ -1379,7 +1379,7 @@ class CharacterGeneratorWidget {
         this._ui = createSakuraInteractions(root, this.node);
         registerCleanup(this.node, () => this._ui.dispose());
         enableMiddleMouseCanvasPan(root, this.node);
-        attachHelpTooltips(root);
+        attachHelpTooltips(root, { owner: this.node });
         this.updateModeClasses();
 
         this.settingsEl = document.createElement("div");
@@ -1433,7 +1433,6 @@ class CharacterGeneratorWidget {
             this.syncCharacterSourceData();
             this.syncStagesFromData();
             this.syncModelResolution();
-            writeData(this.node, this.data);
             return this.validateNativeSeedvr(true) && this.validateSeedvrModels();
         };
         registerCleanup(this.node, () => delete this.node._vnccsCharacterGeneratorSyncBeforeQueue);
@@ -1608,8 +1607,16 @@ class CharacterGeneratorWidget {
             this.renderChain();
             this.saveBrowserState();
         };
-        this.onExecutionInterrupted = () => {
+        this.onExecutionInterrupted = event => {
             if (this._disposed) return;
+            const detail = event?.detail || {};
+            const nodeId = detail.node_id ?? detail.node;
+            if (nodeId != null && String(nodeId) !== String(this.node.id)) return;
+            if (detail.run_id && detail.run_id !== this._activeProgressRunId) return;
+            if (nodeId == null && !detail.run_id) {
+                this.refreshProgress();
+                return;
+            }
             const regenerateStage = this.regenerateState?.activeStage;
             let changed = false;
             for (const [key, state] of Object.entries(this.stageState)) {
@@ -2003,7 +2010,8 @@ class CharacterGeneratorWidget {
                 number("bg_remove", "edge_decontaminate", "edge_decontaminate", 0, 1, 0.01),
                 number("bg_remove", "edge_choke", "edge_choke", 0, 1, 0.01),
                 select("bg_remove", "matte_method", "matte_method", ["chroma_soft", "guided_edge", "pymatting_if_available", "screen_matte"]),
-                select("bg_remove", "screen_mode", "screen_mode", ["from_background", "auto", "green", "blue", "red"]),
+                select("bg_remove", "screen_mode", "screen_mode", ["from_background", "auto", "green", "blue", "red"],
+                    { help: "Screen matte detects the background color automatically. This choice applies to the other matte methods." }),
                 select("bg_remove", "output_mode", "output_mode", ["straight_rgba", "premultiplied_rgba"]),
                 ...(!isNativeBgRemove ? [check("bg_remove", "use_sam3_details_recovery", "Use SAM3 recovery mask")] : []),
             ],
@@ -4863,19 +4871,7 @@ class CharacterGeneratorWidget {
 app.registerExtension({
     name: "VNCCS.CharacterGenerator",
     async setup() {
-        if (app._vnccsCharacterGeneratorQueueHooked) return;
-        app._vnccsCharacterGeneratorQueueHooked = true;
-        const queuePrompt = app.queuePrompt;
-        if (typeof queuePrompt !== "function") return;
-        const originalQueuePrompt = (...args) => queuePrompt.apply(app, args);
-        app.queuePrompt = async function (...args) {
-            const nodes = (app.graph?._nodes || []).filter(node => node.mode !== 2 && node.mode !== 4);
-            for (const node of nodes) {
-                if (await node._vnccsCharacterGeneratorSyncBeforeQueue?.() === false) return;
-            }
-            for (const node of nodes) node._vnccsCharacterGeneratorWidget?.prepareQueuedRun();
-            return originalQueuePrompt(...args);
-        };
+        installQueuePreparation(app);
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
         const isBaseGenerator = nodeData.name === "VNCCS_CharacterGenerator";

@@ -15,14 +15,15 @@ from PIL import Image, ImageOps
 import numpy as np
 import re
 
+from .runtime_cleanup import NodeUnavailable
 from ..utils import (
-    character_dir, save_costume_info, delete_costume,
-    list_pose_preview_files as list_preview_sprite_files,
-    load_character_info, load_costume_info, list_costumes, ensure_costume_structure,
+    character_dir, save_costume_entry, delete_costume,
+    list_pose_preview_files as list_preview_sprite_files, indexed_pose_paths,
+    load_character_info, load_costume_info, list_costumes,
     sheets_dir,
     ensure_safe_name, safe_join_under, safe_relative_path, atomic_output_path,
     validate_costume_info, privileged_route, character_storage_lock, load_costume_snapshot,
-    require_existing_costume, is_sprite_archive_dir,
+    require_existing_costume, is_sprite_archive_dir, costume_cache_name,
 )
 from .character_generator import (
     _call_comfy_node,
@@ -428,13 +429,12 @@ class ClothesDesigner:
         return positive_prompt, negative_prompt
 
     @staticmethod
-    def get_cache_paths(character, costume):
-        def clean_name(n):
-            return "".join([c for c in n if c.isalnum() or c in (' ', '_', '-')]).strip().replace(' ', '_')
-        
-        safe_costume = clean_name(costume)
+    def get_cache_paths(character, costume, *, create=True, legacy=False):
+        clean = "".join(c for c in costume if c.isalnum() or c in " _-").strip()
+        safe_costume = clean.replace(" ", "_") if legacy else costume_cache_name(clean)
         cache_dir = safe_join_under(character_dir(character), "cache")
-        os.makedirs(cache_dir, exist_ok=True)
+        if create:
+            os.makedirs(cache_dir, exist_ok=True)
         
         img_path = safe_join_under(cache_dir, f"preview_{safe_costume}.png")
         info_path = safe_join_under(cache_dir, f"preview_info_{safe_costume}.json")
@@ -444,18 +444,19 @@ class ClothesDesigner:
     def reference_sprite_path(character_name, data=None):
         if not character_name:
             return None
+        selected = data.get("selected_preview_sprite") if isinstance(data, dict) else None
+        if isinstance(selected, dict) and selected.get("character") == character_name:
+            files = list_preview_sprite_files(character_name, "Naked")
+            if selected.get("pose_id") is not None:
+                reference = indexed_pose_paths(files).get(selected["pose_id"])
+            else:
+                # Drafts saved before pose IDs refer to a zero-based list position.
+                index = int(selected.get("index", 0))
+                reference = files[index] if 0 <= index < len(files) else None
+            if not reference:
+                raise ValueError("The selected pose has no matching base sprite. Select a different reference.")
+            return reference
         try:
-            selected = data.get("selected_preview_sprite") if isinstance(data, dict) else None
-            if isinstance(selected, dict) and selected.get("character") == character_name:
-                try:
-                    index = int(selected.get("index", 0))
-                    files = list_preview_sprite_files(character_name, "Naked")
-                    if files:
-                        return files[index % len(files)]
-                    log_event("fallback", component="ClothesDesigner", level="warning", message=f'Selected base sprite list is empty for {character_name}; falling back to latest base sprite.')
-                except Exception as exc:
-                    log_event('fallback', component='ClothesDesigner', level='warning', message=f'Failed to load selected base sprite index: {exc}. Falling back to latest base sprite.', error=str(exc))
-
             sprite_path = get_latest_sprite_path(character_name, "Naked") or get_latest_sprite_path(character_name, "Original")
             return sprite_path
         except (ValueError, OSError):
@@ -762,7 +763,7 @@ class ClothesDesigner:
                             samples=latent_for_decode,
                             **WORKFLOW_DECODE_DEFAULTS,
                         )
-                except Exception as e:
+                except (NodeUnavailable, NotImplementedError) as e:
                     log_event('fallback', component='ClothesDesigner', level='warning', message=f'VAEDecodeTiled failed ({e}), falling back to VAEDecode...', error=str(e))
                     with torch.inference_mode():
                         image, = _call_comfy_node("VAEDecode", vae=vae, samples=latent_for_decode)
@@ -826,28 +827,21 @@ async def vnccs_save_costume(request):
             raise ValueError("Costume request must be an object")
         character = data.get("character")
         costume = data.get("costume")
-        info = validate_costume_info(data.get("info", {}))
+        info = validate_costume_info(data.get("info"))
         if not character or not costume: return web.Response(status=400)
         character = ensure_safe_name(character, "character")
         costume = ensure_safe_name(costume, "costume")
-        def save():
-            with character_storage_lock(character_dir(character)):
-                existing = list_costumes(character)
-                if data.get("create_only") is True:
-                    if costume.casefold() in {"naked", "original"} or any(name.casefold() == costume.casefold() for name in existing):
-                        return web.json_response({"error": f"Costume '{costume}' already exists. Choose a new name or edit the existing costume."}, status=409)
-                else:
-                    if costume not in existing:
-                        return web.json_response({"error": "This costume no longer exists. Select or create a costume before saving; your local draft is retained."}, status=404)
-                ensure_costume_structure(character, costume)
-                if not save_costume_info(character, costume, info):
-                    return web.json_response({"error": f"Could not save costume '{costume}'. Check storage permissions and free space."}, status=500)
-                return web.json_response({"status": "ok", "revision": load_costume_snapshot(character, costume)[1]})
-        return await asyncio.to_thread(save)
+        revision = await asyncio.to_thread(save_costume_entry, character, costume, info,
+                                           create=data.get("create_only") is True)
+        return web.json_response({"status": "ok", "revision": revision})
+    except FileExistsError as e:
+        return web.json_response({"error": str(e)}, status=409)
+    except FileNotFoundError as e:
+        return web.json_response({"error": str(e)}, status=404)
     except ValueError as e:
         return web.json_response({"error": str(e)}, status=400)
     except Exception as e:
-        return web.Response(status=500, text=str(e))
+        return web.json_response({"error": str(e)}, status=500)
 
 
 @server.PromptServer.instance.routes.post("/vnccs/delete_costume")
@@ -985,9 +979,11 @@ def _get_preview_response(request):
     
     target_file = None
     
-    cache_file, cache_info_file = ClothesDesigner.get_cache_paths(character, costume)
     cached_preview = None
     with character_storage_lock(character_dir(character)):
+        cache_file, cache_info_file = ClothesDesigner.get_cache_paths(character, costume, create=False)
+        if " " in costume and not os.path.exists(cache_file):
+            cache_file, cache_info_file = ClothesDesigner.get_cache_paths(character, costume, create=False, legacy=True)
         try:
             if os.path.exists(cache_info_file):
                 with open(cache_info_file, "r", encoding="utf-8") as handle:

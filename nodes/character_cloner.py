@@ -84,13 +84,43 @@ def _emit_cloner_validation_error(unique_id, message):
     except Exception as exc:
         log_event('warning', component='Cloner', level='warning', message=f'Failed to send validation error event: {exc}', error=str(exc))
 
+def _reference_inputs(widget_data):
+    try:
+        data = json.loads(widget_data)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Invalid Character Cloner data. Reload the character.") from error
+    if not isinstance(data, dict) or not isinstance(data.get("character_info", {}), dict):
+        raise ValueError("Invalid Character Cloner metadata. Reload the character.")
+    character_name = data.get("character", "")
+    info = data.get("character_info", {})
+    info_owner = str(info.get("name", "") or "").strip()
+    if info_owner and info_owner != str(character_name):
+        raise ValueError(
+            f"Character Cloner received metadata for '{info_owner}' while '{character_name}' is selected. "
+            "Reload the selected character before generating."
+        )
+    source_images = data.get("source_images", [])
+    if not isinstance(source_images, list) or len(source_images) > MAX_SOURCE_IMAGES:
+        raise ValueError("Character Cloner accepts only one reference image. Remove extra images or upload a replacement.")
+    source_owner = str(data.get("source_images_character", "") or "").strip()
+    if source_images and source_owner and source_owner != str(character_name):
+        raise ValueError(f"Character Cloner received a reference image for '{source_owner}' while '{character_name}' is selected. Reload the selected character or upload its reference image.")
+    if not source_images:
+        raise ValueError("Upload a character image in Character Cloner first.")
+    try:
+        path = _source_image_path(source_images[0])
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ValueError("Upload a character image again. The saved reference path is invalid.") from error
+    if not path or not os.path.isfile(path):
+        raise ValueError("Upload a character image again. The saved reference file is missing.")
+    return character_name, info, path
+
+
 class CharacterCloner:
     @classmethod
     def IS_CHANGED(cls, widget_data="{}", **kwargs):
-        data = json.loads(widget_data)
-        paths = [config_path(data.get("character", "Unknown"))]
-        paths.extend(_source_image_path(image) for image in data.get("source_images", []))
-        return json.dumps([file_fingerprint(path) for path in paths])
+        character, _, source = _reference_inputs(widget_data)
+        return json.dumps([file_fingerprint(config_path(character)), file_fingerprint(source)])
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -111,68 +141,19 @@ class CharacterCloner:
     @serialized_generator
     def process(self, widget_data="{}", unique_id=None):
         try:
-            data = json.loads(widget_data)
-        except:
-            data = {}
-
-        # 1. Parse Data
-        character_name = data.get("character", "")
-        info = data.get("character_info", {})
-        info_owner = str(info.get("name", "") or "").strip()
-        if info_owner and info_owner != str(character_name):
-            raise ValueError(
-                f"Character Cloner received metadata for '{info_owner}' while '{character_name}' is selected. "
-                "Reload the selected character before generating."
-            )
-        source_images = data.get("source_images", []) # List of filenames in input dir
-        if not isinstance(source_images, list) or len(source_images) > MAX_SOURCE_IMAGES:
-            raise ValueError("Character Cloner accepts only one reference image. Remove extra images or upload a replacement.")
-        source_owner = str(data.get("source_images_character", "") or "").strip()
-        if source_images and source_owner and source_owner != str(character_name):
-            raise ValueError(f"Character Cloner received a reference image for '{source_owner}' while '{character_name}' is selected. Reload the selected character or upload its reference image.")
-        background_color = info.get("background_color", "Green")
-        log_event("reference_inputs", character=character_name, images=len(source_images), background=background_color)
-
-        # 4. Process Images
-        # Load the validated single reference image
-        images_tensors = []
-        source_pixels = 0
-        if source_images:
-            for img_obj in source_images:
-                # Handle both string (filename only) and dict (name, subfolder, type)
-                if isinstance(img_obj, dict):
-                    img_name = img_obj.get("name")
-                else:
-                    img_name = img_obj
-
-                if not img_name: continue
-
-                try:
-                    img_path = _source_image_path(img_obj)
-                except ValueError:
-                    continue
-
-                if img_path and os.path.exists(img_path):
-                    try:
-                        with Image.open(img_path) as opened:
-                            source_pixels += opened.width * opened.height
-                            if source_pixels > MAX_GRID_PIXELS:
-                                raise ValueError(f"Character references exceed {MAX_GRID_PIXELS:,} source pixels. Use fewer or smaller images.")
-                            i = ImageOps.exif_transpose(opened)
-                            i = _composite_pil_alpha(i, background_color)
-                            images_tensors.append(i)
-                    except ValueError:
-                        raise
-                    except Exception as exc:
-                        log_event('warning', component='Cloner', level='warning', message=f"Failed to load source image '{img_name}': {exc}", error=str(exc))
-        
-        if images_tensors:
-            final_image = pil2tensor(images_tensors[0])
-
-        else:
-            message = "Upload a character image in Character Cloner first."
+            character_name, info, source = _reference_inputs(widget_data)
+            background_color = info.get("background_color", "Green")
+            with Image.open(source) as opened:
+                if opened.width * opened.height > MAX_GRID_PIXELS:
+                    raise ValueError(f"Character references exceed {MAX_GRID_PIXELS:,} source pixels. Use a smaller image.")
+                final_image = pil2tensor(_composite_pil_alpha(ImageOps.exif_transpose(opened), background_color))
+        except ValueError as error:
+            _emit_cloner_validation_error(unique_id, str(error))
+            raise
+        except (OSError, Image.DecompressionBombError) as error:
+            message = "Upload a character image again. The saved reference cannot be decoded."
             _emit_cloner_validation_error(unique_id, message)
-            raise ValueError(message)
+            raise ValueError(message) from error
 
         # 5. Paths
         character_path = character_dir(character_name)

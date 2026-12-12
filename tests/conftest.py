@@ -63,7 +63,14 @@ def cached_face_detector(tmp_path, monkeypatch):
     monkeypatch.setattr(folder_paths, "models_dir", str(tmp_path))
     weights = tmp_path / "ultralytics" / "bbox" / "face_yolov8m.pt"
     weights.parent.mkdir(parents=True)
-    weights.touch()
+    import hashlib
+    generator = _preload_node("character_generator")
+    install = generator.ensure_runtime_model
+    weights.write_bytes(b"fixture detector")
+    def install_fixture(category, name, **options):
+        options["sha256"] = hashlib.sha256(b"fixture detector").hexdigest()
+        return install(category, name, **options)
+    monkeypatch.setattr(generator, "ensure_runtime_model", install_fixture)
 
 
 # ── server / aiohttp ──────────────────────────────────────────────────────────

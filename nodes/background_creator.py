@@ -26,7 +26,7 @@ from PIL import Image, ImageOps
 from .runtime_cleanup import inference_lock, cleanup_runtime
 from .runtime_model_download import ensure_runtime_model
 from ..operation_logger import log_event
-from ..utils import staged_image_batch
+from ..utils import staged_image_batch, remove_library_directory
 from . import background_storage
 
 
@@ -107,16 +107,7 @@ def _object(value, label):
 
 def _atomic(path, payload):
     _contained(root(), path.relative_to(root()).as_posix())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with temporary.open("xb") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    background_storage.atomic(path, payload)
 
 
 def _read_json(path):
@@ -224,17 +215,42 @@ def _directories():
         return []
     result = []
     for directory in base.iterdir():
-        if directory.is_symlink():
-            raise BackgroundStorageError("Background library contains a symbolic link")
-        if directory.is_dir():
+        try:
+            if directory.is_symlink():
+                raise ValueError("Background library contains a symbolic link")
+            if not directory.is_dir():
+                continue
+            file = directory / f"{directory.name}_config.json"
+            if not (file.exists() or file.with_name(file.name + ".backup").exists()):
+                continue
             _name(directory.name)
-            if (directory / f"{directory.name}_config.json").exists() or (directory / f"{directory.name}_config.json.backup").exists():
-                result.append(directory)
+            result.append(directory)
+        except (OSError, ValueError) as error:
+            log_event("warning", component="BackgroundCreator", level="warning",
+                      message=f"Skipped unreadable background directory {directory.name}: {error}")
     return result
 
 
+# One active background typically serves many asset requests. Always validate its current document.
+_last_directory = None
+
+
 def _locate(background_id):
+    global _last_directory
     _id(background_id)
+    hint = _last_directory
+    if hint and hint[0] == background_id and hint[1].parent == root():
+        directory = hint[1]
+        _last_directory = None
+        if directory.is_dir() and not directory.is_symlink():
+            try:
+                document, payload = _read_document(directory)
+            except BackgroundStorageError:
+                pass  # A replacement or move may have left a recoverable document elsewhere.
+            else:
+                if document["background_id"] == background_id:
+                    _last_directory = hint
+                    return directory, document, payload
     unreadable = []
     for directory in _directories():
         try:
@@ -243,6 +259,7 @@ def _locate(background_id):
             unreadable.append(error)
             continue
         if document["background_id"] == background_id:
+            _last_directory = background_id, directory
             return directory, document, payload
     if unreadable:
         raise unreadable[0]
@@ -261,7 +278,7 @@ def _editable(background_id, expected_revision):
     return directory, document, payload
 
 
-def _commit(directory, document, previous, *, files=None):
+def _commit(directory, document, *, files=None):
     document["revision"] += 1
     _validate(document, directory.name)
     current = background_storage.current(document)
@@ -271,12 +288,15 @@ def _commit(directory, document, previous, *, files=None):
     return document
 
 
-def list_backgrounds(errors=None):
+def list_backgrounds(errors=None, *, validate=None):
     with _LOCK:
         documents = []
         for directory in _directories():
             try:
-                documents.append(_read_document(directory)[0])
+                document = _read_document(directory)[0]
+                if validate:
+                    validate(document, directory.name)
+                documents.append(document)
             except BackgroundStorageError as error:
                 if errors is None:
                     raise
@@ -320,21 +340,22 @@ def save_background(background_id, state, expected_revision=None):
             raise ValueError("Selected background image does not exist")
         document["editor"] = editor
         document["selected_image_id"] = selected
-        return _commit(directory, document, previous)
+        return _commit(directory, document)
 
 
 def archive_background(background_id, expected_revision=None):
     with _LOCK:
         directory, document, previous = _editable(background_id, expected_revision)
         document["archived"] = True
-        return _commit(directory, document, previous)
+        return _commit(directory, document)
 
 
 def delete_background(background_id, expected_revision=None):
     with _LOCK:
         directory, document, _ = _editable(background_id, expected_revision)
-        shutil.rmtree(directory)
-        return {"ok": True, "name": document["name"], "background_id": document["background_id"], "deleted": True}
+        warning = remove_library_directory(directory)
+        return {"ok": True, "name": document["name"], "background_id": document["background_id"], "deleted": True,
+                **({"warning": warning} if warning else {})}
 
 
 def _image_bytes(image):
@@ -362,7 +383,7 @@ def add_image(background_id, image, settings, expected_revision=None):
         document["selected_image_id"] = image_id
         document["generated_sets"] = []
         document["models"] = []
-        return _commit(directory, document, previous, files={"source.png": payload})
+        return _commit(directory, document, files={"source.png": payload})
 
 
 def image_path(background_id, image_id):
@@ -457,7 +478,6 @@ def publish_background_set(background_id, source_image_id, cards, images, settin
             current_cards = normalize_editor(document["editor"])["variants"]
             if [[card[key] for key in keys] for card in cards] != [[card[key] for key in keys] for card in current_cards]:
                 raise BackgroundConflictError("Background variant settings changed while generating; the result was not published")
-        saved_backup = background_storage.unpack(json.loads(previous))
         sets = document.setdefault("generated_sets", [])
         current = next((group for group in sets if group["version"] == ""), None)
         target = _contained(directory, "Images")
@@ -489,7 +509,7 @@ def publish_background_set(background_id, source_image_id, cards, images, settin
         try:
             with staged_image_batch(str(target), version_existing=regenerate_indices is None, lock_root=str(directory),
                                 before_publish=prepare_publication,
-                                commit=lambda: _commit(directory, document, _json_bytes(saved_backup))) as stage:
+                                commit=lambda: _commit(directory, document)) as stage:
                 for index, (name, image) in enumerate(zip(["Original", *(card["name"] for card in cards)], images)):
                     filename = f"{index:02d}_{_name(name)}.png"
                     if index in indices:
@@ -506,10 +526,6 @@ def publish_background_set(background_id, source_image_id, cards, images, settin
                         else:
                             item["images"][index] = entry
                 item["settings"] = settings
-                if regenerate_indices is not None:
-                    for group in saved_backup.get("generated_sets", []):
-                        if group["set_id"] == item["set_id"]:
-                            group.update(copy.deepcopy(item))
                 document["generator_settings"] = settings
         finally:
             _recover_set_publication(directory)
@@ -873,11 +889,11 @@ def style_catalog():
         groups.append({"label": "My styles", "styles": users})
     for group in groups:
         for style in group["styles"]:
+            style["image"] = style_preview_url(style["id"], directory=STYLE_PREVIEWS_DIR, style=style,
+                                               base_url=API_BASE + "/styles/preview")
             reference = style.get("reference", "").strip()
             if reference and reference.casefold() not in style["prompt"].casefold():
                 style["prompt"] = f"{style['prompt'].rstrip()}\nReference: {reference}"
-            style["image"] = style_preview_url(style["id"], directory=STYLE_PREVIEWS_DIR,
-                                               base_url=API_BASE + "/styles/preview")
     return {**catalog, "groups": groups,
             "custom_preview": style_preview_url("custom", directory=STYLE_PREVIEWS_DIR,
                                                 base_url=API_BASE + "/styles/preview"),
@@ -1386,11 +1402,19 @@ def _report_comfy_sampling_progress(draw_id, steps, cancel_event):
 def _preview_tensor(path):
     import torch
 
-    with Image.open(path) as image:
-        if image.width * image.height > MAX_IMAGE_PIXELS:
-            raise ValueError("Background preview is too large")
-        pixels = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
-        return torch.from_numpy(pixels).unsqueeze(0)
+    with open(path, "rb") as source:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+        source.seek(0)
+        with Image.open(source) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise ValueError("Background preview is too large")
+            pixels = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+    tensor = torch.from_numpy(pixels).unsqueeze(0)
+    if hasattr(tensor, "__dict__"):
+        tensor._vnccs_source_signature = digest.hexdigest()
+    return tensor
 
 
 def _decode_image(payload):
@@ -1770,7 +1794,7 @@ def register_routes(routes):
     def save_style(info, payload, image):
         from .character_styles import save_user_style, style_preview_url
         style = save_user_style(payload, USER_BACKGROUND_STYLES_PATH)
-        return {"style": {**style, "image": style_preview_url(style["id"], directory=STYLE_PREVIEWS_DIR,
+        return {"style": {**style, "image": style_preview_url(style["id"], directory=STYLE_PREVIEWS_DIR, style=style,
                                                              base_url=base + "/styles/preview")}}
 
     @routes.post(base + "/styles/delete")

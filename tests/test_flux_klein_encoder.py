@@ -121,6 +121,7 @@ def test_no_images_skips_every_reference_processing_block(monkeypatch):
 
 
 def test_full_prompt_is_logged_before_encoder_failure(monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger="VNCCS")
     prompt = "A tailored winter coat\n" + "fine wool texture " * 300
 
     def fail(name, **kwargs):

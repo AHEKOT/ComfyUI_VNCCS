@@ -158,13 +158,22 @@ def test_workflow_cache_changes_when_catalog_weights_are_replaced(monkeypatch, t
     config, paths, state, _calls = setup(monkeypatch, tmp_path)
     adapter = tmp_path / "adapter"
     adapter.write_bytes(b"adapter weights")
-    config["lora"] = [{"name": "adapter", "kind": "QI2", "local_path": "models/loras/adapter.safetensors"}]
+    config["lora"] = [{"name": "adapter", "kind": "QI2", "custom": True, "local_path": "models/loras/adapter.safetensors"}]
+    state["loras"] = [{"name": "adapter", "auto_apply": True}]
     paths[config["lora"][0]["local_path"]] = str(adapter)
     arguments = {"repo_id": "test/repo", "node_state": json.dumps(state)}
     first = cc.VNCCS_ControlCenter.IS_CHANGED(**arguments)
     assert cc.VNCCS_ControlCenter.IS_CHANGED(**arguments) == first
     (tmp_path / asset).write_bytes(b"replacement weights with a different size")
     assert cc.VNCCS_ControlCenter.IS_CHANGED(**arguments) != first
+
+
+def test_inactive_assets_do_not_invalidate_execution(monkeypatch, tmp_path):
+    config, paths, state, _calls = setup(monkeypatch, tmp_path)
+    initial = cc.VNCCS_ControlCenter.IS_CHANGED("test/repo", state)
+    config["models"].append({"name": "unused", "kind": "QI2", "local_path": "unused"})
+    config["lora"] = [{"name": "unused", "kind": "QI2", "local_path": "unused", "custom": True}]
+    assert cc.VNCCS_ControlCenter.IS_CHANGED("test/repo", state) == initial
 
 
 def test_model_builder_waits_for_preview_inference(monkeypatch, tmp_path):

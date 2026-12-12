@@ -4,7 +4,7 @@ import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { app } from "../../scripts/app.js";
 import { vnccsApi as api, mediaURL, checkedJSON, storage, refreshPreviewImage, watchConnection } from "./vnccs_transport.js";
 import { presetGroups, presetSelection } from "./character_presets.mjs?v=legacy-tags-1";
-import { createTraitInput, createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, debounce, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, generateRandomSeed, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, createRequestGuard, requestWizard, createControlCenterClient, showModelDownloadDialog, installResolvedSeedTransport, animateWizardRows, resolutionScaleMegapixels, resolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
+import { createTraitInput, createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, debounce, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, generateRandomSeed, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createRequestGuard, requestWizard, createControlCenterClient, showModelDownloadDialog, installResolvedSeedTransport, animateWizardRows, resolutionScaleMegapixels, resolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
 
 const CHARACTER_MANNEQUIN_URL = new URL("./assets/VNCCS_Character_Mannequin.png", import.meta.url).href;
 const CHARACTER_MANNEQUIN_MALE_URL = new URL("./assets/VNCCS_Character_Mannequin_Male.png", import.meta.url).href;
@@ -64,7 +64,7 @@ ${SAKURA_THEME_CSS}
 /* Layout */
 .vnccs-creator-top-row {
     display: grid;
-    grid-template-columns: 30% 35% 35%;
+    grid-template-columns: minmax(0, 30fr) minmax(0, 35fr) minmax(0, 35fr);
     gap: 12px;
     flex: 1;
     min-height: 0;
@@ -72,7 +72,7 @@ ${SAKURA_THEME_CSS}
 }
 .vnccs-creator-bottom-row {
     display: grid;
-    grid-template-columns: 30% 35% 35%;
+    grid-template-columns: minmax(0, 30fr) minmax(0, 35fr) minmax(0, 35fr);
     gap: 12px;
     height: 80px;
     min-height: 80px;
@@ -1461,19 +1461,7 @@ app.registerExtension({
 
     async setup() {
         installResolvedSeedTransport(app, ["CharacterCreatorV2"]);
-        if (app._vnccsCreatorQueuePatched) return;
-        app._vnccsCreatorQueuePatched = true;
-        const queuePrompt = app.queuePrompt;
-        const origQueuePrompt = (...args) => queuePrompt.apply(app, args);
-        app.queuePrompt = async function(...args) {
-            const nodes = app.graph?._nodes?.filter(n => n.type === "CharacterCreatorV2") || [];
-            for (const node of nodes) {
-                if ([2, 4].includes(node.mode)) continue;
-                if (node._vnccsStateRestoreError) throw new Error(node._vnccsStateRestoreError);
-                node._randomizeSeedIfNeeded?.();
-            }
-            return origQueuePrompt(...args);
-        };
+        installQueuePreparation(app);
     },
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -2272,6 +2260,15 @@ app.registerExtension({
                     prefetch.src = spritePreviewUrl(character, normalized);
                 };
 
+                let previewPoseIds = [];
+                const missingPosePreview = character => {
+                    setPreviewLoading(false);
+                    els._ui?.emptyPreview(els.previewImg, els.placeholder, character, "Selected pose unavailable. Select another pose or generate a new preview.");
+                    // Preserve the explicit source so execution cannot substitute a cached image.
+                    state.preview_source = "pose";
+                    updateSpriteNav();
+                    saveState(true);
+                };
                 const showSpritePreview = (character, index) => {
                     const count = Number(state.sprite_preview_count || 0);
                     if (!character || count <= 0) return;
@@ -2282,16 +2279,14 @@ app.registerExtension({
                     const url = spritePreviewUrl(character, normalized);
                     state.sprite_preview_request_id = requestId;
                     state.sprite_preview_index = normalized;
+                    state.sprite_pose_id = previewPoseIds[normalized] ?? null;
                     clearPreviewHandlers();
                     setPreviewLoading(true);
 
                     const loader = new Image();
                     loader.onerror = () => {
                         if (!isCurrent()) return;
-                        console.warn("[VNCCS] Pose preview load failed. Fallback to cache.");
-                        setPreviewLoading(false);
-                        hideSpriteNav();
-                        tryCachePreview(character);
+                        missingPosePreview(character);
                     };
                     loader.onload = () => {
                         if (!isCurrent()) return;
@@ -2374,6 +2369,7 @@ app.registerExtension({
                             }
                             state.preview_valid = parsed.preview_valid === true;
                             state.preview_source = parsed.preview_source === "pose" ? "pose" : "gen";
+                            state.sprite_pose_id = Number.isInteger(parsed.sprite_pose_id) ? parsed.sprite_pose_id : null;
                             state.sprite_preview_index = Number.isInteger(parsed.sprite_preview_index) && parsed.sprite_preview_index >= 0
                                 ? parsed.sprite_preview_index : 0;
                             state.sprite_preview_count = 0;
@@ -3572,7 +3568,7 @@ app.registerExtension({
                 node._creatorUI = els._ui;
                 registerCleanup(node, () => els._ui.dispose());
                 enableMiddleMouseCanvasPan(container);
-                attachHelpTooltips(container);
+                attachHelpTooltips(container, { owner: node });
                 container.addEventListener("scroll", () => closeOverhaulHelp?.(), true);
                 registerCleanup(node, () => closeOverhaulHelp?.());
 
@@ -4721,6 +4717,7 @@ app.registerExtension({
                     const restoredPreview = skipInfoLoad && state.preview_valid;
                     const restoredPreviewSource = state.preview_source;
                     const restoredPreviewIndex = state.sprite_preview_index;
+                    const restoredPoseId = state.sprite_pose_id;
                     const isCurrent = () => currentRequest() && (state.character === originalCharacter || state.character === n);
                     if (!n) return false;
                     try {
@@ -4766,7 +4763,7 @@ app.registerExtension({
                         els._ui?.syncSelects();
                         els._ui?.prepareCharacter(els.previewImg, els.placeholder, n, transition);
                         syncCharacterFields();
-                        saveState();
+                        saveState(!!restoredPreview);
 
                         // 2. Fetch Preview Image
                         if (!currentPreview()) return;
@@ -4774,17 +4771,23 @@ app.registerExtension({
                             tryCachePreview(n);
                             return true;
                         }
+                        const restorePose = restoredPreview && restoredPreviewSource === "pose";
                         try {
                             const metaResponse = await api.fetchApi(`/vnccs/get_character_pose_preview_meta?character=${encodeURIComponent(n)}&t=${Date.now()}`);
                             const meta = metaResponse.ok ? await metaResponse.json() : {};
                             if (!isCurrent() || !currentPreview()) return;
                             const count = Number(meta.count || 0);
+                            previewPoseIds = Array.isArray(meta.pose_ids) ? meta.pose_ids : [];
                             state.sprite_preview_count = count;
                             state.sprite_preview_cache_bust = `${n}:${Date.now()}`;
 
-                            if (count > 0) {
-                                const index = restoredPreview && restoredPreviewSource === "pose"
-                                    ? restoredPreviewIndex : 0;
+                            if (count > 0 || restorePose) {
+                                const index = restorePose && restoredPoseId != null
+                                    ? previewPoseIds.indexOf(restoredPoseId) : restorePose ? restoredPreviewIndex : 0;
+                                if (index < 0 || index >= count) {
+                                    missingPosePreview(n);
+                                    return false;
+                                }
                                 showSpritePreview(n, index);
                             } else {
                                 hideSpriteNav();
@@ -4792,6 +4795,10 @@ app.registerExtension({
                             }
                         } catch (previewError) {
                             if (!isCurrent() || !currentPreview()) return;
+                            if (restorePose) {
+                                missingPosePreview(n);
+                                return false;
+                            }
                             console.warn("[VNCCS] Failed to load pose preview metadata. Fallback to cache.", previewError);
                             hideSpriteNav();
                             tryCachePreview(n);

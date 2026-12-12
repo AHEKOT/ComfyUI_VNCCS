@@ -18,7 +18,7 @@ from ..utils import (
     apply_sex, append_age, generate_seed, build_face_details,
     list_costumes, load_costume_info, ensure_safe_name, safe_join_under,
     privileged_route, file_fingerprint, config_path, atomic_output_path, character_storage_lock,
-    list_pose_preview_files,
+    indexed_pose_paths, is_sprite_archive_dir,
 )
 from .emotion_library import load_emotion_library, save_emotion_library
 from .runtime_cleanup import inference_stage
@@ -103,8 +103,8 @@ def make_unique_emotion_safe_name(title, existing_names):
     safe_name = base
     counter = 2
     # Neutral directories contain source poses, never generated emotions.
-    existing = set(existing_names or []) | {"neutral"}
-    while safe_name in existing:
+    existing = {name.casefold() for name in existing_names or ()} | {"neutral"}
+    while safe_name in existing or is_sprite_archive_dir(safe_name):
         suffix = f"-{counter}"
         safe_name = base[:120 - len(suffix)].rstrip("-") + suffix
         counter += 1
@@ -137,6 +137,7 @@ def save_custom_emotion_image(image_data, safe_name):
         path = safe_join_under(user_emotion_images_dir(), f"{ensure_safe_name(safe_name, 'emotion')}.webp")
         with atomic_output_path(path) as temporary:
             img.save(temporary, format="WEBP", quality=92, method=6)
+        return path
 
 
 def _save_custom_emotion(payload):
@@ -150,8 +151,12 @@ def _save_custom_emotion(payload):
     with character_storage_lock(config_path):
         data = load_emotions_data()
         existing_names = {emotion["safe_name"] for entries in data.values() for emotion in entries}
+        # Do not adopt an orphaned image when a previous publication was interrupted.
+        for directory in (user_emotion_images_dir(), emotion_images_dir()):
+            if os.path.isdir(directory):
+                existing_names.update(os.path.splitext(name)[0] for name in os.listdir(directory)
+                                      if name.lower().endswith(".webp"))
         safe_name = make_unique_emotion_safe_name(title, existing_names)
-        save_custom_emotion_image(payload.get("image_data"), safe_name)
         emotion = {"key": title, "description": description, "safe_name": safe_name,
                    "natural_prompt": natural_prompt}
         data.setdefault("Custom", []).append(emotion)
@@ -161,7 +166,13 @@ def _save_custom_emotion(payload):
         except FileNotFoundError:
             users = {}
         users["Custom"] = data["Custom"]
-        save_emotion_library(config_path, users)
+        image_path = save_custom_emotion_image(payload.get("image_data"), safe_name)
+        try:
+            save_emotion_library(config_path, users)
+        except BaseException:
+            if image_path:
+                os.unlink(image_path)
+            raise
     return {**emotion, "category": "Custom"}
 
 
@@ -385,7 +396,7 @@ def load_costume_sprite_images(character, costume, selected_pose_indices=None, *
     selected = set(selected_pose_indices) if selected_pose_indices is not None else None
 
     loaded = []
-    for pose_index, path in enumerate(paths, start=1):
+    for pose_index, path in indexed_pose_paths(paths).items():
         if selected is not None and pose_index not in selected:
             continue
         try:
@@ -401,10 +412,6 @@ def load_costume_sprite_images(character, costume, selected_pose_indices=None, *
 
     log_event("warning", component="EmotionStudio", level="warning", message=f'No sprites found for {character}/{costume}. Generate sprites first.')
     return []
-
-
-def costume_has_source_sprites(character, costume):
-    return bool(list_costume_sprite_paths(character, costume))
 
 
 def costume_face_details(character, costume):
@@ -460,10 +467,15 @@ if server:
             return web.json_response([])
         
         try:
-            costumes = [
-                costume for costume in list_costumes(character)
-                if costume_has_source_sprites(character, costume)
-            ]
+            def read():
+                with character_storage_lock(character_dir(character)):
+                    return {costume: list(indexed_pose_paths(paths))
+                            for costume in list_costumes(character)
+                            if (paths := list_costume_sprite_paths(character, costume))}
+            sources = await asyncio.to_thread(read)
+            costumes = list(sources)
+            if request.rel_url.query.get("poses") == "1":
+                return web.json_response({"costumes": costumes, "poses": sources})
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=400)
         return web.json_response(costumes)
@@ -475,6 +487,11 @@ if server:
 
         try:
             costume = request.rel_url.query.get("costume", "Naked")
+            pose = request.rel_url.query.get("pose")
+            if pose is not None:
+                paths = indexed_pose_paths(list_costume_sprite_paths(character, costume))
+                path = paths.get(int(pose))
+                return web.FileResponse(path) if path else web.Response(status=404)
             sprites = (load_costume_sprite_images(character, costume, first_only=True)
                        or load_costume_sprite_images(character, "Original", first_only=True))
             if not sprites:
@@ -633,23 +650,20 @@ class EmotionGeneratorV2:
                 except (TypeError, ValueError, OverflowError) as error:
                     raise ValueError("Selected pose indices must be positive integers in a list.") from error
                 selected_pose_indices.add(index)
-        base_pose_count = len(list_pose_preview_files(character))
-        if base_pose_count:
-            available_pose_indices = set(range(1, base_pose_count + 1))
-            selected_pose_indices = (
-                available_pose_indices
-                if selected_pose_indices is None
-                else selected_pose_indices & available_pose_indices
-            )
+        sources = {}
+        for costume in selected_costumes:
+            poses = indexed_pose_paths(list_costume_sprite_paths(character, costume))
+            selected = [(index, path) for index, path in poses.items()
+                        if selected_pose_indices is None or index in selected_pose_indices]
+            if selected:
+                sources[costume] = selected
+        if not sources or not selected_emotions:
+            raise ValueError("Select at least one available costume pose and emotion before generating.")
+
         pipe, pipe_seed = build_emotion_pipe(generation_model, generation_settings)
         mode = str(generation_model or "Anima").lower()
         effective_prompt_style = "Anima" if mode == "anima" else "SDXL Style"
         
-        selected_costumes = [
-            costume for costume in selected_costumes
-            if costume_has_source_sprites(character, costume)
-        ]
-
         # --- SETUP ---
         character_path = character_dir(character)
         emotion_data = []
@@ -672,23 +686,8 @@ class EmotionGeneratorV2:
         base_negative_prompt = negative_prompt
 
         # --- GENERATION LOOP ---
-        for costume in selected_costumes:
-            # Check if valid costume dir
-            # Note: selected_costumes comes from frontend which lists them via API
+        for costume, selected_sprite_paths in sources.items():
             costume_details, costume_face, costume_head = costume_face_details(character, costume)
-            
-            sprite_paths = list_costume_sprite_paths(character, costume)
-            if not sprite_paths:
-                log_event("warning", component="EmotionStudio", level="warning", message=f'Failed to load sprites for costume {costume}')
-                continue
-            selected_sprite_paths = [
-                (sprite_index, source_path)
-                for sprite_index, source_path in enumerate(sprite_paths, start=1)
-                if selected_pose_indices is None or sprite_index in selected_pose_indices
-            ]
-            if not selected_sprite_paths:
-                log_event("warning", component="EmotionStudio", level="warning", message=f'No selected source poses remain for costume {costume}')
-                continue
 
             for emotion_key in selected_emotions:
                 
@@ -756,7 +755,7 @@ class EmotionGeneratorV2:
         # Source sprites are loaded lazily by VNCCS_EmotionsGenerator. Returning
         # full-resolution tensors here used to decode every pose before the pose
         # selection was applied and duplicated them once per selected emotion.
-        log_event("tasks_prepared", character=character, costumes=len(selected_costumes),
+        log_event("tasks_prepared", character=character, costumes=len(sources),
                   emotions=len(selected_emotions), tasks=len(emotion_data))
         return [], pipe, emotion_data
 

@@ -2008,15 +2008,17 @@ class VNCCSControlCenterWidget {
 
     _startPolling() {
         if (this.pollingInterval) clearInterval(this.pollingInterval);
+        let failures = 0, retryAfter = 0;
         this.pollingInterval = setInterval(async () => {
-            if (this._removed || this._downloadStatusPolling || document.visibilityState === "hidden") return;
+            if (Date.now() < retryAfter || this._removed || this._downloadStatusPolling || document.visibilityState === "hidden") return;
             this._downloadStatusPolling = true;
             const isCurrent = this._beginDownloadStatusRequest();
             const repoId = this._getRepoId();
             try {
                 const r = await api.fetchApi(`/vnccs/manager/status?repo_id=${encodeURIComponent(repoId)}`);
-                if (!r.ok) return;
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const newStatuses = await r.json();
+                failures = 0;
                 if (!isCurrent() || this._getRepoId() !== repoId) return;
                 for (const key of this._pendingDownloads?.keys() || []) {
                     if (!["queued", "downloading"].includes(newStatuses[key]?.status)) newStatuses[key] = this.dlStatus[key];
@@ -2044,8 +2046,11 @@ class VNCCSControlCenterWidget {
                     const repo = this._getRepoId();
                     if (repo) await this.fetchConfig(repo, true, { preserveCards: true });
                 }
-            } catch { /* ignore */ }
-            finally { this._downloadStatusPolling = false; }
+            } catch (error) {
+                if (!isCurrent()) return;
+                if (!failures) console.warn("[VNCCS] Download status unavailable. Showing last known state.", error);
+                retryAfter = Date.now() + Math.min(30000, 2000 * 2 ** failures++);
+            } finally { this._downloadStatusPolling = false; }
         }, 2000);
     }
 
@@ -2057,7 +2062,7 @@ class VNCCSControlCenterWidget {
         c.className = "vnccs-cc-root vnccs-common-ui-host";
         this.container = c;
         enableMiddleMouseCanvasPan(c);
-        attachHelpTooltips(c);
+        attachHelpTooltips(c, { owner: this.node });
 
         this.node.addDOMWidget("cc_widget", "cc_panel", c, {
             getValue: () => "{}", setValue: () => {}, serialize: false,

@@ -1659,18 +1659,14 @@ def _download_with_locked_progress(model_key, repo_id, filename, revision, statu
         return DownloadProgress(**options)
 
     try:
-        # Older Xet callbacks count buffered reconstruction, leaving the UI
-        # unchanged during network transfer. Keep Hub's cache, resume and
-        # validation, but use its HTTP stream in this worker only. Other Hub
-        # users retain their transport and chunk size, even on other threads.
-        file_download.constants = download_constants
-        if original_xet_available is not None:
-            file_download.is_xet_available = xet_available
         if supports_progress:
             return hf_hub_download(
                 repo_id=repo_id, filename=filename, revision=revision,
                 token=False, tqdm_class=DownloadProgress,
             )
+        file_download.constants = download_constants
+        if original_xet_available is not None:
+            file_download.is_xet_available = xet_available
         # Hub 0.x has no per-call progress parameter. Scope its adapter to this
         # worker call; bars constructed by other threads never publish here.
         file_download.tqdm = DownloadProgress
@@ -1910,12 +1906,10 @@ def _preview_state_key(repo_id, node_state):
 
 class VNCCS_ControlCenter:
     @classmethod
-    def IS_CHANGED(cls, repo_id, **kwargs):
-        config = _apply_active_installed_paths(_get_cc_config(repo_id))
-        files = [_model_file_signature(_find_model_on_disk(entry.get("local_path", ""))[0])
-                 for category in ("models", "clip", "vae", "lora")
-                 for entry in config.get(category, [])]
-        return json.dumps([config, files], sort_keys=True)
+    def IS_CHANGED(cls, repo_id, node_state="{}", **kwargs):
+        selection = _control_center_selection(repo_id, node_state)
+        return json.dumps([selection["cache_key"], selection["params"],
+                           selection["state"].get("qi2_cache")], sort_keys=True)
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1963,15 +1957,7 @@ class VNCCS_ControlCenter:
         return (pipe,)
 
 
-@inference_stage()
-def _build_control_center_pipe(
-    repo_id,
-    node_state,
-    custom_model=None,
-    custom_clip=None,
-    custom_vae=None,
-    custom_audio_vae=None,
-):
+def _control_center_selection(repo_id, node_state):
     try:
         state = _parse_control_center_state(node_state)
     except (TypeError, ValueError) as exc:
@@ -2034,16 +2020,12 @@ def _build_control_center_pipe(
         raise RuntimeError(f"[VNCCS Control Center] {NUNCHAKU_DISABLED_MESSAGE}")
 
     model_kind = _entry_kind(model_entry) or _normalize_model_kind(active_kind)
-    if model_kind == "minimaxh3":
-        require_h3_still_support()
     if model_kind == "qie2511":
         raise RuntimeError("[VNCCS Control Center] QIE2511 is no longer supported. Select a QI2 model.")
     selected_audio_vae_name = ""
     if selected_type in {"custom", "checkpoint"}:
         all_clip_names = []
         first_vae_name = ""
-        if selected_type == "custom" and model_kind == "minimaxh3" and custom_audio_vae is None:
-            raise RuntimeError("[VNCCS Control Center] Custom MiniMax H3 audio VAE input is not connected.")
     else:
         compatible_clips = _filter_entries_by_kind(config.get("clip", []), model_kind)
         compatible_vaes = _filter_entries_by_kind(config.get("vae", []), model_kind)
@@ -2060,6 +2042,48 @@ def _build_control_center_pipe(
             selected_audio_vae_name = audio_vaes[0]["name"]
         else:
             first_vae_name = compatible_vaes[0]["name"] if compatible_vaes else ""
+    active = {item.get("name") for item in loras if item.get("auto_apply")}
+    adapters = []
+    for entry in config.get("lora", []):
+        if _entry_kind(entry) != "custom" and not _lora_matches_model_kind(entry, model_entry):
+            continue
+        identity = "".join(c for c in (entry.get("name", "") + basename_agnostic(entry.get("local_path", ""))).lower() if c.isalnum())
+        if entry.get("name") in active or "posestudio" in identity or "clothescore" in identity:
+            adapters.append(entry)
+    adapter_names = {entry.get("name") for entry in adapters}
+    clips = [entry for entry in config.get("clip", []) if entry.get("name") in all_clip_names]
+    vaes = [entry for entry in config.get("vae", []) if entry.get("name") in {first_vae_name, selected_audio_vae_name}]
+    cache_key = {
+        "model": model_entry, "clips": clips, "vaes": vaes, "type_settings": type_settings,
+        "lora_entries": adapters, "lora_states": [item for item in loras if item.get("name") in adapter_names],
+        "files": [_model_file_signature(_find_model_on_disk(entry.get("local_path", ""))[0])
+                  for entry in (model_entry, *clips, *vaes, *adapters) if entry],
+    }
+    return {"state": state, "config": config, "params": model_params, "kind": model_kind,
+            "type": selected_type, "clip_names": all_clip_names, "vae_name": first_vae_name,
+            "audio_name": selected_audio_vae_name, "loras": loras, "cache_key": cache_key}
+
+
+@inference_stage()
+def _build_control_center_pipe(
+    repo_id,
+    node_state,
+    custom_model=None,
+    custom_clip=None,
+    custom_vae=None,
+    custom_audio_vae=None,
+):
+    selection = _control_center_selection(repo_id, node_state)
+    state, config = selection["state"], selection["config"]
+    model_params, model_kind, selected_type = selection["params"], selection["kind"], selection["type"]
+    cache_key = selection["cache_key"]
+    model_entry, type_settings = cache_key["model"], cache_key["type_settings"]
+    all_clip_names, first_vae_name = selection["clip_names"], selection["vae_name"]
+    selected_audio_vae_name, loras = selection["audio_name"], selection["loras"]
+    if model_kind == "minimaxh3":
+        require_h3_still_support()
+        if selected_type == "custom" and custom_audio_vae is None:
+            raise RuntimeError("[VNCCS Control Center] Custom MiniMax H3 audio VAE input is not connected.")
     model, clip, vae = _load_model_block(
         model_entry,
         selected_type,
@@ -2102,20 +2126,7 @@ def _build_control_center_pipe(
     pipe.model_kind = model_kind
     # Persist only catalog-backed identities. Custom input objects may change
     # without changing their catalog context, so their previews must be regenerated.
-    pipe.model_cache_key = None if selected_type == "custom" else {
-        "model": model_entry,
-        "clips": [entry for entry in config.get("clip", []) if entry.get("name") in all_clip_names],
-        "vaes": [entry for entry in config.get("vae", []) if entry.get("name") in {first_vae_name, selected_audio_vae_name}],
-        "type_settings": type_settings,
-        "lora_entries": pipe.lora_entries,
-        "lora_states": pipe.lora_states,
-    }
-    if pipe.model_cache_key is not None:
-        pipe.model_cache_key["files"] = [
-            _model_file_signature(_find_model_on_disk(entry.get("local_path", ""))[0])
-            for entry in [model_entry, *pipe.model_cache_key["clips"],
-                          *pipe.model_cache_key["vaes"], *pipe.lora_entries]
-        ]
+    pipe.model_cache_key = None if selected_type == "custom" else cache_key
     cache_settings = state.get("qi2_cache", {})
     if not isinstance(cache_settings, dict):
         cache_settings = {}

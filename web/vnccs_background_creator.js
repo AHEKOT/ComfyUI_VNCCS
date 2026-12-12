@@ -3,7 +3,7 @@ import { app } from "../../scripts/app.js";
 import { vnccsApi, watchConnection } from "./vnccs_transport.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { presetSelection } from "./character_presets.mjs?v=legacy-tags-1";
-import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, SAKURA_CREATOR_CONTROL_CSS, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP, createTraitInput, injectStyles, showModal, registerCleanup, createRequestGuard, generateRandomSeed, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, animateWizardRows, createControlCenterClient, installResolvedSeedTransport } from "./vnccs_common.js";
+import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, SAKURA_CREATOR_CONTROL_CSS, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP, createTraitInput, injectStyles, showModal, registerCleanup, createRequestGuard, generateRandomSeed, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, animateWizardRows, createControlCenterClient, installResolvedSeedTransport } from "./vnccs_common.js";
 
 const BACKGROUND_MANNEQUIN_INTERIOR_URL = new URL("./assets/VNCCS_Background_Mannequin_Interior.png", import.meta.url).href;
 const BACKGROUND_MANNEQUIN_EXTERIOR_URL = new URL("./assets/VNCCS_Background_Mannequin_Exterior.png", import.meta.url).href;
@@ -294,7 +294,7 @@ export class BackgroundCreatorWidget {
         this.on(this.api, "executing", event => {
             const id = event.detail?.node ?? event.detail;
             if (String(id) !== String(this.node.id) || this.restoring || this.busy) return;
-            this.workflowRun = { epoch: this.epoch, backgroundId: this.state.background_id };
+            this.workflowRun = { epoch: this.epoch, backgroundId: this.state.background_id, promptId: event.detail?.prompt_id };
             clearTimeout(this.saveTimer); this.busy = true; this.activeAction = "background";
             const source = this.document?.images.find(image => image.image_id === this.state.selected_image_id);
             if (source?.settings?.source !== "upload") this.startPreviewGeneration();
@@ -313,8 +313,13 @@ export class BackgroundCreatorWidget {
             if (!detail || !this.document || this.disposed || this.restoring || detail.background_id !== this.state?.background_id || detail.source_image_id !== this.state.selected_image_id) return;
             this.refreshGeneratedSet(detail).catch(error => { if (!this.disposed && epoch === this.epoch) this.message("Could not refresh variant previews: " + error.message, true); });
         });
-        this.on(this.api, "execution_interrupted", () => {
-            if (this.jobId) {
+        this.on(this.api, "execution_interrupted", event => {
+            const detail = event.detail || {};
+            const nodeId = detail.node_id ?? detail.node;
+            if (nodeId != null && String(nodeId) !== String(this.node.id)) return;
+            if (detail.job_id && detail.job_id !== this.jobId) return;
+            if (detail.prompt_id && detail.prompt_id !== this.workflowRun?.promptId && (this.workflowRun?.promptId || nodeId == null)) return;
+            if (this.jobId && !detail.prompt_id && (detail.job_id === this.jobId || nodeId != null)) {
                 const epoch = this.epoch;
                 this.json(`/jobs/${this.jobId}/cancel`, {}).catch(error => { if (!this.disposed && epoch === this.epoch) this.message(error.message, true); });
             }
@@ -392,7 +397,7 @@ export class BackgroundCreatorWidget {
         return current();
     }
     async request(path, options = {}) {
-        const response = await this.api.fetchApi(path.startsWith("/vnccs/") ? path : BASE + path, { ...options, signal: this.events.signal });
+        const response = await this.api.fetchApi(path.startsWith("/vnccs/") ? path : BASE + path, { signal: this.events.signal, ...options });
         const result = await response.json();
         if (!response.ok) {
             const error = new Error(result.error || `Request failed: HTTP ${response.status}`);
@@ -458,7 +463,7 @@ export class BackgroundCreatorWidget {
 
     invalidateRestore() { ++this.epoch; this.wizardDialog?.overlay.remove(); this.stopPreviewGeneration(); this.restoring = true; this.busy = false; this.activeAction = ""; this.workflowRun = null; this.unsaved = false; this.jobId = ""; clearTimeout(this.saveTimer); delete this.container.querySelector("[data-variation-cards]").dataset.cards; this.updateControls(); }
     restore() {
-        const epoch = ++this.epoch; this.restoring = true; this.restoreFailed = false;
+        const epoch = ++this.epoch; this.restoring = true; this.restoreFailed = false; this.missingBackground = false;
         this.operations = this.operations.catch(() => {}).then(async () => {
             if (this.disposed || epoch !== this.epoch) return;
             try {
@@ -490,17 +495,12 @@ export class BackgroundCreatorWidget {
                     } else {
                         this.document = null;
                         this.catalog = this.catalog.filter(item => item.background_id !== savedId);
-                        const first = this.catalog[0];
-                        if (first) await this.acceptDocument(first, true, epoch);
-                        else {
-                            Object.assign(state, { background_id: "", background_name: "", selected_image_id: "" });
-                            delete state.revision;
-                        }
+                        this.missingBackground = true;
                     }
                 }
                 if (epoch !== this.epoch || this.disposed) return;
                 this.restoring = false; this.render();
-                const libraryErrors = [...(catalog.errors || []).map(item => `${item.name}: ${item.error}`),
+                const libraryErrors = [this.missingBackground ? "Saved background unavailable. Your draft is preserved. Select an available background to continue." : "", ...(catalog.errors || []).map(item => `${item.name}: ${item.error}`),
                     config.styles_error ? "Style library unavailable: " + config.styles_error + ". Saved style text is retained." : ""].filter(Boolean).join("\n");
                 this.message(libraryErrors || (this.document?._recovery ? "Recovered backup is read-only. The damaged original is preserved." : "Create or upload a background. Generation runs inside this workspace."), Boolean(libraryErrors || this.document?._recovery));
                 this.sync();
@@ -730,7 +730,10 @@ export class BackgroundCreatorWidget {
             this.state.revision = document.revision;
             delete this.container.querySelector("[data-variation-cards]").dataset.cards;
         }
-        if (this.state.background_id === document.background_id) this.state.background_name = document.name;
+        if (this.state.background_id === document.background_id) {
+            this.state.background_name = document.name;
+            this.missingBackground = false;
+        }
         if (epoch !== this.epoch || this.disposed) return;
         this.render(); this.sync(); this.updateControls();
     }
@@ -943,14 +946,23 @@ export class BackgroundCreatorWidget {
     }
     persist() {
         clearTimeout(this.saveTimer);
+        const state = this.state, id = this.document?.background_id, epoch = this.epoch;
+        if (!this.unsaved || !id || this.restoring || state.background_id !== id) return this.saveSerial;
+        const editor = clone(state.editor), selectedImage = state.selected_image_id;
         const operation = this.saveSerial.catch(() => {}).then(async () => {
-            if (!this.unsaved || !this.document || this.disposed || this.restoring) return;
-            const id = this.document.background_id, epoch = this.epoch, editor = clone(this.state.editor), selectedImage = this.state.selected_image_id;
-            const saved = await this.json(`/backgrounds/${id}`, { editor, selected_image_id: selectedImage, revision: this.state.revision }, "PATCH");
+            if (!this.unsaved && state === this.state) return;
+            // A queued save belongs to the captured draft even after its DOM has been disposed.
+            const saved = await this.request(`/backgrounds/${id}`, {
+                method: "PATCH", signal: undefined, headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ editor, selected_image_id: selectedImage, revision: state.revision }),
+            });
+            if (id !== state.background_id) return;
+            state.revision = saved.revision;
+            if (state !== this.state) return;
+            this.unsaved = JSON.stringify(editor) !== JSON.stringify(state.editor) || selectedImage !== state.selected_image_id;
             if (this.disposed || epoch !== this.epoch || this.document?.background_id !== id) return;
             this.document = saved;
-            this.state.revision = saved.revision; this.sync();
-            this.unsaved = JSON.stringify(editor) !== JSON.stringify(this.state.editor) || selectedImage !== this.state.selected_image_id;
+            this.sync();
             if (this.unsaved) this.markEdited();
         });
         this.saveSerial = operation; return operation;
@@ -1072,7 +1084,7 @@ export class BackgroundCreatorWidget {
             if (!current()) return false;
             button.textContent = "DELETING...";
             try {
-                await this.json(`/backgrounds/${id}`, {}, "DELETE");
+                const result = await this.json(`/backgrounds/${id}`, {}, "DELETE");
                 if (!current()) return false;
                 this.catalog = this.catalog.filter(item => item.background_id !== id); this.document = null; this.unsaved = false;
                 const next = this.catalog[0];
@@ -1082,6 +1094,7 @@ export class BackgroundCreatorWidget {
                     Object.assign(this.state, { background_id: "", background_name: "", selected_image_id: "", editor }); delete this.state.revision;
                     this.render(); this.sync(); this.updateControls();
                 }
+                if (result?.warning) this.message(result.warning, true);
                 return false;
             } catch (error) { button.textContent = "CONFIRM DELETE"; throw error; }
         } }]);
@@ -1504,6 +1517,9 @@ export class BackgroundCreatorWidget {
     dispose() {
         if (this.disposed) return;
         this.sync(); this.stopPreviewGeneration();
+        if (this.unsaved && !this.workflowRun) {
+            this.persist().catch(error => console.warn("[VNCCS] Background draft could not be saved", error.message));
+        }
         this.disposed = true; ++this.epoch; this.events.abort(); clearTimeout(this.saveTimer); clearTimeout(this.pollTimer); this.pollResolve?.();
         this.cc.stopPolling();
         for (const finish of [...this.dialogs]) finish(null);
@@ -1543,18 +1559,7 @@ app.registerExtension({
     name: "VNCCS.BackgroundCreator",
     setup() {
         installResolvedSeedTransport(app, ["VNCCS_BackgroundCreator"], "background_data");
-        if (app._vnccsBackgroundQueuePatched || typeof app.queuePrompt !== "function") return;
-        app._vnccsBackgroundQueuePatched = true;
-        const queuePrompt = app.queuePrompt;
-        app.queuePrompt = function (...args) {
-            for (const node of app.graph?._nodes || []) {
-                if (node.type !== "VNCCS_BackgroundCreator" || [2, 4].includes(node.mode)) continue;
-                const widget = node.backgroundCreator;
-                if (widget?.restoring || widget?.busy) throw new Error("Wait for Background Creator to finish its current operation.");
-                widget?.randomizeSeedIfNeeded();
-            }
-            return queuePrompt.apply(this, args);
-        };
+        installQueuePreparation(app);
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== "VNCCS_BackgroundCreator") return;
@@ -1577,6 +1582,7 @@ app.registerExtension({
                 state.beforeQueued = (...args) => {
                     beforeQueued?.apply(state, args);
                     if (this.backgroundCreator.restoring) throw new Error("Background Creator is still restoring its scene.");
+                    if (this.backgroundCreator.missingBackground) throw new Error("Select an available background before running.");
                     if (this.backgroundCreator.busy) throw new Error("Wait for Background Creator to finish its current operation.");
                     this.backgroundCreator.sync();
                 };

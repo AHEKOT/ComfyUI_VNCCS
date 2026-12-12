@@ -385,13 +385,11 @@ try {
     equalGeometry(await geometry(), automaticGeometry); await capture('automatic-library-after');
     samples.push({ name: 'automatic-library-without-refresh-button', before: automaticGeometry, after: await geometry() });
     await page.unroute(automaticRoute);
-    const modelDocument = structuredClone(document), modelDocumentRoute = `**/backgrounds/${backgroundId}`;
-    await page.route(modelDocumentRoute, async route => {
-        if (route.request().method() === 'PATCH') {
-            const values = route.request().postDataJSON();
-            Object.assign(modelDocument, { cg_settings: values.cg_settings, model_settings: values.model_settings, revision: modelDocument.revision + 1 });
-        }
-        await route.fulfill({ json: modelDocument });
+    const modelDocumentRoute = `**/backgrounds/${backgroundId}`;
+    await page.route(modelDocumentRoute, route => route.fulfill({ json: document }));
+    const draftGeneration = () => page.evaluate(() => {
+        const key = Object.keys(localStorage).find(key => key.endsWith(widget.draftKey()));
+        return JSON.parse(localStorage.getItem(key)).settings.generation;
     });
     const picker = page.locator('[data-qi2] .vnccs-common-creator-model-picker');
     const selectModel = async name => {
@@ -406,17 +404,15 @@ try {
         await reloadWorkflow();
         assert.equal(await page.evaluate(() => widget.state.settings.generation.diffusion_model_name), filename);
         assert.match(await picker.locator('.is-picker-head').textContent(), new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-        assert.equal(await page.evaluate(() => widget.unsaved), true, 'A restored model choice still needs its library acknowledgement');
-        await page.evaluate(() => widget.persist());
+        assert.equal((await draftGeneration()).diffusion_model_name, filename, 'Browser recovery retains the selected model');
         await reloadWorkflow(stale);
         assert.equal(await page.evaluate(() => widget.state.settings.generation.diffusion_model_name), filename);
         await switchBackground(nextBackgroundId); await backgroundSettled();
-        assert.equal(modelDocument.cg_settings.generation.diffusion_model_name, filename);
+        assert.equal(JSON.parse((await workflow()).raw).settings.generation.diffusion_model_name, filename);
         await switchBackground(backgroundId); await backgroundSettled();
         assert.equal(await page.evaluate(() => widget.state.settings.generation.diffusion_model_name), filename, 'Leaving and reopening the background retains its active model');
     }
-    await page.evaluate(() => widget.persist());
-    assert.equal(modelDocument.cg_settings.generation.diffusion_model_name, localModel, 'Disk acknowledgement retains the active local filename');
+    assert.equal((await draftGeneration()).diffusion_model_name, localModel, 'Local model remains selected in the recovery draft');
     const modelGeometry = await geometry(); await capture('model-selection-before');
     const selectedWorkflow = await workflow(), missingModel = 'Unavailable models/saved_custom.safetensors';
     const missingState = JSON.parse(selectedWorkflow.raw); missingState.settings.generation.diffusion_model_name = missingModel;
@@ -456,14 +452,13 @@ try {
     const authoredModel = JSON.parse((await workflow()).raw).settings.generation;
     await reloadWorkflow();
     assert.deepEqual(await page.evaluate(() => widget.state.settings.generation), authoredModel, 'Model and all authored sampling settings reload together');
-    await page.evaluate(() => widget.persist());
-    assert.deepEqual(modelDocument.cg_settings.generation, authoredModel);
+    assert.deepEqual(await draftGeneration(), authoredModel);
     const legacyModelState = JSON.parse((await workflow()).raw);
     delete legacyModelState.settings.generation.diffusion_model_name;
     legacyModelState.settings.generation.steps = 23;
     for (let index = 0; index < 2; index++) {
         await page.evaluate(raw => setup(undefined, 1, raw), JSON.stringify(legacyModelState));
-        assert.equal(await page.evaluate(() => widget.state.settings.generation.diffusion_model_name), turboModel, 'A legacy workflow inherits the saved background model');
+        assert.equal(await page.evaluate(() => widget.state.settings.generation.diffusion_model_name), settingsDefaults().generation.diffusion_model_name, 'A legacy draft uses the default model when no selection is saved');
         assert.equal(await page.evaluate(() => widget.state.settings.generation.steps), 23, 'Explicit legacy sampling edits take priority over library defaults');
     }
     const submissions = [], jobId = '9'.repeat(32), modelJobs = `**/backgrounds/${backgroundId}/jobs`, modelStatus = `**/jobs/${jobId}`;
@@ -471,7 +466,7 @@ try {
         submissions.push(JSON.parse(/name="data"\r\n\r\n([^\r]+)/.exec(route.request().postData())[1]));
         await route.fulfill({ json: { job_id: jobId } });
     });
-    await page.route(modelStatus, route => route.fulfill({ json: { status: 'completed', result: { document: modelDocument } } }));
+    await page.route(modelStatus, route => route.fulfill({ json: { status: 'completed', result: { document } } }));
     const submittedGeneration = await page.evaluate(() => structuredClone(widget.state.settings.generation));
     await page.locator('[data-save-view]').click();
     await page.locator('[role="dialog"] input[name="name"]').fill('Selected model contract');
@@ -565,54 +560,50 @@ try {
     await page.locator("[data-close-preview]").click();
 
     const backgroundBefore = await geometry(); await capture("background-before");
-    await page.evaluate(() => { window.fixtureModelGate = new Promise(resolve => { window.releaseFixtureModel = resolve; }); });
-    let releaseAssets, assetsRequested;
-    const assetGate = new Promise(done => { releaseAssets = done; }), assetRequest = new Promise(done => { assetsRequested = done; });
-    const heldAsset = `**/backgrounds/${nextBackgroundId}/sets/${setId}/3*`;
-    await page.route(heldAsset, async route => { assetsRequested(); await assetGate; await route.continue(); });
-    nextDocument.generated_sets[0].images[3].url += '&delayed-assets=1';
-    await switchBackground(nextBackgroundId);
-    await page.waitForFunction(id => window.loadingFixtureModel === id, nextBackgroundId);
-    assert.equal(await page.locator("[data-background-snapshot]").count(), 1);
-    assert.equal(await page.evaluate(() => widget.busy), true);
-    assert.equal(await page.locator("[data-background-snapshot] canvas").evaluate(canvas => canvas.getContext('2d').getImageData(800, 450, 1, 1).data[3]), 255, "The old model frame covers the cleared loading canvas");
-    equalGeometry(await geometry(), backgroundBefore); await capture("background-model-loading");
-    await page.evaluate(() => { window.releaseFixtureModel(); window.fixtureModelGate = undefined; }); await assetRequest;
-    assert.equal(await page.locator("[data-background-snapshot]").isVisible(), true);
-    assert.equal(await page.evaluate(() => widget.busy), true);
-    equalGeometry(await geometry(), backgroundBefore); await capture("background-assets-loading");
-    releaseAssets();
-    await page.waitForFunction(() => [...(widget.customSelects._motionAnimations || [])].some(animation => animation.effect.target.hasAttribute('data-background-snapshot')));
-    const backgroundFade = await page.evaluate(() => {
-        const animation = [...widget.customSelects._motionAnimations].find(animation => animation.effect.target.hasAttribute('data-background-snapshot'));
-        animation.pause(); animation.currentTime = 120;
-        return { frames: animation.effect.getKeyframes(), duration: animation.effect.getTiming().duration };
+    await page.evaluate(() => {
+        window.loadingFixtureModel = null;
+        window.fixtureModelGate = new Promise(resolve => { window.releaseFixtureModel = resolve; });
     });
-    assert.equal(backgroundFade.duration, 240); assert.equal(backgroundFade.frames[0].opacity, '1'); assert.equal(backgroundFade.frames.at(-1).opacity, '0');
-    assert.ok(backgroundFade.frames.every(frame => !('transform' in frame)));
-    const loadedAssets = await page.evaluate(() => [...widget.container.querySelectorAll('img')].filter(image => image.src).every(image => image.complete && image.naturalWidth > 0));
-    assert.equal(loadedAssets, true, "Every new preview, variant and gallery image is ready before reveal");
-    equalGeometry(await geometry(), backgroundBefore); await capture("background-crossfade");
-    await page.evaluate(() => [...widget.customSelects._motionAnimations].forEach(animation => animation.finish())); await backgroundSettled();
-    assert.equal(await page.locator("[data-background-snapshot]").count(), 0); assert.equal(await page.evaluate(() => widget.busy), false);
+    const source = page.locator("[data-model-source]");
+    const heldAsset = "**" + new URL(nextDocument.images[0].url, origin).pathname + "*";
+    const holdSource = async label => {
+        let release;
+        const gate = new Promise(done => { release = done; });
+        await page.route(heldAsset, async route => { await gate; await route.continue(); });
+        nextDocument.images[0].url += "&" + label + "=1";
+        const requested = page.waitForRequest(heldAsset);
+        await switchBackground(nextBackgroundId);
+        await requested;
+        return release;
+    };
+    const releaseAssets = await holdSource("delayed-assets");
+    assert.equal(await page.evaluate(() => widget.backgroundTransition && widget.busy), true);
+    assert.equal(await source.isVisible(), true);
+    assert.ok((await source.getAttribute("src")).includes(backgroundId), "The previous source stays visible until its replacement decodes");
+    equalGeometry(await geometry(), backgroundBefore); await capture("background-assets-loading");
+    releaseAssets(); await backgroundSettled();
+    await page.waitForFunction(id => window.loadingFixtureModel === id, nextBackgroundId);
+    assert.equal(await page.evaluate(() => widget.loadingModel && !widget.canEditCamera()), true);
+    assert.equal(await page.locator("[data-save-view]").isDisabled(), true);
+    assert.equal(await source.evaluate(image => image.complete && image.naturalWidth > 0), true);
+    assert.ok((await source.getAttribute("src")).includes(nextBackgroundId));
+    equalGeometry(await geometry(), backgroundBefore); await capture("background-model-loading");
+    await page.evaluate(() => { window.releaseFixtureModel(); window.fixtureModelGate = undefined; });
+    await page.waitForFunction(() => !widget.loadingModel && !widget.busy);
     assert.equal(await page.evaluate(() => widget.state.background_id), nextBackgroundId);
     equalGeometry(await geometry(), backgroundBefore); await capture("background-after");
-    samples.push({ backgroundBefore, backgroundAfter: await geometry(), backgroundFade }); await page.unroute(heldAsset);
+    samples.push({ backgroundBefore, backgroundAfter: await geometry() }); await page.unroute(heldAsset);
 
     await page.emulateMedia({ reducedMotion: "reduce" }); await switchBackground(backgroundId); await backgroundSettled();
-    const failedAsset = `**/backgrounds/${nextBackgroundId}/sets/${setId}/2*`;
-    nextDocument.generated_sets[0].images[2].url += '&failed-assets=1';
-    await page.route(failedAsset, route => route.abort()); await switchBackground(nextBackgroundId); await backgroundSettled();
+    nextDocument.images[0].url += '&failed-assets=1';
+    await page.route(heldAsset, route => route.abort()); await switchBackground(nextBackgroundId); await backgroundSettled();
     assert.equal(await page.evaluate(() => widget.state.background_id), backgroundId);
-    assert.equal(await page.locator("[data-background-snapshot]").count(), 0); assert.equal(await page.evaluate(() => widget.busy), false);
-    assert.match(await page.locator(".bg-hint").textContent(), /Background assets could not be loaded/);
-    equalGeometry(await geometry(), backgroundBefore); await capture("background-error"); await page.unroute(failedAsset);
+    assert.ok((await source.getAttribute("src")).includes(backgroundId));
+    assert.equal(await page.evaluate(() => widget.busy), false);
+    assert.match(await page.locator(".bg-hint").textContent(), /background image could not be loaded/i);
+    equalGeometry(await geometry(), backgroundBefore); await capture("background-error"); await page.unroute(heldAsset);
 
-    let releaseObsolete, obsoleteRequested;
-    const obsoleteGate = new Promise(done => { releaseObsolete = done; }), obsoleteRequest = new Promise(done => { obsoleteRequested = done; });
-    await page.route(heldAsset, async route => { obsoleteRequested(); await obsoleteGate; await route.continue(); });
-    nextDocument.generated_sets[0].images[3].url += '&obsolete-assets=1';
-    await switchBackground(nextBackgroundId); await obsoleteRequest;
+    const releaseObsolete = await holdSource("obsolete-assets");
     await ready(); releaseObsolete(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator("[data-background-snapshot]").count(), 0);
     assert.equal(await page.evaluate(() => widget.state.background_id), backgroundId);
@@ -626,17 +617,14 @@ try {
         group.images.push({ ...group.images[1], url: `${base}/backgrounds/${backgroundId}/sets/${setId}/${index}?v=1` });
     }
     const documentRoute = `**/backgrounds/${backgroundId}`;
-    await page.route(documentRoute, async route => {
-        if (route.request().method() === 'PATCH') {
-            const values = route.request().postDataJSON(); longDocument.cg_settings = values.cg_settings; longDocument.model_settings = values.model_settings;
-        }
-        await route.fulfill({ json: longDocument });
-    });
+    await page.route(documentRoute, route => route.fulfill({ json: longDocument }));
     await ready();
+    await openImageSettings();
     await page.locator('[data-qi2-setting="generation.steps"]').fill('31');
     await page.locator('[data-qi2-setting="generation.cfg"]').fill('2.5');
+    await settingsToggle.click();
     await page.locator('[data-model-settings]').click();
-    await page.locator('[role="dialog"] input[name="steps"]').fill('33');
+    await page.locator('[role="dialog"] input[name$="_resolution_mp"]').fill('1.25');
     await page.locator('[role="dialog"] button').filter({ hasText: 'Save' }).click();
     await page.locator('[data-cg-id]').first().click();
     await page.waitForFunction(() => document.querySelector('[data-large-preview]')?.naturalWidth > 0 && !widget.busy);
@@ -646,7 +634,10 @@ try {
     await page.evaluate(() => { widget.container.querySelector('[data-source-choices]').scrollLeft = 1000; widget.container.querySelector('[data-cgs]').scrollTop = 700; }); await settle();
     const previewGeometry = await geometry(), previewTransform = await page.locator('[data-large-preview]').evaluate(image => image.style.transform);
     const beforeReload = await workflow();
-    assert.ok(JSON.parse(beforeReload.raw).scroll.sources > 0); assert.ok(JSON.parse(beforeReload.raw).scroll.cgs > 0);
+    const snapshot = JSON.parse(beforeReload.raw);
+    assert.equal(snapshot.settings.generation.steps, 31);
+    assert.equal(snapshot.model_settings[snapshot.model_settings.provider + "_resolution_mp"], 1.25);
+    assert.ok(snapshot.scroll.sources > 0); assert.ok(JSON.parse(beforeReload.raw).scroll.cgs > 0);
     assert.ok(JSON.parse(beforeReload.raw).preview.zoom > 1); await capture('reload-preview-before');
     await reloadWorkflow(); await page.waitForFunction(() => document.querySelector('[data-large-preview]')?.naturalWidth > 0); await settle();
     equalGeometry(await geometry(), previewGeometry);
@@ -677,7 +668,7 @@ try {
         let terminal = false, submissions = 0, lookups = 0, releaseAcknowledgement;
         const acknowledgement = new Promise(done => { releaseAcknowledgement = done; });
         const completed = structuredClone(document);
-        if (action === 'model') completed.models.push({ ...completed.models[0], model_id: finishedModelId });
+        if (action === 'model') completed.models[0].model_id = finishedModelId;
         else completed.cgs.push({ ...completed.cgs[0], cg_id: '8'.repeat(32), name: 'Reloaded generation' });
         const postRoute = `**/backgrounds/${backgroundId}/jobs`, lookupRoute = `**/backgrounds/${backgroundId}/jobs/*`, statusRoute = `**/jobs/${jobId}`;
         const modelRoute = `**/backgrounds/${backgroundId}/models/${finishedModelId}`;
@@ -689,8 +680,10 @@ try {
         });
         await page.route(lookupRoute, route => { lookups++; return route.fulfill({ json: { job_id: jobId } }); });
         await page.route(statusRoute, route => route.fulfill({ json: terminal ? { status: 'completed', result: { document: completed } } : { status: 'running' } }));
-        if (action === 'model') await page.locator('[data-action="model"]').click();
-        else {
+        if (action === 'model') {
+            await page.locator('[data-action="model"]').click();
+            await page.getByRole('button', { name: 'Replace model', exact: true }).click();
+        } else {
             await page.locator('[data-save-view]').click(); await page.locator('[role="dialog"] input').fill('Reloaded generation');
             await page.locator('[role="dialog"]').getByRole('button', { name: 'Generate', exact: true }).click();
         }
