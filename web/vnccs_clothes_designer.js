@@ -262,7 +262,8 @@ ${SAKURA_THEME_CSS}
 .vnccs-clothes-setup-grid {
     --setup-control-height: 58px;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     gap: 8px;
     margin-bottom: 8px;
     flex-shrink: 0;
@@ -1629,7 +1630,9 @@ app.registerExtension({
                 const renderClothesCoreLoraCard = (entryOrPath = null) => {
                     const card = els.clothesCoreLoraCard;
                     if (!card) return;
-                    const skipped = getConnectedModelKind().toLowerCase() === "ideogram4.6";
+                    const isIdeogram = getConnectedModelKind().toLowerCase() === "ideogram4.6";
+                    card.parentElement.style.display = isIdeogram ? "none" : "";
+                    if (isIdeogram) return;
                     let rel = normalizeLoraPath(entryOrPath) || state.gen_settings.lora_name || "";
                     let entry = entryOrPath && typeof entryOrPath === "object"
                         ? entryOrPath
@@ -1639,7 +1642,7 @@ app.registerExtension({
                     if (entry) rel = normalizeLoraPath(entry);
                     const name = entry?.name || (rel ? rel.split(/[\\/]/).pop().replace(/\.safetensors$/i, "") : "VNCCS Clothes Core");
                     const hasLora = !!rel && rel !== "none";
-                    card.classList.toggle("is-missing", !skipped && !hasLora);
+                    card.classList.toggle("is-missing", !hasLora);
                     card.innerHTML = "";
                     const top = document.createElement("div");
                     top.className = "vnccs-clothes-lora-card-top";
@@ -1647,15 +1650,15 @@ app.registerExtension({
                     badge.className = "vnccs-clothes-lora-card-badge";
                     const nameEl = document.createElement("div");
                     nameEl.className = "vnccs-clothes-lora-card-name";
-                    nameEl.innerText = skipped ? "Ideogram 4.6" : name;
+                    nameEl.innerText = name;
                     const status = document.createElement("div");
                     status.className = "vnccs-clothes-lora-card-status";
-                    status.innerText = skipped ? "Skipped" : hasLora ? "Core" : "Missing";
+                    status.innerText = hasLora ? "Core" : "Missing";
                     top.append(badge, nameEl, status);
                     card.appendChild(top);
                     const desc = document.createElement("div");
                     desc.className = "vnccs-clothes-lora-card-desc";
-                    desc.innerText = skipped ? "No Clothes Core LoRA." : hasLora ? rel : "Connect VNCCS Control Center with VNCCS Clothes Core.";
+                    desc.innerText = hasLora ? rel : "Connect VNCCS Control Center with VNCCS Clothes Core.";
                     card.appendChild(desc);
                 };
 

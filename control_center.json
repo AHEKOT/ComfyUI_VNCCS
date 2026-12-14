@@ -339,7 +339,7 @@
       "hf_path": "VNCCS_IG4_RGBA_LoRA.safetensors",
       "local_path": "models/loras/IG4/VNCCS_IG4_RGBA_LoRA.safetensors",
       "version": "1.0",
-      "description": "Always applied to the Ideogram 4.6 model for RGBA generation."
+      "description": "Ideogram 4.6 LoRA for transparent backgrounds."
     },
     {
       "name": "VNCCS Pose Studio Ideogram 4.6",
