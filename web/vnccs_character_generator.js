@@ -1934,7 +1934,7 @@ class CharacterGeneratorWidget {
                         number("emotion_generation", "feather", "feather", 0, 1024, 1),
                         number("emotion_generation", "drop_size", "drop_size", 1, 4096, 1),
                     ],
-                    note: `The crop is encoded by ${encoderLabel}, generated at the selected megapixel scale, resized to the original crop bounds, and pasted back at the same coordinates. Feather controls the blend at the paste boundary.`,
+                    note: "Increase feather to soften the edges of the face crop.",
                 });
                 groups.push({
                     title: `${encoderLabel} · Emotion Prompt`,
@@ -1991,7 +1991,7 @@ class CharacterGeneratorWidget {
                     number("emotion_generation", "chroma_context", "chroma_context", 0, 1024, 1),
                 ],
                 note: useCrop
-                    ? "The generated face crop is returned to its original coordinates before background processing."
+                    ? "Expand radius widens the mask around the face. Feather radius softens the mask edges."
                     : "These parameters affect only the FaceDetailer region. The original sprite alpha remains untouched elsewhere.",
             });
         }

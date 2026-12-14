@@ -173,10 +173,7 @@ class VNCCSLoadVAE:
     RETURN_NAMES = ("vae",)
     FUNCTION = "load_vae"
     CATEGORY = "VNCCS"
-    DESCRIPTION = (
-        "Loads a four-channel z=32 FLUX.2 Klein RGBA VAE trained by "
-        "Qwen Dataset Manager. Does not patch or replace ComfyUI's VAELoader."
-    )
+    DESCRIPTION = "Loads a FLUX.2 Klein RGBA VAE for images with transparent backgrounds."
 
     def load_vae(self, vae_name: str):
         vae_path = get_full_path_agnostic(folder_paths, "vae", vae_name, require_exists=True)
