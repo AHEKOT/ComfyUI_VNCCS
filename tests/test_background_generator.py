@@ -12,7 +12,7 @@ from PIL import Image
 from conftest import _preload_node
 
 backgrounds = _preload_node("background_creator")
-from _vnccs.operation_logger import log_event
+from _vnccs.operation_logger import log_event, log_stage, log_pipe_assets
 
 
 class Tensor(np.ndarray):
@@ -49,6 +49,7 @@ def pipeline(tmp_path, monkeypatch):
             return "positive", "negative", "latent" if name.startswith("VNCCS") else "unused"
         return (tensor(.4),)
     namespace = {"__name__": "_vnccs.nodes.background_generator_contract", "__package__": "_vnccs.nodes",
+        "log_pipe_assets": log_pipe_assets, "log_stage": log_stage,
         "log_event": log_event, "torch": SimpleNamespace(is_tensor=lambda item: isinstance(item, Tensor)), "json": json,
         "DEFAULT_WIDGET_DATA": {}, "_as_bool": lambda value, default=True: default if value is None else bool(value), "_entry_kind": lambda entry: entry.get("kind", "") if entry else "",
         "_call_comfy_node": call, "_resolution_scale_megapixels": lambda target: target / 1024,
@@ -295,7 +296,7 @@ def test_regeneration_rejects_edited_card_parameters_without_touching_saved_sets
 
 def test_each_variant_logs_its_full_actual_prompt_before_model_execution(pipeline, caplog):
     p = pipeline
-    caplog.set_level(logging.DEBUG, logger="VNCCS")
+    caplog.set_level(logging.INFO, logger="VNCCS")
     entries = [json.loads(value) for value in p.prompts]
     entries[0]["weather"] = "Light rain"
     entries[0]["additional_details"] = "Keep the blue curtains open and preserve every existing object. " * 20
@@ -309,7 +310,7 @@ def test_each_variant_logs_its_full_actual_prompt_before_model_execution(pipelin
         records = [record for record in caplog.records if getattr(record, "vnccs", {}).get("event") == "prompts"]
         assert len(records) == len(seen) + 1
         record = records[-1]
-        assert record.levelno == logging.DEBUG and record.vnccs["component"] == "BackgroundGenerator"
+        assert record.levelno == logging.INFO and record.vnccs["component"] == "BackgroundGenerator"
         assert record.vnccs["positive"] == prompt and record.vnccs["node_id"] == "node-7"
         assert record.vnccs["context"] == f"Variant {len(seen) + 1}/3: {entries[len(seen)]['name']}"
         assert prompt in record.getMessage()

@@ -52,6 +52,18 @@
       "kind": "QI2"
     },
     {
+      "name": "Ideogram 4.6 INT8 ConvRot",
+      "type": "unet",
+      "kind": "Ideogram4.6",
+      "hf_repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+      "revision": "d93b2476272e07ca999f8931ed950b7d8691c2ac",
+      "sha256": "065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af",
+      "hf_path": "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+      "local_path": "models/diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+      "version": "1.0",
+      "description": "Ideogram 4.6 INT8 ConvRot diffusion model."
+    },
+    {
       "name": "Anima Base v1.0",
       "type": "unet",
       "kind": "Anima",
@@ -127,6 +139,19 @@
       "kind": "QI2"
     },
     {
+      "name": "Ideogram 4.6 Qwen3-VL 8B Text Encoder",
+      "type": "TextEncoder",
+      "kind": "Ideogram4.6",
+      "clip_type": "ideogram4",
+      "hf_repo": "Comfy-Org/Qwen3-VL",
+      "revision": "6676014092425d9eb192d4f2974b5f04d5d6ca02",
+      "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f",
+      "hf_path": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+      "local_path": "models/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+      "version": "1.0",
+      "description": "Qwen3-VL 8B text encoder for Ideogram 4.6."
+    },
+    {
       "name": "Anima Qwen 3 0.6B Text Encoder",
       "type": "TextEncoder",
       "kind": "Anima",
@@ -178,6 +203,18 @@
       "version": "1.0",
       "description": "Qwen Image 2.1 VAE.",
       "kind": "QI2"
+    },
+    {
+      "name": "Ideogram 4.6 RGBA VAE",
+      "type": "VAE",
+      "kind": "Ideogram4.6",
+      "hf_repo": "MIUProject/VNCCS_Ideogram4.6_RGBA",
+      "revision": "cb10c54a7f90587c324d821c85d4819deb6bab6c",
+      "sha256": "f19806de2300953cfa02e1fcb4ddaa4026da2336258ee3b1e3e5257362eac733",
+      "hf_path": "flux2-klein-rgba-vae.safetensors",
+      "local_path": "models/vae/flux2-klein-rgba-vae.safetensors",
+      "version": "1.0",
+      "description": "Four-channel FLUX.2 Klein VAE for Ideogram 4.6."
     },
     {
       "name": "Anima VAE",
@@ -290,6 +327,44 @@
       "version": "0.2.1",
       "description": "Six-step Viggle Turbo LoRA for Qwen Image 2.1; runtime adapter and sigma shift are provided by VNCCS.",
       "kind": "QI2"
+    },
+    {
+      "name": "VNCCS RGBA Ideogram 4.6",
+      "type": "Helper",
+      "pipe_option": false,
+      "kind": "Ideogram4.6",
+      "hf_repo": "MIUProject/VNCCS_Ideogram4.6_RGBA",
+      "revision": "cb10c54a7f90587c324d821c85d4819deb6bab6c",
+      "sha256": "caab696ecc370d38141f72645354864fd5056764e149a14c343a946c2be9273f",
+      "hf_path": "VNCCS_IG4_RGBA_LoRA.safetensors",
+      "local_path": "models/loras/IG4/VNCCS_IG4_RGBA_LoRA.safetensors",
+      "version": "1.0",
+      "description": "Always applied to the Ideogram 4.6 model for RGBA generation."
+    },
+    {
+      "name": "VNCCS Pose Studio Ideogram 4.6",
+      "type": "Helper",
+      "kind": "Ideogram4.6",
+      "hf_repo": "MIUProject/VNCCS_PoseStudio_Ideogram4.6",
+      "revision": "0ec9b011fc5415ce4b253532483557914a24b59d",
+      "sha256": "a62d8a95f96df63fbd7305d419b7d54c500073459d3678f6f105cb72abb96214",
+      "hf_path": "VNCCS_IG4_PoseStudioV1.safetensors",
+      "local_path": "models/loras/IG4/VNCCS_IG4_PoseStudioV1.safetensors",
+      "version": "1.0",
+      "description": "Pose Studio LoRA for Ideogram 4.6."
+    },
+    {
+      "name": "Ideogram 4.6 Magic Prompt",
+      "type": "Helper",
+      "pipe_option": false,
+      "kind": "Ideogram4.6",
+      "hf_repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+      "revision": "d93b2476272e07ca999f8931ed950b7d8691c2ac",
+      "sha256": "6619532aa6cd3ee869a5efeb7f808b35fbdf48c0e96e52bcba24fdcedf2670c0",
+      "hf_path": "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+      "local_path": "models/loras/IG4/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+      "version": "1.0",
+      "description": "Qwen3-VL LoRA for Ideogram 4.6 Magic Prompt."
     },
     {
       "name": "DMD2 SDXL Lightning",

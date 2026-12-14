@@ -322,6 +322,8 @@ class VNCCS_MaskExtractor:
             added_batch = True
         if img.ndim != 4 or img.shape[-1] not in (1, 3, 4):
             raise ValueError("Expected grayscale, RGB or RGBA images")
+        log_event("mask_input", component="Mask Extractor", images=img.shape[0], width=img.shape[2],
+                  height=img.shape[1], channels=img.shape[-1], background=background_color if img.shape[-1] == 4 else None)
         if img.shape[-1] < 4:
             out = img.expand(*img.shape[:-1], 3) if img.shape[-1] == 1 else img
             return (out.squeeze(0) if added_batch else out,)
@@ -405,6 +407,10 @@ class VNCCSChromaKey:
         sam3_settings=None,
     ):
         image = _normalize_image_batch(image, stage="chroma key input")
+        log_event("matte_settings", component="ImageProcessing", images=image.shape[0],
+                  method=matte_method, output_mode=output_mode, tolerance=tolerance,
+                  softness=softness, despill=despill_strength, edge_width=edge_width,
+                  recovery_mask=_as_bool(use_sam3_recovery_mask, False))
         if _as_bool(use_sam3_recovery_mask, False):
             if not _sam3_recovery_runtime_supported():
                 log_event("fallback", component="ImageProcessing", level="warning", message='SAM3 recovery is unsupported on macOS; using chroma key without recovery')
@@ -551,10 +557,12 @@ class VNCCSChromaKey:
             device=device,
             precision=str(settings.get("sam3_precision", "bf16") or "bf16"),
         )
+        log_event("model_loaded", component="ImageProcessing", role="SAM3", model=sam3_model_name,
+                  device=device, precision=settings.get("sam3_precision") or "bf16")
         batch_size = int(image.shape[0])
         recovery_candidates = []
         prompt = str(settings.get("sam3_prompt", "face, clothes, accessories, hat, boots, eyes"))
-        log_prompts("SAM3 recovery segmentation", positive=prompt)
+        log_prompts("SAM3 recovery segmentation", component="ImageProcessing", positive=prompt)
         # Older Easy-SAM3 releases stack variable-length detection boxes across
         # a batch. Segment frames individually while keeping the model loaded.
         for index in range(batch_size):

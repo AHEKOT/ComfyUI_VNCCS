@@ -29,7 +29,7 @@ from ..utils import (
     apply_sex, append_age, load_config, age_strength,
     list_characters, character_dir, base_output_dir,
     sheets_dir, faces_dir, normalize_hair_tags, ensure_safe_name,
-    get_full_path_agnostic, atomic_output_path, safe_join_under,
+    basename_agnostic, get_full_path_agnostic, atomic_output_path, safe_join_under,
     privileged_route, file_fingerprint, config_path,
     character_storage_lock, list_pose_preview_files, indexed_pose_paths,
     StorageConflictError,
@@ -43,6 +43,7 @@ from .character_styles import (
     square_style_resolution, save_style_preview, save_user_style_preview,
     STYLE_PREVIEWS_DIR,
 )
+from . import ideogram
 from . import vnccs_control_center as control_center
 
 # --------------------------------------------------------------------
@@ -351,7 +352,7 @@ ALL_CHARACTER_STYLE_ALIASES = {**CHARACTER_STYLE_ALIASES, **_ANIMA_STYLE_ALIASES
 
 def _style_catalog_for_mode(mode):
     mode = str(mode or "qi2").lower()
-    if mode == "qi2":
+    if mode in {"qi2", "ideogram4.6"}:
         return CHARACTER_STYLE_CATALOG
     if mode in {"anima", "illustrious"}:
         return ANIMA_STYLE_CATALOG
@@ -405,8 +406,10 @@ def apply_generation_lora(model, clip, name, strength, clip_strength=None):
     if not path:
         raise FileNotFoundError(f"Selected LoRA is not installed: {name}. Install it or disable it before generating.")
     state, _metadata = control_center._load_lora_file(path)
-    return comfy.sd.load_lora_for_models(model, clip, state, strength,
-                                       strength if clip_strength is None else float(clip_strength))
+    clip_strength = strength if clip_strength is None else float(clip_strength)
+    patched = comfy.sd.load_lora_for_models(model, clip, state, strength, clip_strength)
+    log_event("lora_applied", model=basename_agnostic(path), strength=strength, clip_strength=clip_strength)
+    return patched
 
 
 def _extract_character_tag_options(tags_data):
@@ -497,7 +500,7 @@ def _strip_unit_prompt_weights(value):
 def _effective_character_background(value, generation_mode="illustrious"):
     background = str(value or "Green").strip()
     if background.lower() in {"alpha", "transparent"}:
-        return "Transparent" if str(generation_mode or "").lower() == "qi2" else "Green"
+        return "Transparent" if str(generation_mode or "").lower() in {"qi2", "ideogram4.6"} else "Green"
     return background
 
 
@@ -652,7 +655,9 @@ def normalize_gen_settings(gen_settings):
         or isinstance(mode_profile, dict) and "target_size" in mode_profile
     )
     defaults = (
-        QI2_DEFAULTS
+        ideogram.DEFAULTS
+        if generation_mode == "ideogram4.6"
+        else QI2_DEFAULTS
         if generation_mode == "qi2"
         else ANIMA_DEFAULTS
         if generation_mode == "anima"
@@ -684,6 +689,15 @@ def normalize_gen_settings(gen_settings):
     merged["target_size"] = _normalize_resolution_scale(merged.get("target_size", 1024))
     if generation_mode == "anima":
         merged.pop("resolution_preset", None)
+    elif generation_mode == "ideogram4.6":
+        merged.update(clip_type="ideogram4", scheduler="ideogram4", cfg=1.0, turbo_enabled=False)
+        for key in ("age_lora_name", "dmd_lora_name", "qi2_cache", "qi2_overhaul_strength"):
+            merged.pop(key, None)
+        managed = {basename_agnostic(name).lower() for name in (ideogram.RGBA_LORA_NAME, ideogram.MAGIC_LORA_NAME)}
+        merged["lora_stack"] = [
+            item for item in merged["lora_stack"]
+            if basename_agnostic(item.get("name")).lower() not in managed
+        ]
     elif generation_mode == "qi2":
         if control_center.is_qi2_turbo_model(merged.get("diffusion_model_name")):
             merged["turbo_enabled"] = False
@@ -703,7 +717,7 @@ def normalize_gen_settings(gen_settings):
 
 def _generation_asset_signatures(settings):
     mode = settings.get("generation_mode", "illustrious")
-    if mode in {"anima", "qi2"}:
+    if mode in {"anima", "qi2", "ideogram4.6"}:
         fields = (("diffusion_models", "diffusion_model_name"),
                   ("text_encoders", "clip_name"), ("vae", "vae_name"))
     else:
@@ -725,6 +739,10 @@ def _generation_file_signatures(settings):
     lora_names = [settings.get("dmd_lora_name"), settings.get("age_lora_name"),
                   *(item.get("name") for item in settings.get("lora_stack", []))]
     paths = [get_lora_full_path(name) for name in lora_names if name and name != "None"]
+    if mode == "ideogram4.6":
+        paths.append(control_center._find_model_on_disk(f"models/loras/{ideogram.RGBA_LORA_NAME}")[0])
+        if settings.get("qi2_prompt_enhancement", True) is not False:
+            paths.append(control_center._find_model_on_disk(f"models/loras/{ideogram.MAGIC_LORA_NAME}")[0])
     if mode == "qi2":
         if normalize_overhaul_strength(settings.get("qi2_overhaul_strength", .5)):
             paths.append(_creator_overhaul_lora_path())
@@ -760,43 +778,32 @@ def _preview_cache_key(info, gen_settings):
 
 def _log_creator_generation_settings(character, info, settings, width=None, height=None):
     mode = settings.get("generation_mode", "illustrious")
+    family = {"qi2": "Qwen Image 2.1", "ideogram4.6": "Ideogram 4.6"}.get(mode, mode.title())
     lines = [
         f"Character: {character}",
-        f"Generation mode: {mode}",
-        f"Model: {settings.get('ckpt_name' if mode == 'illustrious' else 'diffusion_model_name', '')}",
+        f"Generation mode: {family}",
     ]
-    if mode != "illustrious":
-        lines.extend([f"Text encoder: {settings.get('clip_name', '')}", f"VAE: {settings.get('vae_name', '')}"])
     if width is not None and height is not None:
         lines.append(f"Resolution: {width} x {height}")
     lines.extend([
         f"Resolution scale: {settings.get('target_size', 1024) / 1024:.1f} MP",
         f"Seed: {settings.get('seed', 0)} ({settings.get('seed_mode', 'fixed')})",
-        f"Sampler: {settings.get('sampler', '')}",
-        f"Scheduler: {settings.get('scheduler', '')}",
-        f"Steps: {settings.get('steps', '')}",
-        f"CFG: {settings.get('cfg', '')}",
-        f"Style: {info.get('style_label') or info.get('style', DEFAULT_CHARACTER_STYLE if mode == 'qi2' else 'None')}",
+        f"Sampler: {settings.get('sampler', '')} | Scheduler: {settings.get('scheduler', '')}",
+        f"Steps: {settings.get('steps', '')} | CFG: {settings.get('cfg', '')}",
+        f"Style: {info.get('style_label') or info.get('style', DEFAULT_CHARACTER_STYLE if mode in ('qi2', 'ideogram4.6') else 'None')}",
         f"Background: {_effective_character_background(info.get('background_color', ''), mode)}",
     ])
+    if mode == "ideogram4.6":
+        lines.append(f"Magic Prompt: {'Enabled' if settings.get('qi2_prompt_enhancement', True) is not False else 'Disabled'}")
     if mode == "qi2":
-        lines.extend([
-            f"Prompt enhancement: {'Enabled' if settings.get('qi2_prompt_enhancement', True) is not False else 'Disabled'}",
-            f"Character Overhaul strength: {settings.get('qi2_overhaul_strength', 0.5)}",
-            f"Cache device: {settings.get('qi2_cache', {}).get('device', 'gpu')}",
-            f"Cache dtype: {settings.get('qi2_cache', {}).get('dtype', 'int8')}",
-        ])
-    turbo = settings.get("turbo_enabled", False)
-    lines.append(f"Turbo LoRA: {'Enabled' if turbo else 'Disabled'}")
-    if turbo:
-        lines.extend([f"Turbo LoRA model: {settings.get('dmd_lora_name', '')}", f"Turbo LoRA strength: {settings.get('dmd_lora_strength', 1.0)}"])
-    for item in settings.get("lora_stack", []):
-        if item.get("name") and item["name"] != "None":
-            lines.append(f"LoRA: {item['name']} | Strength: {item.get('strength', 1.0)}")
-    if settings.get("age_lora_name"):
-        lines.append(f"Age LoRA: {settings['age_lora_name']} | Strength: {age_strength(int(info.get('age', 18)))}")
-    log_event("generation_settings", component="Creator", character=character, width=width, height=height,
-              settings=settings, truncate=False, display_text="\n".join(lines))
+        lines.append(f"Prompt enhancement: {'Enabled' if settings.get('qi2_prompt_enhancement', True) is not False else 'Disabled'}")
+    if mode in {"qi2", "anima"}:
+        lines.append(f"Turbo LoRA: {'Enabled' if settings.get('turbo_enabled') else 'Disabled'}")
+    log_event("generation_settings", component="Creator", character=character, mode=mode,
+              width=width, height=height, resolution_mp=settings.get("target_size", 1024) / 1024,
+              seed=settings.get("seed", 0), steps=settings.get("steps"), cfg=settings.get("cfg"),
+              sampler=settings.get("sampler"), scheduler=settings.get("scheduler"),
+              display_text="\n".join(lines))
 
 
 def _invoke_node_method(class_names, method_names, **kwargs):
@@ -859,6 +866,7 @@ def load_generation_clip(gen_settings):
 
     if clip is None:
         raise ValueError(f"Failed to load CLIP '{clip_name}'")
+    log_event("model_loaded", role="Text encoder", model=clip_name, clip_type=clip_type_name)
     return clip
 
 
@@ -888,6 +896,8 @@ def load_anima_assets(gen_settings):
         if diffusion_model_path:
             model = comfy.sd.load_diffusion_model(diffusion_model_path)
 
+    if model is not None:
+        log_event("model_loaded", role="Diffusion model", model=diffusion_model_name)
     clip = load_generation_clip(gen_settings)
 
     vae = None
@@ -908,6 +918,7 @@ def load_anima_assets(gen_settings):
     if vae is None:
         raise ValueError(f"Failed to load VAE '{vae_name}'")
 
+    log_event("model_loaded", role="VAE", model=vae_name)
     return model, clip, vae
 
 
@@ -915,14 +926,15 @@ def load_generation_assets(gen_settings):
     log_stage("loading generation models")
     generation_mode = str(gen_settings.get("generation_mode", "illustrious")).lower()
 
-    if generation_mode in {"anima", "qi2"}:
+    if generation_mode in {"anima", "qi2", "ideogram4.6"}:
         asset_key = (
             generation_mode,
             gen_settings.get("diffusion_model_name", ""),
             gen_settings.get("clip_name", ""),
             gen_settings.get("vae_name", ""),
         )
-        model, clip, vae = load_anima_assets(gen_settings)
+        loader = ideogram.load_assets if generation_mode == "ideogram4.6" else load_anima_assets
+        model, clip, vae = loader(gen_settings)
         return asset_key, model, clip, vae
 
     ckpt_name = gen_settings.get("ckpt_name")
@@ -948,6 +960,7 @@ def load_generation_assets(gen_settings):
     if vae is None:
         raise ValueError(f"Failed to load VAE from checkpoint '{ckpt_name}'")
 
+    log_event("model_loaded", role="Checkpoint (model, CLIP and VAE)", model=ckpt_name)
     return (generation_mode, ckpt_name), model, clip, vae
 
 
@@ -955,20 +968,29 @@ def load_generation_assets(gen_settings):
 def acquire_preview_assets(gen_settings):
     """Return request-local preview assets while retaining only reusable state."""
     generation_mode = str(gen_settings.get("generation_mode", "illustrious") or "illustrious").lower()
+    if generation_mode == "ideogram4.6":
+        # The shared Ideogram loader caches model/VAE and provides a fresh Magic Prompt encoder.
+        PREVIEW_CACHE.update(asset_key=None, asset_obj=None)
+        return ideogram.load_assets(gen_settings)
+
     asset_key = (generation_mode, gen_settings.get("clip_type"),
                  _generation_asset_signatures({**gen_settings, "generation_mode": generation_mode}))
 
     if PREVIEW_CACHE["asset_key"] == asset_key and PREVIEW_CACHE["asset_obj"]:
-        log_stage("loading_models", component="Creator", cache="hit")
         model, clip, vae = PREVIEW_CACHE["asset_obj"]
+        if generation_mode in {"anima", "qi2"}:
+            log_event("model_loaded", role="Diffusion model", model=gen_settings.get("diffusion_model_name"), cache="hit")
+            if generation_mode == "anima":
+                log_event("model_loaded", role="Text encoder", model=gen_settings.get("clip_name"), cache="hit")
+            log_event("model_loaded", role="VAE", model=gen_settings.get("vae_name"), cache="hit")
+        else:
+            log_event("model_loaded", role="Checkpoint (model, CLIP and VAE)", model=gen_settings.get("ckpt_name"), cache="hit")
         if generation_mode == "qi2":
             # Qwen3-VL generation mutates runtime state inside cond_stage_model.
             # ComfyUI's CLIP.clone() shares that object, so retaining it across
             # requests is unsafe after diffusion and VAE have displaced it.
-            log_event("text_encoder", component="Creator", mode="qi2", cache="fresh")
             clip = load_generation_clip(gen_settings)
     else:
-        log_stage("loading_models", component="Creator", cache="miss")
         _, model, clip, vae = load_generation_assets(gen_settings)
         PREVIEW_CACHE["asset_key"] = asset_key
         # Keep the expensive QI2 diffusion model and VAE. The Qwen3-VL text
@@ -985,6 +1007,10 @@ def acquire_preview_assets(gen_settings):
 def get_generation_resolution(gen_settings):
     target_size = _normalize_resolution_scale(gen_settings.get("target_size", 1024))
     target_pixels = float(target_size * 1024)
+    if gen_settings.get("generation_mode") == "ideogram4.6":
+        # Round the portrait dimensions to the model grid after applying the requested MP scale.
+        ratio = LATENT_ASPECT_WIDTH / LATENT_ASPECT_HEIGHT
+        return round(math.sqrt(target_pixels * ratio) / 32) * 32, round(math.sqrt(target_pixels / ratio) / 32) * 32
     width_unit = LATENT_ASPECT_WIDTH * LATENT_DIMENSION_STEP
     height_unit = LATENT_ASPECT_HEIGHT * LATENT_DIMENSION_STEP
     scale_units = max(1, round(math.sqrt(target_pixels / float(width_unit * height_unit))))
@@ -1249,6 +1275,7 @@ def generate_qi2_prompt(clip, character_prompt, style_reference="", character_in
     else:
         request = f"User image request:\n{str(character_prompt or '').strip()}"
     combined_prompt = f"{system_prompt}\n\n{request}"
+    log_prompts("Qwen Image 2.1 input before rewriting", user=request)
     generated_text = _call_comfy_node(
         "TextGenerate",
         clip=clip,
@@ -1272,7 +1299,6 @@ def generate_qi2_prompt(clip, character_prompt, style_reference="", character_in
 
 def generate_creator_qi2_prompt(clip, character_prompt, style_reference="", character_info=None, enhance=True):
     """Temporarily use Qwen's official text-to-image master prompt."""
-    log_event("prompt_enhancement", component="Creator", enabled=enhance)
     fields = _character_prompt_fields(character_info, "qi2") if character_info is not None else None
     if fields is not None:
         fields = {key: _strip_unit_prompt_weights(value) for key, value in fields.items()}
@@ -1316,6 +1342,15 @@ def generate_creator_qi2_prompt(clip, character_prompt, style_reference="", char
     return rewritten_prompt
 
 
+def _generate_ideogram_character(model, clip, vae, prompt, settings, width, height):
+    if settings.get("qi2_prompt_enhancement", True) is not False:
+        prompt = ideogram.magic_prompt(clip, prompt, width, height)
+    return ideogram.generate(
+        model, clip, vae, prompt, width, height, settings["seed"],
+        steps=int(settings["steps"]), sampler_name=settings["sampler"],
+    )
+
+
 def encode_generation_conditioning(
     clip, vae, positive_text, negative_text, gen_settings, style_reference="", character_info=None, creator_prompt=False,
 ):
@@ -1344,8 +1379,10 @@ def encode_generation_conditioning(
             images={},
         )
         return positive, negative, rewritten_prompt
-    log_prompts(f"{gen_settings.get('generation_mode', 'illustrious')} conditioning",
-                positive=positive_text, negative=negative_text)
+    if creator_prompt:
+        CharacterCreatorV2.log_generation_prompts("Generation prompt", positive_text, negative_text)
+    else:
+        log_prompts("Generation prompt", positive=positive_text, negative=negative_text)
     return (
         encode_generation_prompt(clip, positive_text, gen_settings),
         encode_generation_prompt(clip, negative_text, gen_settings),
@@ -1402,7 +1439,6 @@ def create_generation_latent(model, width, height, gen_settings, batch_size=1):
 
 @inference_stage()
 def sample_generation_latent(model, positive, negative, latent, seed, steps, cfg, sampler_name, scheduler, gen_settings, qi2_turbo=False):
-    log_stage("sampling the character image")
     if str(gen_settings.get("generation_mode", "illustrious")).lower() == "qi2":
         from .character_generator import VNCCS_CharacterGenerator
 
@@ -1421,6 +1457,7 @@ def sample_generation_latent(model, positive, negative, latent, seed, steps, cfg
             },
             turbo=qi2_turbo,
         )
+    log_stage("sampling", seed=seed, steps=steps, cfg=cfg, sampler=sampler_name, scheduler=scheduler, denoise=1.0)
     if str(gen_settings.get("generation_mode", "illustrious")).lower() == "anima":
         sampled = _call_node_method(
             ["KSampler"],
@@ -1874,13 +1911,6 @@ Example:
                 gen_settings.get("generation_mode", "illustrious"),
                 include_style=gen_settings.get("generation_mode") != "qi2",
             )
-            CharacterCreatorV2.log_generation_prompts(
-                "Preview input before enhancement",
-                positive_text,
-                negative_text,
-                framing=char_info.get("image_type") or char_info.get("framing"),
-            )
-            
             steps = int(gen_settings.get("steps", 20))
             cfg = float(gen_settings.get("cfg", 8.0))
             sampler_name = gen_settings.get("sampler", "euler")
@@ -1894,6 +1924,8 @@ Example:
                 square_style_resolution(gen_settings["target_size"])
                 if style_preview is not None else get_generation_resolution(gen_settings)
             )
+            if generation_mode == "ideogram4.6" and style_preview is not None:
+                width = height = round(width / 32) * 32
             _log_creator_generation_settings(character_name, char_info, gen_settings, width, height)
 
             # Load Models (With Cache)
@@ -1916,13 +1948,14 @@ Example:
                     lora_stack = gen_settings.get("lora_stack", [])
                     for l_item in lora_stack:
                         model, clip = apply_lora_cached(model, clip, l_item.get("name"), float(l_item.get("strength", 1.0)))
-                elif generation_mode == "qi2":
+                elif generation_mode in {"qi2", "ideogram4.6"}:
                     # Viggle Turbo is installed by the dedicated execution wrapper
                     # below. Ordinary user LoRAs keep the standard loader.
                     lora_stack = gen_settings.get("lora_stack", [])
                     for l_item in lora_stack:
                         model, clip = apply_lora_cached(model, clip, l_item.get("name"), float(l_item.get("strength", 1.0)))
-                    model, clip = apply_creator_overhaul(model, clip, gen_settings, apply_lora_cached)
+                    if generation_mode == "qi2":
+                        model, clip = apply_creator_overhaul(model, clip, gen_settings, apply_lora_cached)
                 else:
                     dmd_lora_name = gen_settings.get("dmd_lora_name")
                     dmd_lora_strength = float(gen_settings.get("dmd_lora_strength", 1.0))
@@ -1938,41 +1971,46 @@ Example:
                     for l_item in lora_stack:
                         model, clip = apply_lora_cached(model, clip, l_item.get("name"), float(l_item.get("strength", 1.0)))
 
-                qi2_turbo = False
-                if generation_mode == "qi2":
-                    model, qi2_turbo = prepare_qi2_model(model, gen_settings)
+                if generation_mode == "ideogram4.6":
+                    vae_decoded = _generate_ideogram_character(
+                        model, clip, vae, positive_text, gen_settings, width, height,
+                    )
+                else:
+                    qi2_turbo = False
+                    if generation_mode == "qi2":
+                        model, qi2_turbo = prepare_qi2_model(model, gen_settings)
 
-                # 2. Rewrite QI2 prompts with Generate Text, then encode.
-                positive_cond, negative_cond, encoded_positive_text = encode_generation_conditioning(
-                    clip,
-                    vae,
-                    positive_text,
-                    negative_text,
-                    gen_settings,
-                    style_reference=_character_style_prompt(char_info),
-                    character_info=char_info, creator_prompt=True,
-                )
-                if generation_mode == "anima":
-                    validate_anima_conditioning(positive_cond, negative_cond, gen_settings.get("clip_name", ""))
+                    # 2. Rewrite QI2 prompts with Generate Text, then encode.
+                    positive_cond, negative_cond, encoded_positive_text = encode_generation_conditioning(
+                        clip,
+                        vae,
+                        positive_text,
+                        negative_text,
+                        gen_settings,
+                        style_reference=_character_style_prompt(char_info),
+                        character_info=char_info, creator_prompt=True,
+                    )
+                    if generation_mode == "anima":
+                        validate_anima_conditioning(positive_cond, negative_cond, gen_settings.get("clip_name", ""))
 
-                # 3. Sample
-                latent = create_generation_latent(model, width, height, gen_settings)
-                sampled = sample_generation_latent(
-                    model=model,
-                    positive=positive_cond,
-                    negative=negative_cond,
-                    latent=latent,
-                    seed=seed,
-                    steps=steps,
-                    cfg=cfg,
-                    sampler_name=sampler_name,
-                    scheduler=scheduler,
-                    gen_settings=gen_settings,
-                    qi2_turbo=qi2_turbo,
-                )
+                    # 3. Sample
+                    latent = create_generation_latent(model, width, height, gen_settings)
+                    sampled = sample_generation_latent(
+                        model=model,
+                        positive=positive_cond,
+                        negative=negative_cond,
+                        latent=latent,
+                        seed=seed,
+                        steps=steps,
+                        cfg=cfg,
+                        sampler_name=sampler_name,
+                        scheduler=scheduler,
+                        gen_settings=gen_settings,
+                        qi2_turbo=qi2_turbo,
+                    )
 
-                # 4. Decode
-                vae_decoded = decode_generation_samples(vae, sampled, gen_settings)
+                    # 4. Decode
+                    vae_decoded = decode_generation_samples(vae, sampled, gen_settings)
                 i = 255. * vae_decoded.cpu().numpy()
                 img = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8)[0])
 
@@ -2136,7 +2174,7 @@ class CharacterCreatorV2:
         age = int(info.get("age", 18))
         generation_mode = str(generation_mode or "illustrious").lower()
         framing_key = _character_framing_key(info)
-        if generation_mode == "qi2":
+        if generation_mode in {"qi2", "ideogram4.6"}:
             framing = QI2_NATURAL_FRAMING[framing_key]
         else:
             framing = {
@@ -2148,7 +2186,7 @@ class CharacterCreatorV2:
         background_color = _effective_character_background(
             info.get("background_color", ""), generation_mode,
         )
-        native_alpha = generation_mode == "qi2" and background_color == "Transparent"
+        native_alpha = generation_mode in {"qi2", "ideogram4.6"} and background_color == "Transparent"
         style_prompt = _character_style_prompt(info) if include_style else ""
         
         # Base Prompt
@@ -2309,7 +2347,6 @@ class CharacterCreatorV2:
         gen_settings = normalize_gen_settings(data.get("gen_settings", {}))
         seed = resolve_generation_seed(gen_settings, seed_resolved=data.pop("_vnccs_seed_resolved", False) is True)
         gen_settings["seed"] = seed
-        _log_creator_generation_settings(character_name, info, gen_settings)
         info_owner = str(info.get("name", "") or "").strip()
         if info_owner and info_owner != str(character_name):
             raise ValueError(
@@ -2323,13 +2360,6 @@ class CharacterCreatorV2:
             gen_settings.get("generation_mode", "illustrious"),
             include_style=gen_settings.get("generation_mode") != "qi2",
         )
-        self.log_generation_prompts(
-            "Workflow input before enhancement",
-            positive_prompt,
-            negative_prompt,
-            framing=info.get("framing"),
-        )
-        
         # 2. Re-extract local vars for saving / outputs
         face_details = _strip_unit_prompt_weights(build_face_details(info))
         face_details += ", (expressionless)"
@@ -2382,7 +2412,7 @@ class CharacterCreatorV2:
         image = None
 
         preview_source = data.get("preview_source", "gen")
-        log_event("preview_source", component="Creator", character=character_name, source=preview_source, valid=preview_valid)
+        log_event("preview_source", level="debug", character=character_name, source=preview_source, valid=preview_valid)
 
         # LOGIC:
         # 1. If source == 'pose' (User just loaded character), we MUST use a saved pose sprite.
@@ -2400,7 +2430,7 @@ class CharacterCreatorV2:
                   log_event("diagnostic", component="Creator", level="debug", message=f'Source is Pose. Force-loading selected pose preview index={selected_index}.')
                   image, _selected_index, _count = get_pose_preview(character_name, index=selected_index, pose_id=data.get("sprite_pose_id"))
                   if image is not None:
-                       log_event("diagnostic", component="Creator", level="debug", message='Pose preview loaded successfully. Overwriting Cache.')
+                       log_event("preview_source", character=character_name, source="saved pose", index=_selected_index)
                        c_img = tensor2pil(image)
                        with atomic_output_path(cache_path) as temporary:
                            c_img.save(temporary, format="PNG", pnginfo=pose_metadata)
@@ -2413,7 +2443,7 @@ class CharacterCreatorV2:
                      with Image.open(cache_path) as cached:
                          saved_key = cached.info.get("vnccs_preview_key")
                          # shortcut: legacy PNGs trust preview_valid until a new preview records its inputs.
-                         if saved_key == cache_key or (saved_key is None and generation_mode != "qi2"):
+                         if saved_key == cache_key or (saved_key is None and generation_mode not in {"qi2", "ideogram4.6"}):
                              image = pil2tensor(cached)
                              log_event("preview_cache", component="Creator", character=character_name, cache="hit")
                          else:
@@ -2448,12 +2478,11 @@ class CharacterCreatorV2:
                 )
             except Exception as e:
                 log_event('warning', component='Creator', level='warning', message=f'Failed to notify preview generation start: {e}', error=str(e))
-            log_event("preview_generation", component="Creator", character=character_name, mode=generation_mode)
             stage = "preparing generation"
-            log_stage(stage)
             try:
+                width, height = get_generation_resolution(gen_settings)
+                _log_creator_generation_settings(character_name, info, gen_settings, width, height)
                 stage = "loading generation models"
-                log_stage(stage)
                 _, model, clip, vae = load_generation_assets(gen_settings)
 
                 # Helper to apply LoRA
@@ -2472,13 +2501,14 @@ class CharacterCreatorV2:
                     stack = gen_settings.get("lora_stack", [])
                     for item in stack:
                         model, clip = apply_lora_safe(model, clip, item.get("name"), float(item.get("strength", 1.0)))
-                elif generation_mode == "qi2":
+                elif generation_mode in {"qi2", "ideogram4.6"}:
                     # The Viggle adapter is applied by prepare_qi2_model so its custom
                     # execution wrapper and sigma schedule remain intact.
                     stack = gen_settings.get("lora_stack", [])
                     for item in stack:
                         model, clip = apply_lora_safe(model, clip, item.get("name"), float(item.get("strength", 1.0)))
-                    model, clip = apply_creator_overhaul(model, clip, gen_settings, apply_lora_safe)
+                    if generation_mode == "qi2":
+                        model, clip = apply_creator_overhaul(model, clip, gen_settings, apply_lora_safe)
                 else:
                     dmd_name = gen_settings.get("dmd_lora_name")
                     dmd_str = float(gen_settings.get("dmd_lora_strength", 1.0))
@@ -2496,50 +2526,50 @@ class CharacterCreatorV2:
                     for item in stack:
                         model, clip = apply_lora_safe(model, clip, item.get("name"), float(item.get("strength", 1.0)))
 
-                qi2_turbo = False
-                if generation_mode == "qi2":
-                    model, qi2_turbo = prepare_qi2_model(model, gen_settings)
+                if generation_mode == "ideogram4.6":
+                    stage = "generating the Ideogram character"
+                    image = _generate_ideogram_character(
+                        model, clip, vae, positive_prompt, gen_settings, width, height,
+                    )
+                else:
+                    qi2_turbo = False
+                    if generation_mode == "qi2":
+                        model, qi2_turbo = prepare_qi2_model(model, gen_settings)
 
-                stage = "encoding the character prompt"
-                log_stage(stage)
-                # Encode Conditioning
-                conditioning_pos, conditioning_neg, encoded_positive_prompt = encode_generation_conditioning(
-                    clip,
-                    vae,
-                    positive_prompt,
-                    negative_prompt,
-                    gen_settings,
-                    style_reference=_character_style_prompt(info),
-                    character_info=info, creator_prompt=True,
-                )
-                if generation_mode == "anima":
-                    validate_anima_conditioning(conditioning_pos, conditioning_neg, gen_settings.get("clip_name", ""))
+                    stage = "encoding the character prompt"
+                    # Encode Conditioning
+                    conditioning_pos, conditioning_neg, encoded_positive_prompt = encode_generation_conditioning(
+                        clip,
+                        vae,
+                        positive_prompt,
+                        negative_prompt,
+                        gen_settings,
+                        style_reference=_character_style_prompt(info),
+                        character_info=info, creator_prompt=True,
+                    )
+                    if generation_mode == "anima":
+                        validate_anima_conditioning(conditioning_pos, conditioning_neg, gen_settings.get("clip_name", ""))
 
-                stage = "creating the generation latent"
-                log_stage(stage)
-                width, height = get_generation_resolution(gen_settings)
-                log_event("generation_resolution", component="Creator", width=width, height=height)
-                latent = create_generation_latent(model, width, height, gen_settings)
-                stage = "sampling the character image"
-                log_stage(stage)
-                sampled = sample_generation_latent(
-                    model=model,
-                    seed=seed,
-                    steps=int(gen_settings.get("steps", ILLUSTRIOUS_DEFAULTS["steps"])),
-                    cfg=float(gen_settings.get("cfg", ILLUSTRIOUS_DEFAULTS["cfg"])),
-                    sampler_name=gen_settings.get("sampler", ILLUSTRIOUS_DEFAULTS["sampler"]),
-                    scheduler=gen_settings.get("scheduler", ILLUSTRIOUS_DEFAULTS["scheduler"]),
-                    positive=conditioning_pos,
-                    negative=conditioning_neg,
-                    latent=latent,
-                    gen_settings=gen_settings,
-                    qi2_turbo=qi2_turbo,
-                )
-                
-                stage = "decoding the character image"
-                log_stage(stage)
-                image = decode_generation_samples(vae, sampled, gen_settings)
-                
+                    stage = "creating the generation latent"
+                    latent = create_generation_latent(model, width, height, gen_settings)
+                    stage = "sampling the character image"
+                    sampled = sample_generation_latent(
+                        model=model,
+                        seed=seed,
+                        steps=int(gen_settings.get("steps", ILLUSTRIOUS_DEFAULTS["steps"])),
+                        cfg=float(gen_settings.get("cfg", ILLUSTRIOUS_DEFAULTS["cfg"])),
+                        sampler_name=gen_settings.get("sampler", ILLUSTRIOUS_DEFAULTS["sampler"]),
+                        scheduler=gen_settings.get("scheduler", ILLUSTRIOUS_DEFAULTS["scheduler"]),
+                        positive=conditioning_pos,
+                        negative=conditioning_neg,
+                        latent=latent,
+                        gen_settings=gen_settings,
+                        qi2_turbo=qi2_turbo,
+                    )
+
+                    stage = "decoding the character image"
+                    image = decode_generation_samples(vae, sampled, gen_settings)
+
                 # Update Cache
                 stage = "saving the preview cache"
                 log_stage(stage)
@@ -2568,7 +2598,7 @@ class CharacterCreatorV2:
             background_color = "Alpha"
 
         # Resize full sheet (1024x3072) to single character size (512x1536)
-        if generation_mode != "qi2" and torch.is_tensor(image) and image.shape[1] == 3072 and image.shape[2] == 1024:
+        if generation_mode not in {"qi2", "ideogram4.6"} and torch.is_tensor(image) and image.shape[1] == 3072 and image.shape[2] == 1024:
             pil_img = tensor2pil(image)
             pil_img = pil_img.resize((512, 1536), Image.LANCZOS)
             image = pil2tensor(pil_img)

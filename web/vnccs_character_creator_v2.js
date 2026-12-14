@@ -992,6 +992,13 @@ ${STYLE_PICKER_CSS}
     transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1); pointer-events: none;
 }
 
+.vnccs-creator-tab-row:has(> :nth-child(4)) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.vnccs-creator-tab-row:has(> :nth-child(4))::before {
+    width: calc((100% - 24px) / 4);
+}
+
 .vnccs-creator-tab {
     border: 1px solid var(--border);
     background: rgba(255,255,255,0.04);
@@ -1466,7 +1473,7 @@ app.registerExtension({
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name === "CharacterCreatorV2") {
-            const styleCatalogMode = mode => mode === "qi2" ? "qi2" : "anima";
+            const styleCatalogMode = mode => mode === "ideogram4.6" || mode === "qi2" ? "qi2" : "anima";
             const styleCatalogURL = mode => `/vnccs/character_styles?mode=${styleCatalogMode(mode)}`;
             const loadStyleCatalog = async mode => {
                 try {
@@ -1741,10 +1748,19 @@ app.registerExtension({
                         { name: "", strength: 1.0 }
                     ]
                 };
+                const IDEOGRAM_DEFAULTS = {
+                    diffusion_model_name: "ideogram_4.6_int8_convrot.safetensors",
+                    clip_name: QI2_CLIP_NAME, vae_name: "flux2-klein-rgba-vae.safetensors",
+                    target_size: 1024, clip_type: "ideogram4",
+                    sampler: "euler", scheduler: "ideogram4", steps: 12, cfg: 1.0,
+                    seed: 0, seed_mode: "fixed", turbo_enabled: false, qi2_prompt_enhancement: true,
+                    lora_stack: [],
+                };
                 const GENERATION_DEFAULTS_VERSION = 6;
                 const PROMPT_DEFAULTS_VERSION = 4;
                 const STYLE_PROMPT_KEYS = ["style", "custom_style", "style_prompt", "style_label", "style_description", "style_reference", "secondary_style"];
                 const MODE_SETTING_KEYS = {
+                    "ideogram4.6": ["target_size", "diffusion_model_name", "clip_name", "vae_name", "clip_type", "sampler", "scheduler", "steps", "cfg", "seed", "seed_mode", "turbo_enabled", "qi2_prompt_enhancement", "lora_stack"],
                     illustrious: ["target_size", "ckpt_name", "sampler", "scheduler", "steps", "cfg", "seed", "seed_mode", "dmd_lora_name", "dmd_lora_strength", "turbo_previous_settings", "age_lora_name", "lora_stack"],
                     anima: ["target_size", "diffusion_model_name", "clip_name", "vae_name", "sampler", "scheduler", "steps", "cfg", "seed", "seed_mode", "turbo_enabled", "dmd_lora_name", "dmd_lora_strength", "turbo_previous_settings", "lora_stack"],
                     qi2: ["target_size", "diffusion_model_name", "clip_name", "vae_name", "clip_type", "sampler", "scheduler", "steps", "cfg", "seed", "seed_mode", "turbo_enabled", "dmd_lora_name", "dmd_lora_strength", "turbo_previous_settings", "qi2_cache", "qi2_overhaul_strength", "qi2_prompt_enhancement", "lora_stack"],
@@ -1766,6 +1782,7 @@ app.registerExtension({
                         negative_prompt: "bad quality, worst quality, low quality, blurry, jpeg artifacts",
                     },
                 };
+                MODE_PROMPT_DEFAULTS["ideogram4.6"] = { ...MODE_PROMPT_DEFAULTS.qi2 };
                 const CC_REPO_ID = "MIUProject/VNCCS_v3.0";
                 const TAG_DATA = {};
                 const ccState = { config: null, downloadStatus: {} };
@@ -1787,10 +1804,22 @@ app.registerExtension({
                 const ccKind = (entry) => ccNormalize(entry?.kind ?? entry?.Kind);
                 const ccType = (entry) => ccNormalize(entry?.type ?? entry?.Type);
                 const ccStatusKey = (cat, entry) => `cc_${cat}_${entry?.name || ""}`;
+                const ccBundleParts = (cat, entry) => {
+                    const kind = ccKind(entry);
+                    const parts = [[cat, entry]];
+                    if (cat === "models" && ["anima", "qi2", "ideogram4.6"].includes(kind)) {
+                        parts.push(["clip", ccAuxEntry("clip", kind)], ["vae", ccAuxEntry("vae", kind)]);
+                        if (kind === "ideogram4.6") {
+                            parts.push(["lora", ccFirstEntry("lora", kind, item => item.name === "VNCCS RGBA Ideogram 4.6")]);
+                            if (state.gen_settings.qi2_prompt_enhancement !== false) {
+                                parts.push(["lora", ccFirstEntry("lora", kind, item => item.name === "Ideogram 4.6 Magic Prompt")]);
+                            }
+                        }
+                    }
+                    return parts;
+                };
                 const ccResolveStatus = (entry, cat) => {
-                    const files = cat === "models" && ["anima", "qi2"].includes(ccKind(entry))
-                        ? [[cat, entry], ["clip", ccAuxEntry("clip", ccKind(entry))], ["vae", ccAuxEntry("vae", ccKind(entry))]]
-                        : [[cat, entry]];
+                    const files = ccBundleParts(cat, entry);
                     return files.every(([category, file]) => ["installed", "outdated"].includes(file?.status)
                         && !["queued", "downloading", "error", "auth_required"].includes(ccState.downloadStatus[ccStatusKey(category, file)]?.status))
                         ? "installed" : "missing";
@@ -1858,7 +1887,8 @@ app.registerExtension({
                     const selected = String(profile[category === "clip" ? "clip_name" : "vae_name"] || "").replace(/\\/g, "/");
                     if (!selected) return ccFirstEntry(category, kind);
                     const local = localAssets[category === "clip" ? "text_encoders" : "vae_models"] || [];
-                    const entry = (ccState.config?.[category] || []).find(item => ccRelPath(item) === selected);
+                    const entry = ccFirstEntry(category, kind, item => ccRelPath(item) === selected)
+                        || (ccState.config?.[category] || []).find(item => ccRelPath(item) === selected);
                     return { ...entry, name: entry?.name || selected,
                         local_path: entry?.local_path || `models/${category === "clip" ? "text_encoders" : "vae"}/${selected}`,
                         status: localAssetRelSet(local).has(selected) ? "installed" : entry?.status || "missing" };
@@ -1874,7 +1904,8 @@ app.registerExtension({
                     const hasQi2 = models.some(entry => ccKind(entry) === "qi2" && ccType(entry) === "unet")
                         && clips.some(entry => ccKind(entry) === "qi2")
                         && vaes.some(entry => ccKind(entry) === "qi2");
-                    return hasAnima && hasIllustrious && hasQi2;
+                    return hasAnima && hasIllustrious && hasQi2
+                        && [models, clips, vaes].every(entries => entries.some(entry => ccKind(entry) === "ideogram4.6"));
                 };
                 const { fetchConfig: fetchCcConfig, startPolling: startCcPolling, stopPolling: stopCcPolling } =
                     createControlCenterClient(CC_REPO_ID, ccHasRequiredFamilies, ccState, () => renderControlCenterCards(), node);
@@ -1916,7 +1947,7 @@ app.registerExtension({
                 };
 
                 const getGenerationDefaults = (mode) => ({
-                    ...(mode === "qi2" ? QI2_DEFAULTS : mode === "anima" ? ANIMA_DEFAULTS : ILLUSTRIOUS_DEFAULTS),
+                    ...(mode === "ideogram4.6" ? IDEOGRAM_DEFAULTS : mode === "qi2" ? QI2_DEFAULTS : mode === "anima" ? ANIMA_DEFAULTS : ILLUSTRIOUS_DEFAULTS),
                     seed: 0,
                 });
 
@@ -1945,6 +1976,10 @@ app.registerExtension({
                         resolutionScaleMegapixels(legacyTargetSize ?? profile.target_size ?? defaults.target_size)
                     );
                     delete profile.resolution_preset;
+                    if (normalizedMode === "ideogram4.6") {
+                        for (const key of ["diffusion_model_name", "clip_name", "vae_name"]) profile[key] ||= IDEOGRAM_DEFAULTS[key];
+                        Object.assign(profile, { clip_type: "ideogram4", scheduler: "ideogram4", cfg: 1.0, turbo_enabled: false });
+                    }
                     if (normalizedMode === "qi2") {
                         profile.clip_type = "qwen_image";
                         profile.qi2_overhaul_strength = normalizeOverhaulStrength(profile.qi2_overhaul_strength);
@@ -1957,7 +1992,7 @@ app.registerExtension({
                             profile.cfg = 1.0;
                         }
                     }
-                    if (["illustrious", "anima", "qi2"].includes(normalizedMode)) ensureLoraStack(profile);
+                    if (["illustrious", "anima", "qi2", "ideogram4.6"].includes(normalizedMode)) ensureLoraStack(profile);
                     state.gen_settings.mode_settings[normalizedMode] = profile;
                     return profile;
                 };
@@ -1970,7 +2005,7 @@ app.registerExtension({
                             profile[key] = cloneSettingsValue(state.gen_settings[key]);
                         }
                     });
-                    if (["illustrious", "anima", "qi2"].includes(normalizedMode)) ensureLoraStack(profile);
+                    if (["illustrious", "anima", "qi2", "ideogram4.6"].includes(normalizedMode)) ensureLoraStack(profile);
                 };
 
                 const applyGenerationProfile = (mode) => {
@@ -1979,7 +2014,7 @@ app.registerExtension({
                     (MODE_SETTING_KEYS[normalizedMode] || []).forEach((key) => {
                         state.gen_settings[key] = cloneSettingsValue(profile[key]);
                     });
-                    if (["illustrious", "anima", "qi2"].includes(normalizedMode)) ensureLoraStack(state.gen_settings);
+                    if (["illustrious", "anima", "qi2", "ideogram4.6"].includes(normalizedMode)) ensureLoraStack(state.gen_settings);
                 };
 
                 const syncGenerationControls = () => {
@@ -1995,6 +2030,12 @@ app.registerExtension({
                         els[key].value = g[key] || "";
                     });
                     ensureOption(els.sampler, g.sampler);
+                    const isIdeogram = g.generation_mode === "ideogram4.6";
+                    if (els.scheduler) {
+                        els.scheduler.disabled = isIdeogram;
+                        if (!isIdeogram) els.scheduler.querySelector('option[value="ideogram4"]')?.remove();
+                    }
+                    if (els.cfg?.num) els.cfg.num.disabled = isIdeogram;
                     ensureOption(els.scheduler, g.scheduler);
                     if (els.sampler) els.sampler.value = g.sampler || "";
                     if (els.scheduler) els.scheduler.value = g.scheduler || "";
@@ -2056,6 +2097,7 @@ app.registerExtension({
                     g.mode_settings = {
                         illustrious: { ...getGenerationDefaults("illustrious"), ...(existingModes.illustrious || {}) },
                         anima: { ...getGenerationDefaults("anima"), ...(existingModes.anima || {}) },
+                        "ideogram4.6": { ...getGenerationDefaults("ideogram4.6"), ...existingModes["ideogram4.6"] },
                         qi2: { ...getGenerationDefaults("qi2"), ...(existingModes.qi2 || {}) },
                     };
                     ensureLoraStack(g.mode_settings.illustrious);
@@ -2067,7 +2109,7 @@ app.registerExtension({
                         (MODE_SETTING_KEYS[currentMode] || []).forEach((key) => {
                             if (g[key] !== undefined && g[key] !== "") target[key] = cloneSettingsValue(g[key]);
                         });
-                        if (["illustrious", "anima", "qi2"].includes(currentMode)) ensureLoraStack(target);
+                        if (["illustrious", "anima", "qi2", "ideogram4.6"].includes(currentMode)) ensureLoraStack(target);
                     }
 
                     g.generation_defaults_version = GENERATION_DEFAULTS_VERSION;
@@ -2167,12 +2209,13 @@ app.registerExtension({
                     const modelChanged = force || state.gen_settings.background_model_kind !== mode;
                     const current = String(state.character_info.background_color || "Green");
                     const isAlpha = ["alpha", "transparent"].includes(current.trim().toLowerCase());
-                    if (mode === "qi2" && modelChanged) {
+                    const supportsAlpha = ["qi2", "ideogram4.6"].includes(mode);
+                    if (supportsAlpha && modelChanged) {
                         if (!isAlpha) {
                             state.gen_settings.previous_background_color = current;
                         }
                         state.character_info.background_color = "Transparent";
-                    } else if (mode !== "qi2" && isAlpha) {
+                    } else if (!supportsAlpha && isAlpha) {
                         const previous = String(state.gen_settings.previous_background_color || "Green");
                         state.character_info.background_color = ["Green", "Blue"].includes(previous) ? previous : "Green";
                     }
@@ -2456,6 +2499,7 @@ app.registerExtension({
                     const mergedModes = {
                         illustrious: { ...MODE_PROMPT_DEFAULTS.illustrious, ...(existingModes.illustrious || {}) },
                         anima: { ...MODE_PROMPT_DEFAULTS.anima, ...(existingModes.anima || {}) },
+                        "ideogram4.6": { ...MODE_PROMPT_DEFAULTS["ideogram4.6"], ...existingModes["ideogram4.6"] },
                         qi2: { ...MODE_PROMPT_DEFAULTS.qi2, ...(existingModes.qi2 || {}) },
                     };
 
@@ -2485,6 +2529,7 @@ app.registerExtension({
                     const mode = (state.gen_settings.generation_mode || "illustrious").toLowerCase();
                     const isAnima = mode === "anima";
                     const isQi2 = mode === "qi2";
+                    const isIdeogram = mode === "ideogram4.6";
                     syncBackgroundForGenerationMode();
                     if (els.modeTabs) {
                         Object.entries(els.modeTabs).forEach(([key, btn]) => {
@@ -2493,18 +2538,18 @@ app.registerExtension({
                         });
                         els.modeTabRow?.style.setProperty("--selected", String(Math.max(0, Object.keys(els.modeTabs).indexOf(mode))));
                     }
-                    if (els.illustriousModels) els.illustriousModels.style.display = !isAnima && !isQi2 ? "flex" : "none";
+                    if (els.illustriousModels) els.illustriousModels.style.display = mode === "illustrious" ? "flex" : "none";
                     if (els.animaModels) els.animaModels.style.display = isAnima ? "flex" : "none";
-                    if (els.qi2Models) els.qi2Models.style.display = isQi2 ? "flex" : "none";
+                    if (els.qi2Models) els.qi2Models.style.display = isQi2 || isIdeogram ? "flex" : "none";
                     if (els.qi2Cache) els.qi2Cache.style.display = isQi2 ? "grid" : "none";
                     if (els.loraSection) els.loraSection.style.display = "flex";
                     if (els.dmdWrap) els.dmdWrap.style.display = "none";
                     if (els.dmdLabel) els.dmdLabel.innerText = isAnima || isQi2 ? "Turbo LoRA" : "DMD2 LoRA Model";
-                    if (els.loraHeader) els.loraHeader.innerText = isQi2 ? "Qwen Image 2.1 LoRA Stack" : isAnima ? "ANIMA LoRA Stack" : "LoRa Stack";
+                    if (els.loraHeader) els.loraHeader.innerText = isIdeogram ? "Ideogram 4.6 LoRA Stack" : isQi2 ? "Qwen Image 2.1 LoRA Stack" : isAnima ? "ANIMA LoRA Stack" : "LoRa Stack";
                     if (els.ageWrap) els.ageWrap.style.display = "none";
                     if (els.animaLoraCards) els.animaLoraCards.style.display = isAnima && els.animaLoraCards.children.length ? "flex" : "none";
                     if (els.qi2LoraCards) els.qi2LoraCards.style.display = isQi2 && els.qi2LoraCards.children.length ? "flex" : "none";
-                    if (els.illustriousLoraCards) els.illustriousLoraCards.style.display = !isAnima && !isQi2 && els.illustriousLoraCards.children.length ? "flex" : "none";
+                    if (els.illustriousLoraCards) els.illustriousLoraCards.style.display = mode === "illustrious" && els.illustriousLoraCards.children.length ? "flex" : "none";
                 };
 
                 const setGenerationMode = (mode) => {
@@ -2704,7 +2749,7 @@ app.registerExtension({
                     const buttons = [];
                     const setValue = (value, persist = false) => {
                         let normalized = String(value || options[0]?.value || "");
-                        const supportsAlpha = (state.gen_settings.generation_mode || "").toLowerCase() === "qi2";
+                        const supportsAlpha = ["qi2", "ideogram4.6"].includes((state.gen_settings.generation_mode || "").toLowerCase());
                         if (key === "background_color" && ["alpha", "transparent"].includes(normalized.trim().toLowerCase())) {
                             const previous = state.gen_settings.previous_background_color;
                             normalized = supportsAlpha ? "Transparent" : ["Green", "Blue"].includes(previous) ? previous : "Green";
@@ -2713,7 +2758,7 @@ app.registerExtension({
                         if (
                             persist
                             && key === "background_color"
-                            && (state.gen_settings.generation_mode || "").toLowerCase() === "qi2"
+                            && supportsAlpha
                             && normalized !== "Transparent"
                         ) {
                             state.gen_settings.previous_background_color = normalized;
@@ -2721,7 +2766,7 @@ app.registerExtension({
                         buttons.forEach(({ btn, value: btnValue }) => {
                             if (key === "background_color" && btnValue === "Transparent") {
                                 btn.disabled = !supportsAlpha;
-                                btn.title = supportsAlpha ? "Native transparency" : "Native transparency requires Qwen Image 2.1";
+                                btn.title = supportsAlpha ? "Native transparency" : "Native transparency requires Qwen Image 2.1 or Ideogram 4.6";
                             }
                             btn.classList.toggle("is-active", btnValue === normalized);
                             btn.setAttribute("aria-pressed", btnValue === normalized ? "true" : "false");
@@ -2752,7 +2797,7 @@ app.registerExtension({
                         getInfo: () => state.character_info,
                         getSecondaryInfo: () => state.character_info.secondary_style ||= { style: "none" },
                         allowSecondary: () => ["anima", "illustrious"].includes(state.gen_settings.generation_mode),
-                        allowNone: () => state.gen_settings.generation_mode !== "qi2",
+                        allowNone: () => state.gen_settings.generation_mode !== "qi2" && state.gen_settings.generation_mode !== "ideogram4.6",
                         save: () => { saveCurrentPromptModeValues(); saveState(); },
                         fetchApi: (...args) => {
                             if (node._vnccsStateRestoreError) throw new Error(node._vnccsStateRestoreError);
@@ -3198,6 +3243,11 @@ app.registerExtension({
 
                 const selectQi2Model = (rel) => {
                     if (!rel) return;
+                    if (state.gen_settings.generation_mode === "ideogram4.6") {
+                        modelPickerOpen["ideogram4.6"] = false;
+                        selectCcAsset("diffusion_model_name", rel);
+                        return;
+                    }
                     const turboModel = isQi2TurboModel(rel);
                     const previousTurboModel = isQi2TurboModel(state.gen_settings.diffusion_model_name);
                     if (rel !== state.gen_settings.diffusion_model_name && (turboModel || previousTurboModel)) {
@@ -3230,13 +3280,16 @@ app.registerExtension({
                     if (vae && ccResolveStatus(vae, "vae") !== "installed") await ccDownloadEntry("vae", vae);
                 };
 
+                const downloadIdeogramBundle = async (cat, entry) => {
+                    for (const [category, file] of ccBundleParts(cat, entry)) {
+                        if (file) await ccDownloadEntry(category, file);
+                    }
+                };
+
                 let ccDownloadDialog = null;
                 const openCcDownload = (cat, entry, download = ccDownloadEntry, start = true) => {
                     ccDownloadDialog?.overlay.remove();
-                    const parts = [[cat, entry]];
-                    if (cat === "models" && ["anima", "qi2"].includes(ccKind(entry))) {
-                        parts.push(["clip", ccAuxEntry("clip", ccKind(entry))], ["vae", ccAuxEntry("vae", ccKind(entry))]);
-                    }
+                    const parts = ccBundleParts(cat, entry);
                     ccDownloadDialog = showModelDownloadDialog(node, showModal, () => parts.map(([category, file]) => {
                         const current = (ccState.config?.[category] || []).find(item => item.name === file?.name) || file;
                         const status = ccState.downloadStatus[ccStatusKey(category, file)] || {};
@@ -3420,6 +3473,7 @@ app.registerExtension({
                     const currentMode = (state.gen_settings.generation_mode || "illustrious").toLowerCase();
                     const isAnimaMode = currentMode === "anima";
                     const isQi2Mode = currentMode === "qi2";
+                    const isIdeogramMode = currentMode === "ideogram4.6";
                     if (els.animaFallback) {
                         els.animaFallback.style.display = "none";
                     }
@@ -3457,22 +3511,23 @@ app.registerExtension({
                     });
                     if (isAnimaMode) ensureAnimaDefaultAux();
 
+                    const family = isIdeogramMode ? "Ideogram4.6" : "QI2";
                     const qi2Models = mergeCcAndLocalEntries(
-                        ccEntries("models", "QI2", entry => ccType(entry) === "unet"),
+                        ccEntries("models", family, entry => ccType(entry) === "unet"),
                         localAssets.diffusion_models,
                         "diffusion_models",
                         "unet",
-                        "QI2",
+                        family,
                     );
                     renderModelPicker({
                         containerEl: els.qi2ModelCards,
                         entries: qi2Models,
                         cat: "models",
                         key: "diffusion_model_name",
-                        mode: "qi2",
-                        emptyText: "No Qwen Image 2.1 diffusion models found.",
+                        mode: isIdeogramMode ? currentMode : "qi2",
+                        emptyText: isIdeogramMode ? "No Ideogram 4.6 diffusion models found." : "No Qwen Image 2.1 diffusion models found.",
                         onSelect: rel => selectQi2Model(rel),
-                        onDownload: downloadQi2Bundle,
+                        onDownload: isIdeogramMode ? downloadIdeogramBundle : downloadQi2Bundle,
                     });
                     const currentQi2 = String(state.gen_settings.diffusion_model_name || "").replace(/\\/g, "/");
                     if (isQi2Mode && !currentQi2 && qi2Models[0] && ccState.config) {
@@ -3497,7 +3552,7 @@ app.registerExtension({
                         }
                     }
                     if (els.illustriousLoraCards) {
-                        if (isAnimaMode || isQi2Mode) {
+                        if (isAnimaMode || isQi2Mode || isIdeogramMode) {
                             els.illustriousLoraCards.innerHTML = "";
                             els.illustriousLoraCards.style.display = "none";
                         } else {
@@ -3543,9 +3598,9 @@ app.registerExtension({
                             els.illustriousModelCards.appendChild(empty);
                         }
                     }
-                    if (els.qi2Models) els.qi2Models.style.display = isQi2Mode ? "flex" : "none";
+                    if (els.qi2Models) els.qi2Models.style.display = isQi2Mode || isIdeogramMode ? "flex" : "none";
                     if (els.animaModels) els.animaModels.style.display = isAnimaMode ? "flex" : "none";
-                    if (els.illustriousModels) els.illustriousModels.style.display = !isAnimaMode && !isQi2Mode ? "flex" : "none";
+                    if (els.illustriousModels) els.illustriousModels.style.display = currentMode === "illustrious" ? "flex" : "none";
                     if (view) els._ui.restoreView(view);
                 };
 
@@ -3882,7 +3937,7 @@ app.registerExtension({
                     const character = state.character;
                     const mode = (state.gen_settings.generation_mode || "illustrious").toLowerCase();
                     // Build and skin fields have no presets in the pre-3.2 catalog.
-                    const catalogKey = mode === "qi2" || ["body", "skin_color"].includes(fieldKey) ? "creator_v2" : "legacy";
+                    const catalogKey = ["qi2", "ideogram4.6"].includes(mode) || ["body", "skin_color"].includes(fieldKey) ? "creator_v2" : "legacy";
                     const currentRequest = beginCharacterWizardRequest();
                     const isCurrent = () => currentRequest() && !node._vnccsStateRestoreError && state.character === character
                         && (state.gen_settings.generation_mode || "illustrious").toLowerCase() === mode;
@@ -3918,7 +3973,7 @@ app.registerExtension({
                         const description = document.createElement("p");
                         description.className = "vnccs-creator-preset-description";
                         description.setAttribute("aria-live", "polite");
-                        description.textContent = fieldKey === "race" && mode === "qi2"
+                        description.textContent = fieldKey === "race" && ["qi2", "ideogram4.6"].includes(mode)
                             ? "Choose a species to see its features. These descriptions are added automatically to the prompt. Combine species for hybrids; custom traits take priority."
                             : "Choose the traits you need. Custom text remains editable in the character field.";
                         const content = document.createElement("div");
@@ -4118,7 +4173,8 @@ app.registerExtension({
                 els.modeTabRow = tabRow;
                 els.modeTabs = {};
                 [
-                    ["qi2", "Qwen Image 2.1"],
+                    ["qi2", "Qwen Image"],
+                    ["ideogram4.6", "Ideogram"],
                     ["anima", "ANIMA"],
                     ["illustrious", "Illustrious"],
                 ].forEach(([value, label]) => {
@@ -4194,15 +4250,19 @@ app.registerExtension({
                 promptEnhancementBadge.className = "vnccs-creator-model-card-badge ok";
                 const promptEnhancementLabel = document.createElement("div");
                 promptEnhancementLabel.className = "vnccs-creator-model-card-name";
-                promptEnhancementLabel.textContent = "Prompt Enhancement";
                 const promptEnhancementStatus = document.createElement("div");
                 const promptEnhancementToggle = document.createElement("label");
                 promptEnhancementToggle.className = "vnccs-creator-toggle vnccs-creator-model-card-toggle";
                 promptEnhancementToggle.onclick = event => event.stopPropagation();
                 const promptEnhancementInput = document.createElement("input");
                 promptEnhancementInput.type = "checkbox";
-                promptEnhancementInput.setAttribute("aria-label", "Prompt Enhancement");
                 promptEnhancementInput.setValue = enabled => {
+                    const magic = state.gen_settings.generation_mode === "ideogram4.6";
+                    promptEnhancementLabel.textContent = magic ? "Magic Prompt" : "Prompt Enhancement";
+                    promptEnhancementInput.setAttribute("aria-label", promptEnhancementLabel.textContent);
+                    setHelpText(promptEnhancementRow, magic
+                        ? "Rewrite the character prompt with Ideogram 4.6 Magic Prompt. Disable to use the structured prompt directly."
+                        : helpFor("qi2_prompt_enhancement"));
                     promptEnhancementInput.checked = enabled;
                     promptEnhancementRow.classList.toggle("is-selected", enabled);
                     promptEnhancementStatus.className = "vnccs-creator-model-card-status" + (enabled ? " ok" : "");
@@ -4213,6 +4273,7 @@ app.registerExtension({
                     state.gen_settings.qi2_prompt_enhancement = event.target.checked;
                     promptEnhancementInput.setValue(event.target.checked);
                     saveState();
+                    if (state.gen_settings.generation_mode === "ideogram4.6") renderControlCenterCards();
                 };
                 promptEnhancementInput.onclick = event => event.stopPropagation();
                 promptEnhancementRow.onclick = () => {
@@ -4744,6 +4805,7 @@ app.registerExtension({
                                     aesthetics: MODE_PROMPT_DEFAULTS.anima.aesthetics,
                                     negative_prompt: MODE_PROMPT_DEFAULTS.anima.negative_prompt,
                                 },
+                                "ideogram4.6": { ...MODE_PROMPT_DEFAULTS["ideogram4.6"] },
                                 qi2: {
                                     ...MODE_PROMPT_DEFAULTS.qi2,
                                     aesthetics: MODE_PROMPT_DEFAULTS.qi2.aesthetics,
@@ -4987,7 +5049,7 @@ app.registerExtension({
                         return;
                     }
                     const mode = (state.gen_settings.generation_mode || "illustrious").toLowerCase();
-                    const family = mode === "qi2" ? "QI2" : mode === "anima" ? "Anima" : "Illustrious";
+                    const family = mode === "ideogram4.6" ? "Ideogram4.6" : mode === "qi2" ? "QI2" : mode === "anima" ? "Anima" : "Illustrious";
                     const key = mode === "illustrious" ? "ckpt_name" : "diffusion_model_name";
                     const modelKind = mode === "illustrious" ? null : family;
                     const modelType = entry => mode === "illustrious"
@@ -4998,7 +5060,8 @@ app.registerExtension({
                         const entry = ccEntries("models", modelKind, modelType).find(item => ccRelPath(item) === selected)
                             || { name: selected, kind: family, local_path: `models/${mode === "illustrious" ? "checkpoints" : "diffusion_models"}/${selected}`,
                                 status: localAssetHas(key, selected) ? "installed" : "missing" };
-                        openCcDownload("models", entry, mode === "anima" ? downloadAnimaBundle : mode === "qi2" ? downloadQi2Bundle : ccDownloadEntry, false);
+                        openCcDownload("models", entry, mode === "ideogram4.6" ? downloadIdeogramBundle
+                            : mode === "anima" ? downloadAnimaBundle : mode === "qi2" ? downloadQi2Bundle : ccDownloadEntry, false);
                         return;
                     }
                     node._randomizeSeedIfNeeded();

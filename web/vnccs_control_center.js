@@ -26,11 +26,13 @@ const DEFAULT_MODEL_CFG = 1.0;
 const DEFAULT_MODEL_SCHEDULER = "simple";
 const PENDING_DEPENDENCY_INSTALLS_KEY = "vnccs-control-center-pending-dependency-installs";
 const DEFAULT_QI2_MODEL = "Qwen Image 2.1 INT8 ConvRot";
+const IDEOGRAM_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy";
 const QI2_TURBO_MODEL_NAME = "qwen_image_2.1_turbo_int8_convrot.safetensors";
 const MODEL_FAMILIES = [
     { kind: "QI2", label: "Qwen Image 2.1", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 25, cfg: 3, sampler: "euler" },
     { kind: "Klein9b", label: "Flux Klein9b", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 4, sampler: "euler" },
     { kind: "MiniMaxH3", label: "MiniMax H3", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 8, sampler: "res_multistep" },
+    { kind: "Ideogram4.6", label: "Ideogram 4.6", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 12, cfg: 1, sampler: "euler", scheduler: "ideogram4" },
 ];
 
 // ─── CSS injection (once per page load) ──────────────────────────────────────
@@ -169,6 +171,7 @@ ${SAKURA_INTERACTION_CSS}
 
 /* Scroll */
 .vnccs-cc-content {
+    container-type: inline-size;
     position: relative;
     display: flex;
     flex: 1;
@@ -209,7 +212,7 @@ ${SAKURA_INTERACTION_CSS}
 .vnccs-cc-loading-intro { padding: 8px 4px; }
 .vnccs-cc-loading-title { font-size: 12px; font-weight: 700; color: #e8e8f0; }
 .vnccs-cc-loading-hint { margin-top: 5px; font-size: 10px; color: var(--vnccs-cc-muted); }
-.vnccs-cc-loading-tabs { display: flex; gap: 6px; }
+.vnccs-cc-loading-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .vnccs-cc-loading-tabs > * { flex: 1; height: 30px; }
 .vnccs-cc-loading-block {
     display: flex;
@@ -518,15 +521,36 @@ ${SAKURA_INTERACTION_CSS}
     color: #9da3b8;
     text-align: center;
 }
+.vnccs-cc-gated {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 8px;
+    padding: 7px 9px;
+    margin-bottom: 6px;
+    border: 1px solid rgba(255,143,163,0.2);
+    border-radius: 8px;
+    background: #19161f;
+    font-size: 11px;
+    line-height: 1.45;
+}
+.vnccs-cc-gated a { color: var(--vnccs-cc-accent); text-decoration: none; }
+.vnccs-cc-gated [role="status"] { flex-basis: 100%; color: #ccc8d5; }
+.vnccs-cc-gated.is-error { border-color: var(--vnccs-cc-accent); }
+.vnccs-cc-gated.is-error strong { color: var(--vnccs-cc-accent); }
 .vnccs-cc-family-tabs {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 5px;
     padding: 6px;
     margin-bottom: 6px;
     border: 1px solid rgba(255,255,255,0.07);
     border-radius: 8px;
     background: #111119;
+}
+@container (max-width: 390px) {
+    .vnccs-cc-family-tabs, .vnccs-cc-loading-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .vnccs-cc-family-tab {
     min-width: 0;
@@ -1570,7 +1594,7 @@ class VNCCSControlCenterWidget {
             .map(entry => entry.type)
             .filter(Boolean));
         available.add("custom");
-        if (activeKind === "QI2") available.add("unet");
+        if (activeKind === "QI2" || activeKind === "Ideogram4.6") available.add("unet");
         const preferredTabs = preferred.filter(type => available.has(type));
         return preferredTabs.length ? preferredTabs : Array.from(available);
     }
@@ -1700,6 +1724,7 @@ class VNCCSControlCenterWidget {
         if (this._activeKind() === "QI2") {
             return type === "unet" ? (variants[0]?.name || DEFAULT_QI2_MODEL) : "";
         }
+        if (this._activeKind() === "Ideogram4.6" && type === "unet") return variants[0]?.name || "";
         return "";
     }
 
@@ -1800,6 +1825,10 @@ class VNCCSControlCenterWidget {
             scheduler: DEFAULT_MODEL_SCHEDULER,
             ...(this.state.model_params_by_kind[kind] || {}),
         };
+        if (kind === "Ideogram4.6") {
+            this.state.model_params_by_kind[kind].cfg = family.cfg;
+            this.state.model_params_by_kind[kind].scheduler = family.scheduler;
+        }
         return this.state.model_params_by_kind[kind];
     }
 
@@ -1887,7 +1916,7 @@ class VNCCSControlCenterWidget {
         const selectedKind = this._selectedKind();
         const options = [];
         for (const entry of this.config.lora) {
-            if (entry.custom || this._isTurboLora(entry) || !this._isHelperLora(entry)) continue;
+            if (entry.custom || entry.pipe_option === false || this._isTurboLora(entry) || !this._isHelperLora(entry)) continue;
             if (!this._exactKind(entry, selectedKind)) continue;
             const norm = (entry.local_path || "").replace(/\\/g, "/");
             const rel = norm.startsWith("models/loras/") ? norm.slice("models/loras/".length) : norm.split("/").pop();
@@ -3348,6 +3377,43 @@ class VNCCSControlCenterWidget {
         });
     }
 
+    _renderIdeogramNotice() {
+        const notice = document.createElement("div");
+        notice.className = "vnccs-cc-gated";
+        const title = document.createElement("strong");
+        title.textContent = "ⓘ Gated model";
+        const link = document.createElement("a");
+        link.className = "vnccs-cc-btn";
+        link.href = `https://huggingface.co/${IDEOGRAM_REPO}`;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.dataset.focusKey = "ideogram-repository";
+        link.textContent = "Hugging Face ↗";
+        link.ariaLabel = "Open the Ideogram 4.6 repository on Hugging Face";
+        const message = document.createElement("span");
+        message.setAttribute("role", "status");
+        notice.append(title, link, message);
+        this.scrollArea.appendChild(notice);
+        this._updateIdeogramNotice();
+    }
+
+    _updateIdeogramNotice() {
+        const notice = this.scrollArea.querySelector(".vnccs-cc-gated");
+        if (!notice) return;
+        const model = this.config.models?.find(entry => entry.hf_repo === IDEOGRAM_REPO);
+        notice.style.display = ["installed", "outdated"].includes(model?.status) ? "none" : "";
+        const denied = ["models", "lora"].flatMap(cat => (this.config[cat] || [])
+            .filter(entry => entry.hf_repo === IDEOGRAM_REPO
+                && this.dlStatus[`cc_${cat}_${entry.name}`]?.code === "gated_model")
+            .map(entry => entry.name));
+        notice.classList.toggle("is-error", denied.length > 0);
+        const message = notice.querySelector("span");
+        const text = denied.length
+            ? `Access denied for ${denied.join(" and ")}. Sign in on Hugging Face, accept the terms, then click Download again.`
+            : "Sign in on Hugging Face and accept the terms for Ideogram 4.6 and its Magic Prompt LoRA.";
+        if (message.textContent !== text) message.textContent = text;
+    }
+
     _renderContent() {
         this.scrollArea.innerHTML = "";
 
@@ -3370,6 +3436,7 @@ class VNCCSControlCenterWidget {
         }
 
         this.scrollArea.appendChild(this._renderFamilyTabs());
+        if (this._activeKind() === "Ideogram4.6") this._renderIdeogramNotice();
         if (this.state.unsupported_model_kind === "QIE2511") {
             const notice = document.createElement("div");
             notice.className = "vnccs-cc-params";
@@ -4192,8 +4259,9 @@ class VNCCSControlCenterWidget {
 
         panel.appendChild(field("Steps",
             this._numInput(mp.steps, 1, 200, 1, v => this._modelParamsSave({ steps: v }))));
-        panel.appendChild(field("CFG",
-            this._numInput(mp.cfg, 0, 30, 0.5, v => this._modelParamsSave({ cfg: v }))));
+        const cfg = this._numInput(mp.cfg, 0, 30, 0.5, v => this._modelParamsSave({ cfg: v }));
+        cfg.disabled = family.kind === "Ideogram4.6";
+        panel.appendChild(field("CFG", cfg));
 
         return panel;
     }
@@ -4220,8 +4288,11 @@ class VNCCSControlCenterWidget {
 
         panel.appendChild(field("Sampler",
             this._sel("vnccs-cc-sampler", this._samplers, mp.sampler, v => this._modelParamsSave({ sampler: v }))));
-        panel.appendChild(field("Scheduler",
-            this._sel("vnccs-cc-scheduler", this._schedulers, mp.scheduler, v => this._modelParamsSave({ scheduler: v }))));
+        const fixedScheduler = this._familyDefinition().scheduler;
+        const scheduler = this._sel("vnccs-cc-scheduler", fixedScheduler ? [fixedScheduler] : this._schedulers,
+            mp.scheduler, v => this._modelParamsSave({ scheduler: v }));
+        scheduler.disabled = Boolean(fixedScheduler) || scheduler.disabled;
+        panel.appendChild(field("Scheduler", scheduler));
 
         return panel;
     }
@@ -4618,6 +4689,7 @@ class VNCCSControlCenterWidget {
     // ── Progress bar helper ───────────────────────────────────────────────────
 
     _updateDownloadIndicators() {
+        if (this.state.active_kind === "Ideogram4.6") this._updateIdeogramNotice();
         for (const card of this.scrollArea.querySelectorAll("[data-download-key]")) this._updateDownloadCard(card);
     }
 

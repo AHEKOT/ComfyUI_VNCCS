@@ -1,5 +1,7 @@
 """Project wrapper around the installed Pose Studio node."""
 
+from ..operation_logger import log_event, log_prompts
+
 
 def studio_node():
     import nodes
@@ -43,6 +45,10 @@ class VNCCS_PoseManager:
 
     def generate(self, **kwargs):
         studio = studio_node()()
+        log_event("pose_generation", component="Pose Manager", reference=kwargs.get("pose_image") is not None,
+                  animation_batch=kwargs.get("animation_image_batch", False))
+        if kwargs.get("camera_prompt"):
+            log_prompts("Camera", component="Pose Manager", user=kwargs["camera_prompt"])
         result = studio.generate(**kwargs)
         self.OUTPUT_IS_LIST = studio.OUTPUT_IS_LIST
         return result

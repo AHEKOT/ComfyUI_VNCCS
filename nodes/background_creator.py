@@ -25,7 +25,7 @@ from PIL import Image, ImageOps
 
 from .runtime_cleanup import inference_lock, cleanup_runtime
 from .runtime_model_download import ensure_runtime_model
-from ..operation_logger import log_event
+from ..operation_logger import log_event, log_stage, logged_operation
 from ..utils import staged_image_batch, remove_library_directory
 from . import background_storage
 
@@ -900,6 +900,7 @@ def style_catalog():
             "preview_directory": str(STYLE_PREVIEWS_DIR)}
 
 
+@logged_operation("BackgroundCreator", "style_preview")
 def generate_style_preview(payload):
     from .character_styles import save_style_preview, save_user_style_preview, style_preview_path
     style_id = payload.get("style_id", "")
@@ -1045,8 +1046,11 @@ def configuration() -> dict[str, Any]:
 
 def _load_clip(model_type="qi2"):
     assets = MOSS_ASSETS if model_type == "moss" else ASSETS
-    return _call_comfy_node("CLIPLoader", clip_name=_asset_name("text_encoders", assets["text_encoders"]),
-                            type="moss_image" if model_type == "moss" else "qwen_image", device="default")[0]
+    name = _asset_name("text_encoders", assets["text_encoders"])
+    clip = _call_comfy_node("CLIPLoader", clip_name=name,
+                           type="moss_image" if model_type == "moss" else "qwen_image", device="default")[0]
+    log_event("model_loaded", component="BackgroundCreator", role="Text encoder", model=name)
+    return clip
 
 
 def _load_assets(model_name=ASSETS["diffusion_models"], model_type="qi2"):
@@ -1058,7 +1062,8 @@ def _load_assets(model_name=ASSETS["diffusion_models"], model_type="qi2"):
                 for category, name in assets.items())
     signature = (key, tuple(_model_file_signature(folder_paths.get_full_path(category, name) or "")
                             for category, name in zip(assets, key)))
-    if _ASSET_CACHE is None or _ASSET_CACHE[0] != signature:
+    cached = _ASSET_CACHE is not None and _ASSET_CACHE[0] == signature
+    if not cached:
         model = _call_comfy_node("UNETLoader", unet_name=key[0], weight_dtype="default")[0]
         clip = _load_clip(model_type)
         vae = _call_comfy_node("VAELoader", vae_name=key[2])[0]
@@ -1067,6 +1072,8 @@ def _load_assets(model_name=ASSETS["diffusion_models"], model_type="qi2"):
         _, model, vae = _ASSET_CACHE
         # Qwen3-VL generation mutates shared CLIP internals; clone() cannot isolate them.
         clip = _load_clip(model_type)
+    for role, name in (("Diffusion model", key[0]), ("VAE", key[2])):
+        log_event("model_loaded", component="BackgroundCreator", role=role, model=name, cache="hit" if cached else None)
     return model.clone(), clip, vae
 
 
@@ -1167,6 +1174,10 @@ def _json_object(value: str) -> dict[str, Any]:
 
 
 def _generate_text(clip, prompt: str, system_prompt: str, *, draw_id=None, context="Prompt enhancement") -> str:
+    sampling = TEXT_GENERATION["sampling_mode"]
+    log_event("generation_settings", component="BackgroundCreator", context=context,
+              max_length=TEXT_GENERATION["max_length"], temperature=sampling["temperature"],
+              top_k=sampling["top_k"], top_p=sampling["top_p"], seed=sampling["seed"])
     log_event("text_generation_input", component="Background Creator", node_id=draw_id, context=context,
               prompt=prompt, system_prompt=system_prompt, truncate=False,
               display_text=f"System prompt:\n{system_prompt}\n\nUser prompt:\n{prompt}")
@@ -1255,6 +1266,9 @@ def generate_image(editor: dict[str, Any], draw_id: str, cancel_event):
                 continue
             model, clip = _call_comfy_node("LoraLoader", model=model, clip=clip, lora_name=item["name"],
                                           strength_model=item["strength"], strength_clip=item["strength"])[:2]
+            if item["strength"]:
+                log_event("lora_applied", component="BackgroundCreator", model=item["name"],
+                          strength=item["strength"], clip_strength=item["strength"])
             _check_cancel(cancel_event)
         if settings["turbo"]:
             from .character_generator import apply_viggle_turbo_lora
@@ -1262,6 +1276,12 @@ def generate_image(editor: dict[str, Any], draw_id: str, cancel_event):
         if not moss:
             model = _call_comfy_node("QwenImage21Cache", model=model, device=settings["cache_device"],
                                      dtype=settings["cache_dtype"])[0]
+        log_event("generation_settings", component="BackgroundCreator", context="Background generation",
+                  width=width, height=height, resolution_mp=settings["resolution_mp"], aspect=editor["aspect"],
+                  prompt_enhancement=settings["prompt_enhance"], seed=settings["seed"], steps=settings["steps"],
+                  cfg=settings["cfg"], sampler="euler" if settings["turbo"] else settings["sampler"],
+                  scheduler="Viggle Turbo" if settings["turbo"] else settings["scheduler"], denoise=1.0,
+                  cache_device=None if moss else settings["cache_device"], cache_dtype=None if moss else settings["cache_dtype"])
         if settings["prompt_enhance"]:
             _stage(draw_id, cancel_event, "conditioning", 0.18, "Enhancing the background prompt")
             enhanced = _generate_text(clip, prompt,
@@ -1289,6 +1309,7 @@ def generate_image(editor: dict[str, Any], draw_id: str, cancel_event):
             positive, negative = encoded[:2]
             latent = _call_comfy_node("EmptyLatentImage", width=width, height=height, batch_size=1)[0]
         _stage(draw_id, cancel_event, "sampling", 0.35, "Rendering the background")
+        log_stage("sampling", component="BackgroundCreator")
         with _report_comfy_sampling_progress(draw_id, settings["steps"], cancel_event):
             if settings["turbo"]:
                 from .qi2_viggle import viggle_turbo_sigmas
@@ -1450,7 +1471,7 @@ def _job_public(job):
 def _emit(job, stage, progress, message):
     with _JOBS_LOCK:
         job.update(stage=stage, progress=progress, message=message)
-    log_event("background_stage", component="Background Creator", job_id=job["job_id"],
+    log_event("background_stage", component="Background Creator", level="debug", job_id=job["job_id"],
               stage=stage, progress=progress, message=message)
 
 
@@ -1463,7 +1484,8 @@ def _run_job(job, callback):
         job["status"] = "running"
     try:
         _check_job_cancel(job)
-        result = callback(job)
+        action = "wizard" if job.get("action") == "wizard" else "preview"
+        result = logged_operation("BackgroundCreator", action)(callback)(job)
         # An acknowledged disk commit wins over a late cancellation.
         with _JOBS_LOCK:
             job.update(result=result, status="completed")
@@ -1475,7 +1497,6 @@ def _run_job(job, callback):
     except Exception as error:
         with _JOBS_LOCK:
             job.update(status="failed", error=str(error))
-        log_event("error", component="Background Creator", job_id=job["job_id"], error=str(error))
         _emit(job, "failed", job.get("progress", 0), "Generation failed")
 
 
@@ -1545,8 +1566,11 @@ def _run_background(state, draw_id):
             log_event("prompts", component="Background Creator", node_id=draw_id, context="Cached background",
                       background_id=background_id, image_id=selected, positive=settings.get("prompt"), negative=settings.get("negative", ""),
                       truncate=False, display_text=f"Positive prompt:\n{settings.get('prompt', 'Saved prompt not recorded for this preview.')}\n\nNegative prompt:\n{settings.get('negative', '')}")
+        outcome = {"generated": "Generated a new background", "cache": "Reused the cached background",
+                   "upload": "Used the uploaded background"}[source]
         log_event("background_output", component="Background Creator", node_id=draw_id, background_id=background_id,
-                  image_id=selected, source=source, inference_skipped=source != "generated")
+                  image_id=selected, source=source, inference_skipped=source != "generated",
+                  message=f"{outcome} for {document['name']}.")
         return {"ui": {"background_preview": [{"background_id": background_id, "image_id": selected, "source": source,
                                                 "revision": document["revision"],
                                                 "request_image_id": requested_image, "editor": state.get("editor", editor)}]},
@@ -1600,6 +1624,7 @@ class VNCCS_BackgroundCreator:
         metadata = {name: document.get(name) for name in ("editor", "selected_image_id", "archived", "_recovery")}
         return json.dumps([metadata, selected, _model_file_signature(path or ""), key], sort_keys=True)
 
+    @logged_operation("BackgroundCreator", "workflow")
     def create_background(self, seed=0, background_data=EMPTY_STATE, unique_id=None):
         state = parse_state(background_data)
         if state.get("background_id"):

@@ -644,7 +644,7 @@ ${SAKURA_THEME_CSS}
 }
 .ems-tab-row {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
 }
 .ems-tab,
@@ -1220,6 +1220,14 @@ app.registerExtension({
                                 { name: "", strength: 1.0 }
                             ]
                         },
+                        "ideogram4.6": {
+                            diffusion_model_name: "ideogram_4.6_int8_convrot.safetensors",
+                            clip_name: QI2_CLIP_NAME, vae_name: "flux2-klein-rgba-vae.safetensors",
+                            clip_type: "ideogram4", sampler: "euler", scheduler: "ideogram4",
+                            steps: 12, cfg: 1, seed: initialSharedSeed, seed_mode: "fixed",
+                            turbo_enabled: false, dmd_lora_name: "",
+                            lora_stack: Array.from({ length: 5 }, () => ({ name: "", strength: 1.0 })),
+                        },
                         qi2: {
                             diffusion_model_name: QI2_MODEL_NAME,
                             clip_name: QI2_CLIP_NAME,
@@ -1380,10 +1388,19 @@ app.registerExtension({
                     });
                     return merged;
                 };
+                const ccBundleParts = (cat, entry) => {
+                    const kind = ccKind(entry);
+                    const parts = [[cat, entry]];
+                    if (cat === "models" && ["anima", "qi2", "ideogram4.6"].includes(kind)) {
+                        parts.push(["clip", ccAuxEntry("clip", kind)], ["vae", ccAuxEntry("vae", kind)]);
+                        if (kind === "ideogram4.6") {
+                            parts.push(["lora", ccFirstEntry("lora", kind, item => item.name === "VNCCS RGBA Ideogram 4.6")]);
+                        }
+                    }
+                    return parts;
+                };
                 const ccResolveStatus = (entry, cat) => {
-                    const files = cat === "models" && ["anima", "qi2"].includes(ccKind(entry))
-                        ? [[cat, entry], ["clip", ccAuxEntry("clip", ccKind(entry))], ["vae", ccAuxEntry("vae", ccKind(entry))]]
-                        : [[cat, entry]];
+                    const files = ccBundleParts(cat, entry);
                     return files.every(([category, file]) => ["installed", "outdated"].includes(file?.status)
                         && !["queued", "downloading", "error", "auth_required"].includes(ccState.downloadStatus[ccStatusKey(category, file)]?.status))
                         ? "installed" : "missing";
@@ -1395,7 +1412,8 @@ app.registerExtension({
                     const selected = String(profile[category === "clip" ? "clip_name" : "vae_name"] || "").replace(/\\/g, "/");
                     if (!selected) return ccFirstEntry(category, kind);
                     const local = localAssets[category === "clip" ? "text_encoders" : "vae_models"] || [];
-                    const entry = (ccState.config?.[category] || []).find(item => ccRelPath(item) === selected);
+                    const entry = ccFirstEntry(category, kind, item => ccRelPath(item) === selected)
+                        || (ccState.config?.[category] || []).find(item => ccRelPath(item) === selected);
                     return { ...entry, name: entry?.name || selected,
                         local_path: entry?.local_path || `models/${category === "clip" ? "text_encoders" : "vae"}/${selected}`,
                         status: localAssetRelSet(local).has(selected) ? "installed" : entry?.status || "missing" };
@@ -1411,7 +1429,8 @@ app.registerExtension({
                     const hasQi2 = models.some(entry => ccKind(entry) === "qi2" && ccType(entry) === "unet")
                         && clips.some(entry => ccKind(entry) === "qi2")
                         && vaes.some(entry => ccKind(entry) === "qi2");
-                    return hasAnima && hasIllustrious && hasQi2;
+                    return hasAnima && hasIllustrious && hasQi2
+                        && [models, clips, vaes].every(entries => entries.some(entry => ccKind(entry) === "ideogram4.6"));
                 };
 
                 function markNodeDirty() {
@@ -1516,7 +1535,7 @@ app.registerExtension({
                     state.gen.seed_mode = sharedSeedMode;
                     state.gen.mode_settings[mode] = { ...state.gen };
                     delete state.gen.mode_settings[mode].mode_settings;
-                    for (const profileMode of ["illustrious", "anima", "qi2"]) {
+                    for (const profileMode of ["illustrious", "anima", "qi2", "ideogram4.6"]) {
                         const profile = state.gen.mode_settings[profileMode] || { ...GENERATION_DEFAULTS.mode_settings[profileMode] };
                         state.gen.mode_settings[profileMode] = {
                             ...profile,
@@ -1526,13 +1545,13 @@ app.registerExtension({
                     }
 
                     commitWidget(generationSettingsWidget, JSON.stringify(state.gen), callCallback);
-                    commitWidget(modelWidget, mode === "qi2" ? "QI2" : mode === "anima" ? "Anima" : "Illustrious", callCallback);
+                    commitWidget(modelWidget, mode === "ideogram4.6" ? "Ideogram4.6" : mode === "qi2" ? "QI2" : mode === "anima" ? "Anima" : "Illustrious", callCallback);
                     if (styleWidget) commitWidget(styleWidget, promptStyleForMode(mode), callCallback);
                     window.dispatchEvent(new CustomEvent("vnccs-emotion-studio-generation-mode-changed"));
                 }
 
                 function setGenerationMode(mode) {
-                    mode = ["illustrious", "anima", "qi2"].includes(mode) ? mode : "anima";
+                    mode = ["illustrious", "anima", "qi2", "ideogram4.6"].includes(mode) ? mode : "anima";
                     const current = (state.gen.generation_mode || "anima").toLowerCase();
                     const sharedSeed = state.gen.seed ?? initialSharedSeed;
                     const sharedSeedMode = state.gen.seed_mode || "fixed";
@@ -1658,6 +1677,11 @@ app.registerExtension({
 
                 const selectQi2Model = (rel) => {
                     if (!rel) return;
+                    if (state.gen.generation_mode === "ideogram4.6") {
+                        modelPickerOpen["ideogram4.6"] = false;
+                        selectCcAsset("diffusion_model_name", rel);
+                        return;
+                    }
                     const turboModel = isQi2TurboModel(rel);
                     const previousTurboModel = isQi2TurboModel(state.gen.diffusion_model_name);
                     if (rel !== state.gen.diffusion_model_name && (turboModel || previousTurboModel)) {
@@ -1695,13 +1719,16 @@ app.registerExtension({
                     if (vae && ccResolveStatus(vae, "vae") !== "installed") await ccDownloadEntry("vae", vae);
                 };
 
+                const downloadIdeogramBundle = async (cat, entry) => {
+                    for (const [category, file] of ccBundleParts(cat, entry)) {
+                        if (file) await ccDownloadEntry(category, file);
+                    }
+                };
+
                 let ccDownloadDialog = null;
                 const openCcDownload = (cat, entry, download = ccDownloadEntry, start = true) => {
                     ccDownloadDialog?.overlay.remove();
-                    const parts = [[cat, entry]];
-                    if (cat === "models" && ["anima", "qi2"].includes(ccKind(entry))) {
-                        parts.push(["clip", ccAuxEntry("clip", ccKind(entry))], ["vae", ccAuxEntry("vae", ccKind(entry))]);
-                    }
+                    const parts = ccBundleParts(cat, entry);
                     ccDownloadDialog = showModelDownloadDialog(node, (title, content, buttons) => showCommonModal(container, title, content, buttons), () => parts.map(([category, file]) => {
                         const current = (ccState.config?.[category] || []).find(item => item.name === file?.name) || file;
                         const status = ccState.downloadStatus[ccStatusKey(category, file)] || {};
@@ -1980,7 +2007,7 @@ app.registerExtension({
                 const renderModeLoraCards = (containerEl, mode) => {
                     if (!containerEl) return;
                     containerEl.innerHTML = "";
-                    if (mode === "qi2" && isQi2TurboModel(state.gen.diffusion_model_name)) return;
+                    if (mode === "ideogram4.6" || (mode === "qi2" && isQi2TurboModel(state.gen.diffusion_model_name))) return;
                     const kindOk = (entry) => {
                         const kind = ccKind(entry);
                         if (mode === "anima") return kind === "anima";
@@ -2077,6 +2104,7 @@ app.registerExtension({
                     const currentMode = (state.gen.generation_mode || "anima").toLowerCase();
                     const isAnimaMode = currentMode === "anima";
                     const isQi2Mode = currentMode === "qi2";
+                    const isIdeogramMode = currentMode === "ideogram4.6";
 
                     const animaModels = mergeCcAndLocalEntries(
                         ccEntries("models", "Anima", entry => ccType(entry) === "unet"),
@@ -2099,22 +2127,23 @@ app.registerExtension({
                     if (isAnimaMode && !currentAnima && animaModels[0]) selectAnimaModel(ccRelPath(animaModels[0]));
                     if (isAnimaMode) ensureAnimaDefaultAux();
 
+                    const family = isIdeogramMode ? "Ideogram4.6" : "QI2";
                     const qi2Models = mergeCcAndLocalEntries(
-                        ccEntries("models", "QI2", entry => ccType(entry) === "unet"),
+                        ccEntries("models", family, entry => ccType(entry) === "unet"),
                         localAssets.diffusion_models,
                         "diffusion_models",
                         "unet",
-                        "QI2",
+                        family,
                     );
                     renderModelPicker({
                         containerEl: generationEls.qi2ModelCards,
                         entries: qi2Models,
                         cat: "models",
                         key: "diffusion_model_name",
-                        mode: "qi2",
-                        emptyText: "No Qwen Image 2.1 diffusion models found.",
+                        mode: isIdeogramMode ? currentMode : "qi2",
+                        emptyText: isIdeogramMode ? "No Ideogram 4.6 diffusion models found." : "No Qwen Image 2.1 diffusion models found.",
                         onSelect: rel => selectQi2Model(rel),
-                        onDownload: downloadQi2Bundle,
+                        onDownload: isIdeogramMode ? downloadIdeogramBundle : downloadQi2Bundle,
                     });
                     const currentQi2 = String(state.gen.diffusion_model_name || "").replace(/\\/g, "/");
                     if (isQi2Mode && !currentQi2 && qi2Models[0]) selectQi2Model(ccRelPath(qi2Models[0]));
@@ -2144,7 +2173,7 @@ app.registerExtension({
                     if (currentMode === "illustrious" && !currentIllustrious && illustriousCkpts[0]) selectCcAsset("ckpt_name", ccRelPath(illustriousCkpts[0]));
 
                     generationEls.animaModelCards.style.display = isAnimaMode ? "flex" : "none";
-                    generationEls.qi2ModelCards.style.display = isQi2Mode ? "flex" : "none";
+                    generationEls.qi2ModelCards.style.display = isQi2Mode || isIdeogramMode ? "flex" : "none";
                     generationEls.illustriousModelCards.style.display = currentMode === "illustrious" ? "flex" : "none";
                     if (generationEls.animaLoraCards) renderModeLoraCards(generationEls.animaLoraCards, currentMode);
                     ui?.syncSelects();
@@ -2217,15 +2246,26 @@ app.registerExtension({
                     const mode = (state.gen.generation_mode || "anima").toLowerCase();
                     generationEls.tabIllustrious?.classList.toggle("active", mode === "illustrious");
                     generationEls.tabAnima?.classList.toggle("active", mode === "anima");
+                    const isIdeogram = mode === "ideogram4.6";
+                    if (isIdeogram) Object.assign(state.gen, { clip_type: "ideogram4", scheduler: "ideogram4", cfg: 1.0, turbo_enabled: false });
+                    generationEls.tabIdeogram?.classList.toggle("active", isIdeogram);
                     generationEls.tabQi2?.classList.toggle("active", mode === "qi2");
                     ui?.syncSelection(generationEls.tabQi2?.parentElement);
                     if (generationEls.animaModelCards) generationEls.animaModelCards.style.display = mode === "anima" ? "flex" : "none";
-                    if (generationEls.qi2ModelCards) generationEls.qi2ModelCards.style.display = mode === "qi2" ? "flex" : "none";
+                    if (generationEls.qi2ModelCards) generationEls.qi2ModelCards.style.display = mode === "qi2" || isIdeogram ? "flex" : "none";
                     if (generationEls.illustriousModelCards) generationEls.illustriousModelCards.style.display = mode === "illustrious" ? "flex" : "none";
                     if (generationEls.steps) generationEls.steps.value = state.gen.steps ?? "";
                     if (generationEls.cfg) generationEls.cfg.value = state.gen.cfg ?? "";
                     if (generationEls.sampler) generationEls.sampler.value = state.gen.sampler || "euler";
-                    if (generationEls.scheduler) generationEls.scheduler.value = state.gen.scheduler || "normal";
+                    if (generationEls.cfg) generationEls.cfg.disabled = isIdeogram;
+                    if (generationEls.scheduler) {
+                        const scheduler = generationEls.scheduler;
+                        scheduler.disabled = isIdeogram;
+                        const option = scheduler.querySelector('option[value="ideogram4"]');
+                        if (isIdeogram && !option) scheduler.add(new Option("ideogram4", "ideogram4"));
+                        if (!isIdeogram) option?.remove();
+                        scheduler.value = state.gen.scheduler || "normal";
+                    }
                     if (generationEls.seed) generationEls.seed.value = state.gen.seed ?? 0;
                     if (generationEls.seedMode) {
                         const randomize = (state.gen.seed_mode || "fixed") === "randomize";
@@ -2236,7 +2276,7 @@ app.registerExtension({
                     if (generationEls.qi2Cache) generationEls.qi2Cache.style.display = mode === "qi2" ? "grid" : "none";
                     if (generationEls.qi2CacheDevice) generationEls.qi2CacheDevice.value = state.gen.qi2_cache?.device || "gpu";
                     if (generationEls.qi2CacheDtype) generationEls.qi2CacheDtype.value = state.gen.qi2_cache?.dtype || "int8";
-                    if (generationEls.loraHeader) generationEls.loraHeader.innerText = mode === "qi2" ? "Qwen Image 2.1 LoRA Stack" : mode === "anima" ? "Anima LoRA Stack" : "Illustrious LoRA Stack";
+                    if (generationEls.loraHeader) generationEls.loraHeader.innerText = isIdeogram ? "Ideogram 4.6 LoRA Stack" : mode === "qi2" ? "Qwen Image 2.1 LoRA Stack" : mode === "anima" ? "Anima LoRA Stack" : "Illustrious LoRA Stack";
                     if (generationEls.loraSection) generationEls.loraSection.style.display = "flex";
                     if (generationEls.animaLoraCards) renderModeLoraCards(generationEls.animaLoraCards, mode);
                     if (generationEls.loraRows) {
@@ -2502,12 +2542,19 @@ app.registerExtension({
                 const tabQi2 = document.createElement("button");
                 tabQi2.type = "button";
                 tabQi2.className = "ems-tab";
-                tabQi2.innerText = "Qwen Image 2.1";
+                tabQi2.innerText = "Qwen Image";
                 tabQi2.onclick = () => setGenerationMode("qi2");
+                const tabIdeogram = document.createElement("button");
+                tabIdeogram.type = "button";
+                tabIdeogram.className = "ems-tab";
+                tabIdeogram.innerText = "Ideogram";
+                tabIdeogram.onclick = () => setGenerationMode("ideogram4.6");
+                generationEls.tabIdeogram = tabIdeogram;
                 generationEls.tabIllustrious = tabIllustrious;
                 generationEls.tabAnima = tabAnima;
                 generationEls.tabQi2 = tabQi2;
                 tabRow.appendChild(tabQi2);
+                tabRow.appendChild(tabIdeogram);
                 tabRow.appendChild(tabAnima);
                 tabRow.appendChild(tabIllustrious);
                 generationSection.appendChild(tabRow);

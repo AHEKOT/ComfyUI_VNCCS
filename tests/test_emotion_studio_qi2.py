@@ -77,7 +77,7 @@ def test_emotion_selected_model_defaults_do_not_inherit_another_mode(monkeypatch
 
 
 def test_emotion_studio_ui_exposes_qi2_model_cache_and_turbo_controls():
-    assert 'tabQi2.innerText = "Qwen Image 2.1"' in UI_SOURCE
+    assert 'tabQi2.innerText = "Qwen Image"' in UI_SOURCE
     assert 'tabQi2.onclick = () => setGenerationMode("qi2")' in UI_SOURCE
     assert 'qi2CacheTitle.innerText = "Qwen Image 2.1 Cache"' in UI_SOURCE
     assert '["auto", "gpu", "cpu", "off"]' in UI_SOURCE

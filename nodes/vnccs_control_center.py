@@ -1,4 +1,4 @@
-from ..operation_logger import log_event, log_stage, logged_operation
+from ..operation_logger import log_event, log_stage, logged_operation, record_pipe_assets
 
 from .preview_runtime import run_preview_job
 from .runtime_cleanup import inference_stage
@@ -76,6 +76,7 @@ _DOWNLOAD_QUEUE_LOCK = threading.Lock()
 _DOWNLOAD_PROGRESS_LOCK = threading.Lock()
 _CUSTOM_LORAS_FILE = "vnccs_custom_loras.json"
 _PACKAGED_CC_REPO_IDS = {"MIUProject/VNCCS_v3.0"}
+IDEOGRAM_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"
 DEFAULT_QI2_MODEL = "Qwen Image 2.1 INT8 ConvRot"
 QI2_TURBO_MODEL_NAME = "qwen_image_2.1_turbo_int8_convrot.safetensors"
 QI2_CACHE_DEFAULTS = {"device": "gpu", "dtype": "int8"}
@@ -83,6 +84,9 @@ _PIPELINE_LOCAL_LORAS = {
     "clothescore",
     "vnccs clothes core",
     "vnccs pose studio qi2",
+    "vnccs_ig4_posestudio",
+    "vnccs_ig4_rgba",
+    "qwen3vl_8b_ideogram_4.6_magic_prompt_lora",
     "qwen image 2.1 viggle turbo",
     "vnccs clothes core klein9b",
     "vnccs pose studio klein9b",
@@ -867,7 +871,7 @@ def _get_cc_config(repo_id, prefer_remote=False):
                 names = {e.get("name") for e in remote_entries}
                 additions = [
                     e for e in packaged.get(category, [])
-                    if _entry_kind(e) == "qi2" and e.get("name") not in names
+                    if _entry_kind(e) in {"qi2", "ideogram4.6"} and e.get("name") not in names
                 ]
                 data[category] = remote_entries + additions if category == "models" else additions + remote_entries
     # An older remote response must not undo a newer refresh on disk or in memory.
@@ -1273,20 +1277,27 @@ def _model_file_signature(full_path):
     return os.path.realpath(full_path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _cached_model_asset(slot, paths, options, load):
+def _cached_model_asset(slot, paths, options, load, **details):
+    def report(asset, cached=False):
+        if asset is not None:
+            for path in paths:
+                log_event("model_loaded", component="ControlCenter", model=basename_agnostic(path),
+                          cache="hit" if cached else None, **details)
+        return asset
+
     signatures = tuple(_model_file_signature(path) for path in paths)
     if not all(signatures):
-        return load()  # Let the loader report missing or inaccessible files.
+        return report(load())  # Let the loader report missing or inaccessible files.
     key = signatures, options
     # ponytail: one active asset per slot; add a bounded LRU if switching models needs reuse.
     with _MODEL_ASSET_LOCK:
         cached = _MODEL_ASSET_CACHE.get(slot)
         if cached is not None and cached[0] == key:
-            return cached[1]
+            return report(cached[1], cached=True)
         _MODEL_ASSET_CACHE.pop(slot, None)
         asset = load()
         _MODEL_ASSET_CACHE[slot] = key, asset
-        return asset
+        return report(asset)
 
 
 @lru_cache(maxsize=4)
@@ -1307,7 +1318,7 @@ def _load_checkpoint(full_path):
     output = _cached_model_asset("model", (full_path,), ("checkpoint", tuple(embeddings)), lambda:
         comfy.sd.load_checkpoint_guess_config(
             full_path, output_vae=True, output_clip=True, embedding_directory=embeddings,
-        )
+        ), role="Checkpoint (model, CLIP and VAE)"
     )
     return output[0], output[1], output[2]
 
@@ -1325,7 +1336,8 @@ def _load_unet(full_path, settings=None):
     elif weight_dtype == "fp8_e5m2":
         model_options["dtype"] = torch.float8_e5m2
     return _cached_model_asset("model", (full_path,), ("unet", weight_dtype), lambda:
-        comfy.sd.load_diffusion_model(full_path, model_options=model_options)
+        comfy.sd.load_diffusion_model(full_path, model_options=model_options),
+        role="Diffusion model", loader="UNet", precision=weight_dtype
     )
 
 
@@ -1373,7 +1385,16 @@ def _load_gguf(full_path):
                 ) from exc
             raise
         return model
-    return _cached_model_asset("model", (full_path,), ("gguf", loader_cls), load)
+    return _cached_model_asset("model", (full_path,), ("gguf", loader_cls), load,
+                               role="Diffusion model", loader="GGUF")
+
+
+def _model_file_for_load(entry, category):
+    path, exists = _find_model_on_disk(entry["local_path"])
+    if not exists and _entry_kind(entry) == "ideogram4.6":
+        from .ideogram import ensure_ideogram_asset
+        return ensure_ideogram_asset(category, _rel_within_folder(entry["local_path"])), True
+    return path, exists
 
 
 def _load_clips(clip_entries, selected_names):
@@ -1387,20 +1408,30 @@ def _load_clips(clip_entries, selected_names):
         entry = _find_entry(clip_entries, name)
         if not entry:
             raise RuntimeError(f"[VNCCS Control Center] CLIP entry not found: '{name}'")
-        full_path, exists = _find_model_on_disk(entry["local_path"])
+        full_path, exists = _model_file_for_load(entry, "text_encoders")
         if not exists:
             raise RuntimeError(f"[VNCCS Control Center] CLIP not downloaded: '{name}'")
         paths.append(full_path)
         clip_type_str = entry.get("clip_type", clip_type_str)
 
+    embeddings = folder_paths.get_folder_paths("embeddings")
+    if clip_type_str.lower() == "ideogram4":
+        clip_type = getattr(comfy.sd.CLIPType, "IDEOGRAM4", None)
+        if clip_type is None:
+            raise RuntimeError("[VNCCS Control Center] Update ComfyUI to load the Ideogram 4 text encoder.")
+        # Magic Prompt mutates internal Qwen3-VL state shared by CLIP clones.
+        clip = comfy.sd.load_clip(ckpt_paths=paths, embedding_directory=embeddings, clip_type=clip_type)
+        log_event("model_loaded", component="ControlCenter", role="Text encoder",
+                  model=", ".join(map(basename_agnostic, paths)), clip_type=clip_type_str)
+        return clip
     clip_type = getattr(
         comfy.sd.CLIPType,
         clip_type_str.upper(),
         comfy.sd.CLIPType.STABLE_DIFFUSION,
     )
-    embeddings = folder_paths.get_folder_paths("embeddings")
     return _cached_model_asset("clip", paths, (clip_type, tuple(embeddings)), lambda:
-        comfy.sd.load_clip(ckpt_paths=paths, embedding_directory=embeddings, clip_type=clip_type)
+        comfy.sd.load_clip(ckpt_paths=paths, embedding_directory=embeddings, clip_type=clip_type),
+        role="Text encoder", clip_type=clip_type_str
     )
 
 
@@ -1411,14 +1442,20 @@ def _load_vae(vae_entries, selected_name):
     entry = _find_entry(vae_entries, selected_name)
     if not entry:
         raise RuntimeError(f"[VNCCS Control Center] VAE entry not found: '{selected_name}'")
-    full_path, exists = _find_model_on_disk(entry["local_path"])
+    full_path, exists = _model_file_for_load(entry, "vae")
     if not exists:
         raise RuntimeError(f"[VNCCS Control Center] VAE not downloaded: '{selected_name}'")
+    rgba = _entry_kind(entry) == "ideogram4.6"
     def load():
+        if rgba:
+            from .vnccs_load_vae import load_flux2_klein_rgba_vae
+            return load_flux2_klein_rgba_vae(full_path)
         sd, metadata = comfy.utils.load_torch_file(full_path, return_metadata=True)
         return comfy.sd.VAE(sd=sd, metadata=metadata)
     slot = "audio_vae" if _is_audio_vae_entry(entry) else "vae"
-    return _cached_model_asset(slot, (full_path,), (), load)
+    return _cached_model_asset(slot, (full_path,), (rgba,), load,
+                               role="Audio VAE" if slot == "audio_vae" else "VAE",
+                               loader="VNCCS Load VAE (RGBA)" if rgba else "ComfyUI VAE")
 
 
 def _load_model_block(
@@ -1440,12 +1477,13 @@ def _load_model_block(
             raise RuntimeError("[VNCCS Control Center] Custom CLIP input is not connected.")
         if custom_vae is None:
             raise RuntimeError("[VNCCS Control Center] Custom VAE input is not connected.")
+        log_event("model_loaded", component="ControlCenter", role="Pipeline", model="External model, CLIP and VAE")
         return custom_model, custom_clip, custom_vae
 
     if not model_entry:
         raise RuntimeError("[VNCCS Control Center] No model selected.")
 
-    full_path, exists = _find_model_on_disk(model_entry["local_path"])
+    full_path, exists = _model_file_for_load(model_entry, "diffusion_models")
     if not exists:
         raise RuntimeError(
             f"[VNCCS Control Center] Model not downloaded: '{model_entry['name']}'."
@@ -1481,7 +1519,10 @@ def _apply_lora_standard(model, clip, full_path, strength):
             "delete it and download/copy the LoRA again."
         ) from exc
     clip_strength = strength if clip is not None else 0.0
-    return comfy.sd.load_lora_for_models(model, clip, lora_sd, strength, clip_strength)
+    patched = comfy.sd.load_lora_for_models(model, clip, lora_sd, strength, clip_strength)
+    log_event("lora_applied", component="ControlCenter", model=lora_name,
+              strength=strength, clip_strength=clip_strength)
+    return patched
 
 
 def _apply_loras(model, clip, lora_states, config, model_type, type_settings=None, model_entry=None):
@@ -1491,6 +1532,9 @@ def _apply_loras(model, clip, lora_states, config, model_type, type_settings=Non
         # TECH DEBT: legacy Nunchaku LoRA path disabled. Delete later.
         raise RuntimeError(f"[VNCCS Control Center] {NUNCHAKU_DISABLED_MESSAGE}")
     state_by_name = {item["name"]: item for item in (lora_states or []) if item.get("name")}
+    if _entry_kind(model_entry) == "ideogram4.6":
+        from .ideogram import apply_rgba
+        model = apply_rgba(model)
 
     for entry in entries:
         name = entry.get("name", "")
@@ -1526,7 +1570,6 @@ def _apply_loras(model, clip, lora_states, config, model_type, type_settings=Non
                 f"Enabled LoRA '{name}' is not installed. Restore it or disable it before generating."
             )
 
-        log_event("lora_applied", component="ControlCenter", model=name, strength=strength)
         model, clip = _apply_lora_standard(model, clip, full_path, strength)
 
     return model, clip
@@ -1729,6 +1772,28 @@ def _install_download(temp_path, target_path, model_key, target_model):
                           message="Could not remove model backup", path=backup, error=str(error))
 
 
+def _ideogram_access_error(entry, exc):
+    """Hub can wrap a gated HEAD response in a local cache miss."""
+    if entry.get("hf_repo") != IDEOGRAM_REPO:
+        return None
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if (status in (401, 403) or type(exc).__name__ == "GatedRepoError"
+                or (status is None and re.search(
+                    r"\b(?:gated repo(?:sitory)?|GatedRepoError|(?:401|403) (?:Client Error|Unauthorized|Forbidden))\b",
+                    str(exc), re.I))):
+            return (
+                f"Hugging Face denied access to {entry['hf_path']}. Ideogram 4.6 is gated. "
+                f"Sign in at https://huggingface.co/{IDEOGRAM_REPO} and accept the terms. "
+                "Then return to Control Center and click Download again."
+            )
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
 def _download_worker_loop():
     while True:
         task = _DOWNLOAD_QUEUE.get()
@@ -1809,14 +1874,17 @@ def _download_worker_loop():
             response = getattr(exc, "response", None)
             is_auth_error = getattr(response, "status_code", None) == 401
 
-            message = str(exc)
-            status = "error"
-            if is_auth_error:
+            gated = _ideogram_access_error(target_model, exc)
+            message = gated or str(exc)
+            if not gated and is_auth_error:
                 message = "Authentication required; token-based downloads are disabled"
-            elif "404" in message or "EntryNotFoundError" in message:
+            elif not gated and ("404" in message or "EntryNotFoundError" in message):
                 message = "File not found (404)"
 
-            _DOWNLOAD_STATUS[model_key] = {"status": status, "message": message}
+            result = {"status": "error", "message": message}
+            if gated:
+                result["code"] = "gated_model"
+            _DOWNLOAD_STATUS[model_key] = result
             log_event("download_failed", component="ControlCenter", level="error", model=model_key,
                       error=message, duration_s=round(time.perf_counter() - download_started, 2))
         finally:
@@ -1994,6 +2062,12 @@ def _control_center_selection(repo_id, node_state):
         selection_kind = _normalize_model_kind(active_kind) or _entry_kind(model_entry)
         if not selection_kind and model_entry is None:
             selection_kind = "qi2"
+        if selection_kind == "ideogram4.6" and selected_type in {"", "unet"}:
+            if not model_entry or _entry_kind(model_entry) != selection_kind:
+                model_entry = next((entry for entry in config.get("models", [])
+                                    if _entry_kind(entry) == selection_kind and _entry_type(entry) == "unet"), None)
+            if not model_entry:
+                raise RuntimeError("[VNCCS Control Center] No Ideogram 4.6 UNet in the catalog.")
         if selection_kind == "qi2" and selected_type in {"", "gguf", "unet"}:
             selected_type = "unet"
             if not model_entry or _entry_type(model_entry) != "unet" or _entry_kind(model_entry) != "qi2":
@@ -2048,7 +2122,8 @@ def _control_center_selection(repo_id, node_state):
         if _entry_kind(entry) != "custom" and not _lora_matches_model_kind(entry, model_entry):
             continue
         identity = "".join(c for c in (entry.get("name", "") + basename_agnostic(entry.get("local_path", ""))).lower() if c.isalnum())
-        if entry.get("name") in active or "posestudio" in identity or "clothescore" in identity:
+        if (entry.get("name") in active or "posestudio" in identity or "clothescore" in identity
+                or (_entry_kind(entry) == "ideogram4.6" and _entry_type(entry) == "helper")):
             adapters.append(entry)
     adapter_names = {entry.get("name") for entry in adapters}
     clips = [entry for entry in config.get("clip", []) if entry.get("name") in all_clip_names]
@@ -2065,6 +2140,7 @@ def _control_center_selection(repo_id, node_state):
 
 
 @inference_stage()
+@record_pipe_assets
 def _build_control_center_pipe(
     repo_id,
     node_state,
@@ -2140,11 +2216,18 @@ def _build_control_center_pipe(
     if model_kind == "qi2" and is_qi2_turbo_model(model_entry.get("local_path")):
         default_steps, default_cfg = 8, 1.0
     default_sampler = "res_multistep" if model_kind == "minimaxh3" else None
+    if model_kind == "ideogram4.6":
+        default_steps, default_sampler = 12, "euler"
     pipe.sample_steps = int(model_params.get("steps") or default_steps)
-    pipe.cfg = float(model_params.get("cfg") if model_params.get("cfg") is not None else default_cfg)
     pipe.sampler_name = model_params.get("sampler") or default_sampler
-    pipe.scheduler = model_params.get("scheduler") or DEFAULT_MODEL_SCHEDULER
+    if model_kind == "ideogram4.6":
+        pipe.cfg, pipe.scheduler = 1.0, "ideogram4"
+    else:
+        pipe.cfg = float(model_params.get("cfg") if model_params.get("cfg") is not None else default_cfg)
+        pipe.scheduler = model_params.get("scheduler") or DEFAULT_MODEL_SCHEDULER
 
+    log_event("generation_settings", component="ControlCenter", context="Pipeline settings",
+              steps=pipe.sample_steps, cfg=pipe.cfg, sampler=pipe.sampler_name, scheduler=pipe.scheduler)
     return pipe
 
 
@@ -2351,7 +2434,7 @@ async def cc_add_custom_lora(request):
         return web.json_response({"error": "Invalid repo_id"}, status=400)
     if not rel_path:
         return web.json_response({"error": "LoRA path is required"}, status=400)
-    if kind not in {"Custom", "QI2", "Klein9b", "MiniMaxH3"}:
+    if kind not in {"Custom", "QI2", "Klein9b", "MiniMaxH3", "Ideogram4.6"}:
         return web.json_response({"error": "Unsupported model family"}, status=400)
 
     try:

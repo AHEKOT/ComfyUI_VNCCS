@@ -176,6 +176,30 @@ def test_inactive_assets_do_not_invalidate_execution(monkeypatch, tmp_path):
     assert cc.VNCCS_ControlCenter.IS_CHANGED("test/repo", state) == initial
 
 
+def test_ideogram_keeps_rgba_on_and_refreshes_the_prompt_encoder(monkeypatch, tmp_path):
+    config, paths, state, calls = setup(monkeypatch, tmp_path, "Ideogram4.6")
+    config["clip"][0]["clip_type"] = "ideogram4"
+    config["lora"] = [
+        {"name": name, "type": "Helper", "kind": "Ideogram4.6", "local_path": f"models/loras/{name}.safetensors"}
+        for name in ("RGBA", "Pose Studio", "Magic Prompt")
+    ]
+    state["loras"] = [{"name": "RGBA", "auto_apply": False, "strength": 0},
+                      {"name": "Pose Studio", "auto_apply": True}]
+    monkeypatch.setattr(cc.comfy.sd.CLIPType, "IDEOGRAM4", "ig4", raising=False)
+    monkeypatch.setattr(cc.comfy.sd, "load_clip", lambda **kw: calls.append(kw["clip_type"]) or Asset())
+    monkeypatch.setitem(sys.modules, f"{cc.__package__}.vnccs_load_vae", SimpleNamespace(
+        load_flux2_klein_rgba_vae=lambda path: calls.append(path) or Asset()))
+    monkeypatch.setitem(sys.modules, f"{cc.__package__}.ideogram", SimpleNamespace(
+        apply_rgba=lambda model: calls.append("rgba") or model))
+    first = cc._build_control_center_pipe("test/repo", state)
+    second = cc._build_control_center_pipe("test/repo", state)
+    assert (first.model_kind, first.sample_steps, first.cfg, first.sampler_name, first.scheduler) == (
+        "ideogram4.6", 12, 1.0, "euler", "ideogram4")
+    assert calls == ["model", "ig4", paths[config["vae"][0]["local_path"]], "rgba", "ig4", "rgba"]
+    assert first.vae is second.vae and first.clip.weights is not second.clip.weights
+    assert first.model_cache_key["lora_entries"] == config["lora"]
+
+
 def test_model_builder_waits_for_preview_inference(monkeypatch, tmp_path):
     from nodes.runtime_cleanup import inference_lock
     _config, _paths, state, _calls = setup(monkeypatch, tmp_path)

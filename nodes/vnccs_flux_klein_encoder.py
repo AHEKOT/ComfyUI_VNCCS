@@ -1,7 +1,7 @@
 """Flux Klein conditioning encoder assembled from native ComfyUI nodes."""
 
 from .runtime_cleanup import invoke_node
-from ..operation_logger import log_prompts
+from ..operation_logger import log_event, log_prompts
 
 try:
     import nodes as comfy_nodes
@@ -128,7 +128,7 @@ class VNCCS_Flux_Klein_Encoder:
         batch_size=1,
         align_image1=False,
     ):
-        log_prompts("Flux Klein conditioning", positive=prompt)
+        log_prompts("Flux Klein conditioning", component="Flux Klein Encoder", positive=prompt)
         positive = _call_comfy_node("CLIPTextEncode", clip=clip, text=prompt)[0]
         negative = _call_comfy_node("ConditioningZeroOut", conditioning=positive)[0]
 
@@ -168,6 +168,9 @@ class VNCCS_Flux_Klein_Encoder:
         if first_scaled_image is not None:
             width, height = _image_dimensions(first_scaled_image)
 
+        log_event("encoder_resolution", component="Flux Klein Encoder", encoder="Flux Klein",
+                  megapixels=megapixels if first_scaled_image is not None else None,
+                  width=width, height=height, batch_size=batch_size)
         latent = _call_comfy_node(
             "EmptyFlux2LatentImage",
             width=width,

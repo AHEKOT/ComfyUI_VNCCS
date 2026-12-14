@@ -1,5 +1,5 @@
 """Standalone randomized single-image preview for Character Creator V2 styles."""
-from ..operation_logger import log_event, logged_operation
+from ..operation_logger import log_event, logged_operation, log_prompts
 
 import json
 import math
@@ -206,6 +206,7 @@ def _rewrite_preview_output(clip, info, style_reference):
     fields = _qi2_character_fields(info)
     pe_fields = {key: value for key, value in fields.items() if key not in {"aesthetics", "lora_prompt"}}
     system_prompt = _qi2_prompt_rewriter_system_prompt()
+    log_prompts("Style preview description before rewriting", user=json.dumps(pe_fields, ensure_ascii=False, indent=2))
     generated = _call_comfy_node(
         "TextGenerate", clip=clip,
         prompt=f"{system_prompt}\n\n{QI2_STYLE_REWRITE_RULES}\n\ncharacter_fields:\n"
@@ -382,7 +383,12 @@ class VNCCSStylePreviewTest:
                 diffusion_model, clip, comfy.utils.load_torch_file(lora_path, safe_load=True),
                 settings["dmd_lora_strength"], 0.0,
             )
+            log_event("lora_applied", model=settings["dmd_lora_name"], strength=settings["dmd_lora_strength"], clip_strength=0.0)
 
+        side = round(math.sqrt(settings["target_size"] * 1024) / 8) * 8
+        log_event("generation_settings", mode=mode, style=style_id, background=background_color,
+                  resolution_mp=round(settings["target_size"] / 1024, 1), width=side, height=side,
+                  prompt_enhancement=mode == "qi2")
         positive, negative, prompt = encode_generation_conditioning(
             clip, vae, positive_text, negative_text, settings,
             style_reference=style_reference if mode == "qi2" else "",
@@ -390,7 +396,6 @@ class VNCCSStylePreviewTest:
         )
         if mode == "anima":
             validate_anima_conditioning(positive, negative, settings["clip_name"])
-        side = round(math.sqrt(settings["target_size"] * 1024) / 8) * 8
         latent = create_generation_latent(diffusion_model, side, side, settings)
         sampled = sample_generation_latent(
             model=diffusion_model,
@@ -421,6 +426,7 @@ class VNCCSStylePreviewTest:
         if mode == "anima" or info["age"] >= 18:
             rewrite_clip = load_generation_clip(normalize_gen_settings(QI2_DEFAULTS))
             prompt = _rewrite_preview_output(rewrite_clip, info, style_reference)
+            log_prompts("Rewritten style preview description", positive=prompt)
             del rewrite_clip
         return {
             "ui": {"images": [{"filename": filename, "subfolder": _SUBFOLDER, "type": "output"}]},

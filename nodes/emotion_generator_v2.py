@@ -1,4 +1,4 @@
-from ..operation_logger import log_event, logged_operation
+from ..operation_logger import log_event, logged_operation, log_prompts, record_pipe_assets
 
 import os
 import asyncio
@@ -20,6 +20,7 @@ from ..utils import (
     privileged_route, file_fingerprint, config_path, atomic_output_path, character_storage_lock,
     indexed_pose_paths, is_sprite_archive_dir,
 )
+from . import ideogram
 from .emotion_library import load_emotion_library, save_emotion_library
 from .runtime_cleanup import inference_stage
 from .character_creator_v2 import (
@@ -188,6 +189,7 @@ def default_generation_settings():
         "illustrious": dict(ILLUSTRIOUS_DEFAULTS),
         "anima": dict(ANIMA_DEFAULTS),
         "qi2": dict(QI2_DEFAULTS),
+        "ideogram4.6": dict(ideogram.DEFAULTS),
     })
     return settings
 
@@ -200,6 +202,7 @@ def resolve_generation_seed(gen_settings, seed_resolved=False):
 
 
 @inference_stage()
+@record_pipe_assets
 def build_emotion_pipe(generation_model="Anima", generation_settings="{}"):
     parsed = json.loads(generation_settings) if generation_settings else {}
     if not isinstance(parsed, dict):
@@ -221,7 +224,7 @@ def build_emotion_pipe(generation_model="Anima", generation_settings="{}"):
     seed_resolved = parsed.pop("_vnccs_seed_resolved", False) is True
 
     mode = str(generation_model or parsed.get("generation_mode") or "Anima").lower()
-    if mode not in ("illustrious", "anima", "qi2"):
+    if mode not in ("illustrious", "anima", "qi2", "ideogram4.6"):
         mode = "anima"
 
     if mode == "qi2":
@@ -295,6 +298,14 @@ def build_emotion_pipe(generation_model="Anima", generation_settings="{}"):
             "kind": "Anima",
             "local_path": gen_settings.get("diffusion_model_name", ""),
         }
+    elif mode == "ideogram4.6":
+        pipe.model_entry = {
+            "name": "Ideogram 4.6",
+            "type": "unet",
+            "kind": "Ideogram4.6",
+            "local_path": f"models/diffusion_models/{gen_settings['diffusion_model_name']}",
+        }
+        pipe.model_kind = mode
     elif mode == "qi2":
         cache = gen_settings.get("qi2_cache", {})
         cache = cache if isinstance(cache, dict) else {}
@@ -315,6 +326,9 @@ def build_emotion_pipe(generation_model="Anima", generation_settings="{}"):
             "auto_apply": bool(gen_settings.get("turbo_enabled")),
             "strength": float(gen_settings.get("dmd_lora_strength", 1.0) or 1.0),
         }]
+    log_event("generation_settings", context="Emotion generation settings", mode=mode, seed=seed,
+              steps=pipe.sample_steps, cfg=pipe.cfg, sampler=pipe.sampler_name, scheduler=pipe.scheduler,
+              magic_prompt=False if mode == "ideogram4.6" else None)
     return pipe, seed
 
 
@@ -577,7 +591,7 @@ class EmotionGeneratorV2:
 
         return {
             "required": {
-                "generation_model": (["Illustrious", "Anima", "QI2"], {"default": "Anima"}),
+                "generation_model": (["Illustrious", "Anima", "QI2", "Ideogram4.6"], {"default": "Anima"}),
                 "generation_settings": ("STRING", {"default": json.dumps(default_generation_settings()), "multiline": False}),
                 "prompt_style": (["SDXL Style", "Anima"], {"default": "Anima"}),
                 "character": (characters, {"default": characters[0] if characters else "Character Name"}),
@@ -605,7 +619,11 @@ class EmotionGeneratorV2:
         paths = [config_path(character), emotions_config_path(), user_emotions_config_path()]
         for costume in json.loads(costumes_data):
             paths.extend(list_costume_sprite_paths(character, costume))
-        assets = _generation_file_signatures(normalize_gen_settings({**settings, "generation_mode": mode}))
+        normalized = normalize_gen_settings({**settings, "generation_mode": mode})
+        if mode == "ideogram4.6":
+            # Emotion Studio uses the supplied expression text directly.
+            normalized["qi2_prompt_enhancement"] = False
+        assets = _generation_file_signatures(normalized)
         return json.dumps([[file_fingerprint(path) for path in paths], assets])
 
     @logged_operation("EmotionStudio", "prepare_tasks")
@@ -720,7 +738,7 @@ class EmotionGeneratorV2:
                 if costume_details:
                     face_details = f"{face_details}, {costume_details}" if face_details else costume_details
                 
-                if mode == "qi2":
+                if mode in {"qi2", "ideogram4.6"}:
                     emotion_text = build_anima_emotion_prompt(
                         natural_prompt,
                         emotion_description,
@@ -734,6 +752,7 @@ class EmotionGeneratorV2:
                     # SDXL Style (Original logic)
                     emotion_text = f"({emotion_key}, {emotion_description}), {face_details}"
                 
+                log_prompts(f"{costume} / {emotion_key}", emotion=emotion_text)
                 for sprite_index, _source_path in selected_sprite_paths:
                     emotion_data.append(json.dumps({
                         "emotion_prompt": emotion_text,

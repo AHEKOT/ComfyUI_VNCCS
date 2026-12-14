@@ -235,7 +235,8 @@ def test_creator_logs_readable_prompts_and_only_relevant_settings(creator, caplo
     assert "Resolution: 792 x 1408\n" in message
     assert "Seed: 123 (fixed)\n" in message
     assert "Prompt enhancement: Disabled\n" in message
-    assert "LoRA: Detail.safetensors | Strength: 0.25" in message
+    assert "Resolution scale: 1.0 MP" in message
+    assert "Detail.safetensors" not in message  # Only an applied adapter is reported.
     assert "unrelated-checkpoint" not in message and "generation_defaults_version" not in message
     assert "character_info=" not in message and "settings=" not in message and "\\n" not in message
     positive, negative = creator.CharacterCreatorV2.construct_creator_prompt(info, "qi2")

@@ -106,14 +106,14 @@ for (const mode of ["anima", "illustrious"]) {
     });
 }
 
-test("switching QI2, Anima and Illustrious keeps separate preset caches and authored text", async () => {
+test("switching Creator modes shares the QI2 catalog with Ideogram and preserves authored text", async () => {
     const { context, state, requests, modal } = setup({ hair: "waist-length hair, My Custom Hair" }, { cached: false });
     const row = context.makeField("Hair", "hair");
-    for (const mode of ["qi2", "anima", "illustrious", "qi2"]) {
+    for (const mode of ["qi2", "anima", "illustrious", "ideogram4.6", "qi2"]) {
         state.gen_settings.generation_mode = mode;
         await row.children[2].onclick();
         const chips = modal().content.children[1].children.filter(child => child.tagName === "button");
-        const expected = presetGroups(mode === "qi2" ? catalog : legacy, "hair").flatMap(group => group.items);
+        const expected = presetGroups(["qi2", "ideogram4.6"].includes(mode) ? catalog : legacy, "hair").flatMap(group => group.items);
         assert.deepEqual(chips.map(chip => chip.innerText), expected.map(item => item.label || item.tag));
         modal().actions.find(action => action.text === "APPLY").action(modal().overlay);
         assert.equal(state.character_info.hair, "waist-length hair, My Custom Hair");

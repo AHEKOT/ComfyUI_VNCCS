@@ -1277,6 +1277,7 @@ app.registerExtension({
                 };
 
                 const findConnectedClothesCoreLora = (preferredPath = "") => {
+                    if (getConnectedModelKind().toLowerCase() === "ideogram4.6") return null;
                     const entries = getConnectedControlCenterWidget()?.config?.lora || [];
                     const preferred = normalizeLoraPath(preferredPath).toLowerCase();
                     const compatible = entries.filter(entry =>
@@ -1467,11 +1468,11 @@ app.registerExtension({
                     shoes: "Footwear description used in the clothing prompt.",
                     head: "Headwear and hair accessories, such as hats, ribbons, crowns, or headphones.",
                     face: "Face accessories, such as glasses, mask, piercings, or makeup tied to the outfit.",
-                    background_color: "Sets a solid chroma key background or native transparency for Qwen Image 2.1.",
+                    background_color: "Sets a solid chroma key background or native transparency for Qwen Image 2.1 and Ideogram 4.6.",
                     lora_name: "VNCCS Clothes Core LoRA used to keep outfit generation compatible with this workflow.",
                     seed: "Numeric seed for reproducible clothing previews.",
                     seed_mode: "Toggles fixed seed versus a fresh random seed for each preview.",
-                    qi2_prompt_enhancement: "Rewrites the Generate Clothes prompt with Qwen text generation before QI2 encoding. Disable to send the structured clothes prompt directly."
+                    qi2_prompt_enhancement: "Rewrites the Generate Clothes prompt with Magic Prompt for Ideogram 4.6 or Qwen text generation for QI2. Disable to send the structured clothes prompt directly."
                 };
                 const helpFor = (key, fallback = "") => FIELD_HELP[key] || fallback;
 
@@ -1541,7 +1542,7 @@ app.registerExtension({
                         if (
                             persist
                             && key === "background_color"
-                            && getConnectedModelKind().trim().toLowerCase() === "qi2"
+                            && ["qi2", "ideogram4.6"].includes(getConnectedModelKind().trim().toLowerCase())
                             && normalized !== "Transparent"
                         ) {
                             state.gen_settings.previous_background_color = normalized;
@@ -1574,7 +1575,7 @@ app.registerExtension({
                 const syncResolutionControl = () => {
                     if (!els.target_size) return;
                     const kind = getConnectedModelKind().toLowerCase().replace(/[^a-z0-9]/g, "");
-                    const defaultSize = ["h3", "minimaxh3"].includes(kind) ? 1536 : 1024;
+                    const defaultSize = kind === "ideogram46" ? 3072 : ["h3", "minimaxh3"].includes(kind) ? 1536 : 1024;
                     const size = state.gen_settings.target_size == null ? defaultSize : state.gen_settings.target_size;
                     els.target_size.value = resolutionScaleMegapixels(size).toFixed(1);
                     if (els.target_size_value) {
@@ -1587,7 +1588,7 @@ app.registerExtension({
                     const kind = getConnectedModelKind().trim().toLowerCase();
                     if (!kind || state.gen_settings.background_model_kind === kind) return false;
                     const current = String(state.gen_settings.background_color || "Green");
-                    if (kind === "qi2") {
+                    if (kind === "qi2" || kind === "ideogram4.6") {
                         if (current !== "Transparent") {
                             state.gen_settings.previous_background_color = current;
                         }
@@ -1603,7 +1604,7 @@ app.registerExtension({
                 const syncPromptEnhancementControl = () => {
                     if (!els.promptEnhancementRow || !els.promptEnhancement) return;
                     els.promptEnhancementRow.hidden = !(
-                        getConnectedModelKind().trim().toLowerCase() === "qi2"
+                        ["qi2", "ideogram4.6"].includes(getConnectedModelKind().trim().toLowerCase())
                         && state.activeTab === "generate"
                     );
                     els.promptEnhancement.setValue(state.gen_settings.qi2_prompt_enhancement !== false);
@@ -1628,6 +1629,7 @@ app.registerExtension({
                 const renderClothesCoreLoraCard = (entryOrPath = null) => {
                     const card = els.clothesCoreLoraCard;
                     if (!card) return;
+                    const skipped = getConnectedModelKind().toLowerCase() === "ideogram4.6";
                     let rel = normalizeLoraPath(entryOrPath) || state.gen_settings.lora_name || "";
                     let entry = entryOrPath && typeof entryOrPath === "object"
                         ? entryOrPath
@@ -1637,7 +1639,7 @@ app.registerExtension({
                     if (entry) rel = normalizeLoraPath(entry);
                     const name = entry?.name || (rel ? rel.split(/[\\/]/).pop().replace(/\.safetensors$/i, "") : "VNCCS Clothes Core");
                     const hasLora = !!rel && rel !== "none";
-                    card.classList.toggle("is-missing", !hasLora);
+                    card.classList.toggle("is-missing", !skipped && !hasLora);
                     card.innerHTML = "";
                     const top = document.createElement("div");
                     top.className = "vnccs-clothes-lora-card-top";
@@ -1645,22 +1647,22 @@ app.registerExtension({
                     badge.className = "vnccs-clothes-lora-card-badge";
                     const nameEl = document.createElement("div");
                     nameEl.className = "vnccs-clothes-lora-card-name";
-                    nameEl.innerText = name;
+                    nameEl.innerText = skipped ? "Ideogram 4.6" : name;
                     const status = document.createElement("div");
                     status.className = "vnccs-clothes-lora-card-status";
-                    status.innerText = hasLora ? "Core" : "Missing";
+                    status.innerText = skipped ? "Skipped" : hasLora ? "Core" : "Missing";
                     top.append(badge, nameEl, status);
                     card.appendChild(top);
                     const desc = document.createElement("div");
                     desc.className = "vnccs-clothes-lora-card-desc";
-                    desc.innerText = hasLora ? rel : "Connect VNCCS Control Center with VNCCS Clothes Core.";
+                    desc.innerText = skipped ? "No Clothes Core LoRA." : hasLora ? rel : "Connect VNCCS Control Center with VNCCS Clothes Core.";
                     card.appendChild(desc);
                 };
 
                 const createResolutionControl = () => {
                     const resolutionWrap = document.createElement("label");
                     resolutionWrap.className = "vnccs-clothes-field vnccs-clothes-resolution-field";
-                    setHelpText(resolutionWrap, "Sets the generated image area from 1.0 to 4.0 megapixels while preserving aspect ratio. Auto uses 1.5 MP for H3 and 1.0 MP for other models.");
+                    setHelpText(resolutionWrap, "Sets the generated image area from 1.0 to 4.0 megapixels while preserving aspect ratio. Auto uses 3.0 MP for Ideogram 4.6, 1.5 MP for H3 and 1.0 MP for other models.");
                     const resolutionHead = document.createElement("div");
                     resolutionHead.className = "vnccs-clothes-resolution-head";
                     const resolutionLabel = document.createElement("div");

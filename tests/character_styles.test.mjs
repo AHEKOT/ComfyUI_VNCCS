@@ -234,7 +234,8 @@ test("Creator bypasses the legacy helper cache and renders only the active model
     const catalogs = Object.fromEntries(["qi2", "anima"].map(mode => [mode, JSON.parse(readFileSync(
         new URL(`../character_template/${mode === "qi2" ? "character_styles" : "anima_styles"}.json`, import.meta.url), "utf8"))]));
     const state = { character_info: { style: "none" }, gen_settings: { generation_mode: "anima", seed: 123, steps: 25 },
-        prompt_modes: { anima: { style: "none" }, illustrious: { style: "none" }, qi2: { style: catalogs.qi2.default_style } } };
+        prompt_modes: { anima: { style: "none" }, illustrious: { style: "none" }, qi2: { style: catalogs.qi2.default_style },
+            "ideogram4.6": { style: catalogs.qi2.default_style } } };
     const reads = [], renders = [], cleanups = [];
     const context = createWidgetContext({
         state, node: { id: 42 }, els: {},
@@ -267,17 +268,18 @@ test("Creator bypasses the legacy helper cache and renders only the active model
         context.createField();
         return context.picker;
     });
-    for (const mode of ["anima", "qi2", "illustrious"]) {
+    for (const mode of ["anima", "qi2", "illustrious", "ideogram4.6"]) {
         context.switchMode(mode);
-        const styles = catalogs[mode === "qi2" ? "qi2" : "anima"].groups.flatMap(group => group.styles);
+        const usesQi2Styles = mode === "qi2" || mode === "ideogram4.6";
+        const styles = catalogs[usesQi2Styles ? "qi2" : "anima"].groups.flatMap(group => group.styles);
         assert.equal(find(ctx.picker.root, "vnccs-style-secondary").hidden, true);
-        if (mode !== "qi2") {
+        if (!usesQi2Styles) {
             ctx.picker.setValue(styles[0].id);
             assert.equal(find(ctx.picker.root, "vnccs-style-secondary").hidden, false);
         }
         await find(ctx.picker.root, "vnccs-style-summary").onclick();
         const gallery = find(ctx.host, "vnccs-style-gallery");
-        assert.equal(find(gallery, "vnccs-style-grid").children.length, styles.length + (mode === "qi2" ? 1 : 2));
+        assert.equal(find(gallery, "vnccs-style-grid").children.length, styles.length + (usesQi2Styles ? 1 : 2));
         const generate = walk(gallery).find(el => el.textContent === "Generate all previews");
         assert.equal(generate.hidden, true);
         assert.equal(generate.disabled, false);

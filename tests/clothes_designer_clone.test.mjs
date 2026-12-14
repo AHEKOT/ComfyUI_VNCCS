@@ -147,7 +147,7 @@ test("background buttons update restored QI2 state, preview payload and workflow
     }
 });
 
-test("QI2 Prompt Enhancement toggle persists and is hidden outside Generate Clothes", () => {
+test("QI2 and Ideogram Prompt Enhancement persists and is hidden outside Generate Clothes", () => {
     const harness = setup();
     harness.state.activeTab = "generate";
     let connectedKind = "qi2";
@@ -210,6 +210,10 @@ test("QI2 Prompt Enhancement toggle persists and is hidden outside Generate Clot
     connectedKind = "minimaxh3";
     harness.context.syncPromptEnhancement();
     assert.equal(row.hidden, true);
+    connectedKind = "ideogram4.6";
+    harness.context.syncPromptEnhancement();
+    assert.equal(row.hidden, false);
+    assert.equal(input.checked, false);
 });
 
 test("Prompt Enhancement is rendered directly below Clothes Wizard only in the Generate panel", () => {

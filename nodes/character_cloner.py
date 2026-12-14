@@ -146,7 +146,9 @@ class CharacterCloner:
             with Image.open(source) as opened:
                 if opened.width * opened.height > MAX_GRID_PIXELS:
                     raise ValueError(f"Character references exceed {MAX_GRID_PIXELS:,} source pixels. Use a smaller image.")
-                final_image = pil2tensor(_composite_pil_alpha(ImageOps.exif_transpose(opened), background_color))
+                image = _composite_pil_alpha(ImageOps.exif_transpose(opened), background_color)
+                width, height = image.size
+                final_image = pil2tensor(image)
         except ValueError as error:
             _emit_cloner_validation_error(unique_id, str(error))
             raise
@@ -178,6 +180,8 @@ class CharacterCloner:
                 if not save_config(character_name, config):
                     raise OSError(f"Character Cloner could not save the configuration for '{character_name}'.")
 
+        log_event("reference_loaded", character=character_name, file=os.path.basename(source),
+                  width=width, height=height, background=background_color)
         return (final_image, sheets_path, background_color)
 
 
@@ -261,7 +265,7 @@ Return all keys in a raw JSON object. Do not output the word 'tag' as a value.""
                 model, system_prompt, prompt_instruction, max_length=1024, temperature=0.2, image=reference,
             )
             log_stage("parsing_description", component="Cloner")
-            log_event("wizard_output", component="Cloner", level="debug", output=content)
+            log_event("wizard_output", component="Cloner", output=content, truncate=False)
             if not content or not content.strip():
                 log_event("warning", component="Cloner", level="warning", message='Error: Empty response from LLM')
                 return web.json_response({"error": "INVALID_RESPONSE", "message": "The image wizard returned an empty response. Please try again."}, status=502)

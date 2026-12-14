@@ -1068,7 +1068,8 @@ def _load_assets(model_name=ASSETS["diffusion_models"]):
     global _ASSET_CACHE
     key = tuple(_asset_name(category, model_name if category == "diffusion_models" else name) for category, name in ASSETS.items())
     signature = (key, tuple(_model_file_signature(folder_paths.get_full_path(category, name) or "") for category, name in zip(ASSETS, key)))
-    if _ASSET_CACHE is None or _ASSET_CACHE[0] != signature:
+    cached = _ASSET_CACHE is not None and _ASSET_CACHE[0] == signature
+    if not cached:
         model = _call_comfy_node("UNETLoader", unet_name=key[0], weight_dtype="default")[0]
         clip = _load_clip()
         vae = _call_comfy_node("VAELoader", vae_name=key[2])[0]
@@ -1077,6 +1078,9 @@ def _load_assets(model_name=ASSETS["diffusion_models"]):
         _, model, vae = _ASSET_CACHE
         # Qwen3-VL generation mutates shared CLIP internals; clone() cannot isolate them.
         clip = _load_clip()
+    for role, name in zip(("Diffusion model", "Text encoder", "VAE"), key):
+        log_event("model_loaded", component="CGCreator", role=role, model=name,
+                  cache="hit" if cached and role != "Text encoder" else None)
     return model.clone(), clip, vae
 
 
@@ -1111,9 +1115,9 @@ def apply_generation_lora(model, clip, name, strength, clip_strength=None):
         raise FileNotFoundError(f"Selected LoRA is not installed: {name}. Install it or disable it before generating.")
     import comfy.sd
     state, _metadata = _load_lora_file(path)
-    result = comfy.sd.load_lora_for_models(model, clip, state, strength,
-                                         strength if clip_strength is None else float(clip_strength))
-    log_event("lora_applied", component="CGCreator", path=path,
+    clip_strength = strength if clip_strength is None else float(clip_strength)
+    result = comfy.sd.load_lora_for_models(model, clip, state, strength, clip_strength)
+    log_event("lora_applied", component="CGCreator", model=name, strength=strength, clip_strength=clip_strength, path=path,
               strength_model=strength, model_patch_keys=len(result[0].patches))
     return result
 
@@ -1231,9 +1235,12 @@ def _set_progress(draw_id, stage, value, message):
         _PROGRESS[draw_id] = {"stage": stage, "progress": value, "message": message, "started": started}
         while len(_PROGRESS) > 64:
             _PROGRESS.pop(next(iter(_PROGRESS)))
+    # Keep per-step percentages in the widget. Only announce sampling once.
+    if stage == "sampling" and previous.get("stage") == stage:
+        return
     if message != previous.get("message"):
         log_stage(stage, "done" if value == 1 else "running", component="CGCreator",
-                  current=value, total=1, job_id=draw_id, message=message)
+                  job_id=draw_id, message=message)
 
 
 def progress(draw_id: str) -> dict[str, Any]:
@@ -1436,7 +1443,9 @@ def generate_image(settings: dict[str, Any], draw_id: str, cancel_event, referen
             model, clip = apply_generation_lora(model, clip, item["name"], item["strength"])
             _check_cancel(cancel_event)
         if generation["turbo"]:
-            model = _call_comfy_node("LoraLoaderModelOnly", model=model, lora_name=_asset_name("loras", TURBO_LORA), strength_model=1.0)[0]
+            turbo_lora = _asset_name("loras", TURBO_LORA)
+            model = _call_comfy_node("LoraLoaderModelOnly", model=model, lora_name=turbo_lora, strength_model=1.0)[0]
+            log_event("lora_applied", model=turbo_lora, strength=1.0, clip_strength=0.0)
         # The cache provider calls its default device selection "auto".
         cache_device = "auto" if generation["cache_device"] == "default" else generation["cache_device"]
         model = _call_comfy_node("QwenImage21Cache", model=model, device=cache_device, dtype=generation["cache_dtype"])[0]
@@ -1444,7 +1453,8 @@ def generate_image(settings: dict[str, Any], draw_id: str, cancel_event, referen
         for slot, source, image in references:
             log_event("reference_image", job_id=draw_id, slot=slot, source=source,
                       width=image.width, height=image.height, rgb_sha256=hashlib.sha256(image.tobytes()).hexdigest())
-        log_event("conditioning", job_id=draw_id, prompt=prompt, negative_prompt="",
+        log_event("conditioning", job_id=draw_id, context="CG frame", prompt=prompt, negative_prompt="",
+                  display_text=f"Positive prompt:\n{prompt}",
                   resolution=resolution, cache_device=cache_device, cache_dtype=generation["cache_dtype"], truncate=False)
         images = {slot: _pil_to_tensor(image) for slot, _source, image in references}
         reference_tensor = images["image_2"]
@@ -1468,21 +1478,27 @@ def generate_image(settings: dict[str, Any], draw_id: str, cancel_event, referen
         log_event("latent", job_id=draw_id, width=latent_width, height=latent_height,
                   source="image_2", resolution_mp=megapixels,
                   upscale_method="lanczos" if preserve_capture_grid else "nearest-exact",
-                  resolution_steps=32 if preserve_capture_grid else 1)
-        stage("sampling", 0.35, "Rendering the CG frame")
+                  resolution_steps=32 if preserve_capture_grid else 1,
+                  message=(f"Using a calibrated {latent_width} × {latent_height} capture." if preserve_capture_grid
+                           else f"Scaled the captured frame to {latent_width} × {latent_height} ({megapixels:g} MP target)."))
         sampler_settings = {
             "seed": generation["seed"], "steps": generation["steps"], "cfg": generation["cfg"],
             "sampler_name": generation["sampler"], "scheduler": generation["scheduler"], "denoise": 1.0,
         }
-        sampler_name = "SamplerCustomAdvanced" if generation["turbo"] else "KSampler"
-        log_event("sampling", job_id=draw_id, sampler=sampler_name,
-                  model=generation["diffusion_model_name"], settings=sampler_settings)
+        log_event("sampling", job_id=draw_id, context="CG generation started",
+                  sampler="euler" if generation["turbo"] else generation["sampler"],
+                  scheduler="Viggle Turbo" if generation["turbo"] else generation["scheduler"],
+                  steps=generation["steps"], cfg=generation["cfg"], seed=generation["seed"], denoise=1.0,
+                  prompt_enhancement=False, cache_device=cache_device, cache_dtype=generation["cache_dtype"],
+                  settings=sampler_settings)
+        stage("sampling", 0.35, "Rendering the CG frame")
         with _report_sampling_progress(draw_id, generation["steps"], start=progress_start + 0.35 * progress_span,
                                        span=0.5 * progress_span):
             samples = _sample_generation_latent(model, positive, negative, latent, sampler_settings,
                                                 turbo=generation["turbo"])
         stage("decoding", 0.9, "Decoding the CG image")
         image = _tensor_to_pil(_call_comfy_node("VAEDecode", vae=vae, samples=samples)[0])
+        log_event("decoded", width=image.width, height=image.height, message=f"Decoded CG frame at {image.width} × {image.height}.")
         if preserve_capture_grid and image.size != capture_size:
             raise RuntimeError(f"QI2 returned a {image.width}x{image.height} frame for the calibrated "
                                f"{latent_width}x{latent_height} capture")
@@ -1549,11 +1565,14 @@ class VNCCS_CGCreator:
             return str(exc)
         return True
 
+    @logged_operation("CGCreator", "workflow")
     def create_cg(self, cg_data=EMPTY_STATE):
         state = parse_state(cg_data)
         if not state.get("background_id") or not state.get("selected_cg_id"):
             raise ValueError("Generate and select a finished CG inside VNCCS CG Creator before running the workflow")
-        return (background._preview_tensor(cg_image_path(state["background_id"], state["selected_cg_id"])),)
+        frame = background._preview_tensor(cg_image_path(state["background_id"], state["selected_cg_id"]))
+        log_event("cg_output", message="Reused the selected CG frame. Generation skipped.")
+        return (frame,)
 
 
 NODE_CLASS_MAPPINGS = {"VNCCS_CGCreator": VNCCS_CGCreator}
@@ -1949,6 +1968,9 @@ def _infer_moge(images, fov_x=0.0):
 
     model_name = _asset_name("geometry_estimation", MOGE_MODEL, install_missing=_install_moge_model)
     model, = _call_comfy_node("LoadMoGeModel", model_name=model_name)
+    log_event("model_loaded", component="CGCreator", role="Depth model", model=model_name, loader="LoadMoGeModel")
+    log_event("generation_settings", component="CGCreator", context="MoGe depth estimation", views=len(images),
+              resolution_level=9, fov_x_degrees=fov_x or "auto", batch_size=min(4, len(images)), refine_steps=3)
     geometry, = _run_preview_job(
         _call_comfy_node, "MoGeInference", moge_model=model, image=images, resolution_level=9, fov_x_degrees=fov_x,
         batch_size=min(4, len(images)), force_projection=True, apply_mask=True, refine_steps=3,
@@ -1962,7 +1984,7 @@ def _select_capture_pose(job, directory, image, depth, calibration, poses, holes
     started = time.perf_counter()
     report = write_camera_preview(directory, image, depth, calibration, poses, holes,
                                   lambda: _check_cancel(job["cancel_event"]))
-    log_event("camera_candidate_preview", component="CGCreator", job_id=job["job_id"], status=report["status"],
+    log_event("camera_candidate_preview", component="CGCreator", level="debug", job_id=job["job_id"], status=report["status"],
               candidates=report["candidates_checked"], elapsed_ms=round(1000 * (time.perf_counter() - started)))
     if report["selected"] is not None:
         return report["selected"]["capture_world_to_camera"]
@@ -2055,7 +2077,7 @@ def _generate_moge_scene(job, images, scene, scene_directory, *, capture_holes, 
                     log_event("moge_view_skipped", component="CGCreator", job_id=job_id, view=name,
                               matches=len(matches), reason="depth_could_not_be_aligned_to_capture")
                     continue
-                log_event("moge_view_aligned", component="CGCreator", job_id=job_id, view=name, matches=len(matches),
+                log_event("moge_view_aligned", component="CGCreator", level="debug", job_id=job_id, view=name, matches=len(matches),
                           depth_scale=scale, depth_offset=offset)
                 retained.append(index)
                 capture_samples[len(retained) - 1] = (raw[0].numpy(), observed)
@@ -2442,6 +2464,9 @@ def _execute(job, values):
                     job["published"] = True
             else:
                 settings = values["model_settings"]
+                log_event("generation_settings", component="CGCreator", context="Scene reconstruction",
+                          provider=settings["provider"], camera_source=settings["camera_source"],
+                          resolution_mp=settings.get("resolution_mp"))
                 use_colmap = settings["provider"] == "moge" and settings["camera_source"] == "colmap"
                 if use_colmap:
                     from .cg_moge_multiview import register_views, require_colmap

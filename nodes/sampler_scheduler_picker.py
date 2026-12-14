@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
+from ..operation_logger import log_event
+
 try:
     from comfy.samplers import KSampler as ComfyKSampler
 except Exception:
@@ -64,6 +66,7 @@ class VNCCSSamplerSchedulerPicker:
         }
 
     def pick(self, sampler_name: str, scheduler: str):
+        log_event("selection", component="Sampler Scheduler Picker", sampler=sampler_name, scheduler=scheduler)
         return sampler_name, scheduler
 
 

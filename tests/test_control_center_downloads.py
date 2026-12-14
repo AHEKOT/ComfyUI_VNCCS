@@ -231,6 +231,35 @@ def test_worker_installs_only_after_validation(monkeypatch, hub_progress, tmp_pa
     assert list(target.parent.iterdir()) == [target]
 
 
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_ideogram_download_explains_access_denial(monkeypatch, tmp_path, status):
+    tasks = queue.Queue()
+    entry = {"hf_repo": "ideogram-ai/Ideogram-4.6-dev-Comfy", "hf_path": "loras/writer.safetensors",
+             "local_path": "models/loras/writer.safetensors"}
+    tasks.put(("catalog/test", "writer", entry))
+    tasks.put(None)
+    monkeypatch.setattr(cc, "_DOWNLOAD_QUEUE", tasks)
+    monkeypatch.setattr(cc, "_DOWNLOAD_STATUS", {})
+    monkeypatch.setattr(cc, "_resolve_model_download_path", lambda path: str(tmp_path / "writer.safetensors"))
+
+    def transfer(*args, **kwargs):
+        cause = RuntimeError("Hub failure")
+        cause.response = SimpleNamespace(status_code=status)
+        if status == 404:
+            raise RuntimeError("404 Client Error")
+        raise RuntimeError("No local cache entry") from cause
+
+    monkeypatch.setattr(cc, "_download_with_progress", transfer)
+    cc._download_worker_loop()
+    result = cc._DOWNLOAD_STATUS["writer"]
+    if status == 404:
+        assert result == {"status": "error", "message": "File not found (404)"}
+    else:
+        assert result["code"] == "gated_model"
+        assert "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy" in result["message"]
+        assert "accept the terms" in result["message"] and "Download again" in result["message"]
+
+
 def test_worker_keeps_installed_model_when_tensor_data_is_truncated(monkeypatch, tmp_path):
     header = json.dumps({"weight": {"dtype": "F32", "shape": [1024], "data_offsets": [0, 4096]}}).encode()
     cached = tmp_path / "truncated.safetensors"

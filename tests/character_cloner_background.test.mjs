@@ -74,17 +74,18 @@ function setup({ kind = "qi2", background = "Blue", previous = "Blue" } = {}) {
         callbacks: () => ({ removed, serialized, configured }) };
 }
 
-test("Cloner exposes three background options; only QI2 permits Alpha", () => {
-    for (const kind of ["anima", "illustrious", "", "qi2"]) {
+test("Cloner exposes Alpha for QI2 and Ideogram", () => {
+    for (const kind of ["anima", "illustrious", "", "qi2", "Ideogram4.6"]) {
+        const alpha = kind === "qi2" || kind === "Ideogram4.6";
         const { state, segmented, dataWidget, events } = setup({ kind });
         const buttons = segmented.children;
         assert.deepEqual(buttons.map(b => b.textContent), ["Green", "Blue", "Alpha"]);
         assert.ok(segmented.classes.has("is-three"));
         assert.equal(segmented.attrs["aria-label"], "Background");
-        assert.equal(buttons[2].disabled, kind !== "qi2");
+        assert.equal(buttons[2].disabled, !alpha);
         buttons[2].onclick();
-        assert.equal(state.character_info.background_color, kind === "qi2" ? "Transparent" : "Blue");
-        if (kind === "qi2") {
+        assert.equal(state.character_info.background_color, alpha ? "Transparent" : "Blue");
+        if (alpha) {
             assert.deepEqual(events.map(e => e.type), ["before-change", "after-change"]);
             assert.equal(JSON.parse(events[0].value).character_info.background_color, "Blue");
             assert.equal(JSON.parse(events[1].value).character_info.background_color, "Transparent");

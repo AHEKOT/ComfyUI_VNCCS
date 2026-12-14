@@ -179,6 +179,25 @@ for (const mode of [{}, { clone: true }, { clothes: true }, { emotions: true }])
     });
 }
 
+test("Ideogram uses native alpha and keeps pose and face resolutions independent", () => {
+    const { widget, switchTo, serialized } = setup({ clothes: true });
+    switchTo("Ideogram4.6");
+    assert.equal(widget.data.pose_generation.target_size, 3072);
+    assert.equal(JSON.parse(serialized.value).bg_remove.preset, "Native");
+    const fields = widget.generatorSettingsGroups().flatMap(group => group.fields);
+    assert.equal(fields.some(field => field.section === "pose_sampler" && field.key === "scheduler"), false);
+    widget.set("pose_generation", "target_size", 2048);
+    switchTo("Klein9b");
+    switchTo("Ideogram4.6");
+    assert.equal(widget.data.pose_generation.target_size, 2048);
+
+    const emotion = setupEmotionStudio("ideogram4.6");
+    emotion.timers.get(1)();
+    assert.equal(emotion.widget.shouldShowEmotionDenoiseControl(), false);
+    assert.equal(emotion.widget.data.emotion_generation.target_size, 2048);
+    assert.equal(emotion.widget.data.bg_remove.preset, "Native");
+});
+
 test("manual BG Remove choice survives repeated QI2 updates until the family changes", () => {
     const { widget, timers, switchTo } = setup();
     timers.get(1)();

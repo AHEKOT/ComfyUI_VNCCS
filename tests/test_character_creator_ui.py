@@ -117,7 +117,7 @@ def test_character_selects_share_normal_input_height():
 
 
 def test_qi2_generation_profile_exposes_model_cache_and_viggle_controls():
-    assert '["qi2", "Qwen Image 2.1"]' in SOURCE
+    assert '["qi2", "Qwen Image"]' in SOURCE
     assert 'qi2CacheTitle.innerText = "Qwen Image 2.1 Cache"' in SOURCE
     assert '{ label: "Alpha", value: "Transparent" }' in SOURCE
     assert 'state.character_info.background_color = "Transparent"' in SOURCE

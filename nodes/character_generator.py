@@ -4,7 +4,7 @@ Replacement node for the Step 1 Pose Generation -> Upscaler -> BG Remove
 subgraph chain. It executes the same processing stages internally and exposes a
 DOM widget for stage previews/settings.
 """
-from ..operation_logger import log_event, log_stage, logged_operation, log_prompts
+from ..operation_logger import log_event, log_stage, logged_operation, log_prompts, log_pipe_assets
 
 from .generator_context import _LIVE_GENERATOR_CONTEXTS, _generator_context_key, _remember_generator_context, _get_generator_context, scoped_cache_dir, _forget_generator_context, generator_execution_lock, serialized_generator
 from .progress_state import begin_progress, record_progress, progress_snapshot, PROGRESS_EPOCH
@@ -288,21 +288,35 @@ def _call_comfy_node(class_name, **kwargs):
     cls = mappings.get(class_name)
     if cls is None:
         cls = {"VNCCS_Flux_Klein_Encoder": VNCCS_Flux_Klein_Encoder}.get(class_name)
-    if class_name in {"TextEncodeQwenImage21", "MiniMaxH3ReferenceToVideo"}:
-        log_prompts(class_name, positive=kwargs.get("prompt"), negative=kwargs.get("negative_prompt"))
-    elif class_name == "TextGenerate":
-        log_prompts("Text generation", system=kwargs.get("system_prompt"), user=kwargs.get("prompt"))
+    if vnccs_node_id != "background_creator":
+        if class_name in {"TextEncodeQwenImage21", "MiniMaxH3ReferenceToVideo"}:
+            log_prompts(class_name, positive=kwargs.get("prompt"), negative=kwargs.get("negative_prompt"))
+        elif class_name == "TextGenerate":
+            options = kwargs.get("sampling_mode")
+            if isinstance(options, dict):
+                log_event("generation_settings", context="Text generation settings", max_length=kwargs.get("max_length"),
+                          seed=options.get("seed"), temperature=options.get("temperature"),
+                          top_k=options.get("top_k"), top_p=options.get("top_p"))
+            if kwargs.get("system_prompt") is None:
+                # These rewriters combine a long system template with the user request.
+                # Their callers log the original request separately.
+                log_event("prompts", context="Text generation", user=kwargs.get("prompt"),
+                          level="debug", truncate=False, display_text=kwargs.get("prompt"))
+            else:
+                log_prompts("Text generation", system=kwargs["system_prompt"], user=kwargs.get("prompt"))
     return invoke_node(cls, class_name, kwargs, node_id=vnccs_node_id)
 
 
 def apply_viggle_turbo_lora(model, lora_name, strength=1.0):
     """Apply Viggle through ComfyUI so DynamicVRAM owns every adapter tensor."""
-    return _call_comfy_node(
+    patched = _call_comfy_node(
         "LoraLoaderModelOnly",
         model=model,
         lora_name=lora_name,
         strength_model=strength,
     )[0]
+    log_event("lora_applied", model=lora_name, strength=strength, clip_strength=0.0)
+    return patched
 
 
 def _h3_memory_label(model):
@@ -1040,6 +1054,7 @@ CHROMA_KEY_PRESETS = {
 }
 
 QI2_POSE_GENERATION_LORA_NAME = "VNCCS Pose Studio QI2"
+IDEOGRAM_POSE_GENERATION_LORA_NAME = "VNCCS Pose Studio Ideogram 4.6"
 CLOTHES_CORE_LORA_NAME = "VNCCS Clothes Core"
 KLEIN_POSE_GENERATION_LORA_NAME = "VNCCS Pose Studio Klein9b"
 KLEIN_CLOTHES_CORE_LORA_NAME = "VNCCS Clothes Core Klein9b"
@@ -1100,9 +1115,14 @@ class VNCCS_CharacterGenerator:
     CATEGORY = "VNCCS"
     DESCRIPTION = "Replacement for VNCCS Pose Generation, Upscaler, and BG Remove subgraphs."
 
-    def _settings(self, widget_data):
+    def _settings(self, widget_data, pipe=None):
         data = self._widget_data(widget_data)
         merged = json.loads(json.dumps(DEFAULT_WIDGET_DATA))
+        pipe = self._unwrap_scalar(pipe)
+        kind = _entry_kind(getattr(pipe, "model_entry", None)) or str(getattr(pipe, "model_kind", "")).lower()
+        if kind == "ideogram4.6":
+            merged["pose_generation"]["target_size"] = merged["common"]["target_size"] = 3072
+            merged["bg_remove"]["preset"] = "Native"
         for section, values in (data or {}).items():
             if isinstance(values, dict) and section in merged:
                 merged[section].update(values)
@@ -1179,6 +1199,11 @@ class VNCCS_CharacterGenerator:
         request_id = ui.get("progress_request_id") if isinstance(ui, dict) else None
         self._progress_request = request_id if isinstance(request_id, str) and len(request_id) <= 100 else None
         self._progress_character = payload.get("character_name")
+        if isinstance(self._progress_character, str) and self._progress_character:
+            costume = payload.get("costume_name") or payload.get("costume")
+            log_event("generation_settings", context="Sprite generation", character=self._progress_character,
+                      costume=costume if isinstance(costume, str) else None,
+                      regenerate_from=self._regenerate_from(payload) or None)
         self._progress_scope = begin_progress(
             ui.get("progress_scope") if isinstance(ui, dict) else None,
             self._unwrap_scalar(unique_id), self._progress_run,
@@ -1420,14 +1445,29 @@ class VNCCS_CharacterGenerator:
     def _is_qi2_pipe(self, pipe_values):
         return pipe_values.get("model_kind") == "qi2"
 
+    def _ideogram_edit(self, pipe_values, model, prompt, images, target_size, sampler, *, snapback=True):
+        from .ideogram import generate
+
+        width, height = self._resolution_scale_dimensions(images[0], target_size)
+        log_event("generation_settings", context="Ideogram edit", megapixels=_resolution_scale_megapixels(target_size),
+                  references=len(images), snapback=snapback, magic_prompt=False)
+        return generate(
+            model, pipe_values["clip"], pipe_values["vae"], prompt, width, height,
+            seed=sampler["seed"], steps=sampler["steps"], sampler_name=sampler["sampler_name"],
+            images=images, snapback=snapback,
+        ).detach().cpu()
+
     def _qi2_cache_model(self, model, pipe_values):
         cache = pipe_values.get("qi2_cache") or {}
-        return _call_comfy_node(
+        cached = _call_comfy_node(
             "QwenImage21Cache",
             model=model,
             device=cache.get("device", "gpu"),
             dtype=cache.get("dtype", "int8"),
         )[0]
+        log_event("generation_settings", context="Qwen Image cache", device=cache.get("device", "gpu"),
+                  dtype=cache.get("dtype", "int8"))
+        return cached
 
     def _qi2_turbo_lora(self, pipe):
         entries = getattr(pipe, "lora_entries", []) or []
@@ -1453,6 +1493,7 @@ class VNCCS_CharacterGenerator:
 
     def _qi2_sample(self, model, positive, negative, latent, sampler, turbo=False):
         if not turbo:
+            log_stage("sampling", **sampler)
             return _call_comfy_node(
                 "KSampler", model=model, positive=positive, negative=negative,
                 latent_image=latent, **sampler,
@@ -1465,6 +1506,8 @@ class VNCCS_CharacterGenerator:
         guider = _call_comfy_node("BasicGuider", model=model, conditioning=positive)[0]
         sampler_node = _call_comfy_node("KSamplerSelect", sampler_name="euler")[0]
         sigmas = viggle_turbo_sigmas(latent)
+        log_stage("sampling", seed=sampler["seed"], steps=6, cfg=1.0, denoise=1.0,
+                  sampler_name="euler", scheduler="Viggle Turbo")
         return _call_comfy_node(
             "SamplerCustomAdvanced", noise=noise, guider=guider, sampler=sampler_node,
             sigmas=sigmas, latent_image=latent,
@@ -1708,6 +1751,7 @@ class VNCCS_CharacterGenerator:
             drop_size=drop_size,
         )
         if crop is None or crop_region is None:
+            log_event("face_skipped", level="warning", message="No face detected. Keeping the original image.")
             empty_mask = torch.zeros(
                 (int(image.shape[0]), int(image.shape[1]), int(image.shape[2])),
                 device=image.device,
@@ -1716,38 +1760,48 @@ class VNCCS_CharacterGenerator:
             return image, image, empty_mask
 
         aligned_crop, crop_padding = self._pad_image_to_square_multiple(crop, multiple=32)
+        log_event("generation_settings", context="Face crop", bbox_threshold=bbox_threshold,
+                  bbox_dilation=bbox_dilation, drop_size=drop_size, feather=feather)
 
         target_size = _resolution_scale_value(configured.get("target_size", 2048))
-        scaled_crop = _call_comfy_node(
-            "ImageScaleToTotalPixels",
-            image=aligned_crop,
-            upscale_method="lanczos",
-            megapixels=float(target_size) / 1024.0,
-            resolution_steps=32,
-        )[0]
-        scaled_tensor = _first_tensor(scaled_crop)
-        if not torch.is_tensor(scaled_tensor) or scaled_tensor.ndim != 4:
-            raise RuntimeError("QI2 emotion crop scaling did not return an IMAGE tensor.")
+        if pipe_values.get("model_kind") == "ideogram4.6":
+            generated_crop = self._ideogram_edit(
+                pipe_values, pipe_values["model"], prompt, (aligned_crop,), target_size, sampler,
+            )
+        else:
+            scaled_crop = _call_comfy_node(
+                "ImageScaleToTotalPixels",
+                image=aligned_crop,
+                upscale_method="lanczos",
+                megapixels=float(target_size) / 1024.0,
+                resolution_steps=32,
+            )[0]
+            scaled_tensor = _first_tensor(scaled_crop)
+            if not torch.is_tensor(scaled_tensor) or scaled_tensor.ndim != 4:
+                raise RuntimeError("QI2 emotion crop scaling did not return an IMAGE tensor.")
 
-        _, resolution = _qi2_scale(target_size)
-        positive, negative, _encoder_latent = _call_comfy_node(
-            "TextEncodeQwenImage21",
-            clip=pipe_values["clip"],
-            vae=pipe_values["vae"],
-            prompt=prompt,
-            negative_prompt=str(negative_prompt or ""),
-            resolution=resolution,
-            images={"image_1": aligned_crop},
-        )
-        latent = _call_comfy_node(
-            "EmptyLatentImage",
-            width=int(scaled_tensor.shape[2]),
-            height=int(scaled_tensor.shape[1]),
-            batch_size=1,
-        )[0]
-        model, turbo = self._qi2_prepare_model(pipe_values["model"], pipe, pipe_values)
-        samples = self._qi2_sample(model, positive, negative, latent, sampler, turbo=turbo)
-        generated_crop = self._qi2_decode(samples, pipe_values["vae"])
+            _, resolution = _qi2_scale(target_size)
+            log_event("encoder_resolution", encoder="TextEncodeQwenImage21", resolution=resolution,
+                      megapixels=target_size / 1024.0, generation_width=int(scaled_tensor.shape[2]),
+                      generation_height=int(scaled_tensor.shape[1]))
+            positive, negative, _encoder_latent = _call_comfy_node(
+                "TextEncodeQwenImage21",
+                clip=pipe_values["clip"],
+                vae=pipe_values["vae"],
+                prompt=prompt,
+                negative_prompt=str(negative_prompt or ""),
+                resolution=resolution,
+                images={"image_1": aligned_crop},
+            )
+            latent = _call_comfy_node(
+                "EmptyLatentImage",
+                width=int(scaled_tensor.shape[2]),
+                height=int(scaled_tensor.shape[1]),
+                batch_size=1,
+            )[0]
+            model, turbo = self._qi2_prepare_model(pipe_values["model"], pipe, pipe_values)
+            samples = self._qi2_sample(model, positive, negative, latent, sampler, turbo=turbo)
+            generated_crop = self._qi2_decode(samples, pipe_values["vae"])
         generated_crop = self._list_to_batch(generated_crop)
         aligned_h, aligned_w = int(aligned_crop.shape[1]), int(aligned_crop.shape[2])
         paste_crop = self._tensor_resize_like_impact(generated_crop, aligned_w, aligned_h)
@@ -1883,6 +1937,8 @@ class VNCCS_CharacterGenerator:
         model_kind = _entry_kind(getattr(pipe, "model_entry", None)) or str(getattr(pipe, "model_kind", "") or "").strip().lower()
         if model_kind == "qi2":
             name = QI2_POSE_GENERATION_LORA_NAME
+        elif model_kind == "ideogram4.6":
+            name = IDEOGRAM_POSE_GENERATION_LORA_NAME
         elif model_kind == "minimaxh3":
             name = H3_POSE_GENERATION_LORA_NAME
         elif model_kind == "klein9b":
@@ -1890,6 +1946,13 @@ class VNCCS_CharacterGenerator:
         else:
             raise RuntimeError(f"Unsupported pose generation model family: {model_kind or 'unknown'}")
         info = self._find_lora(pipe, name)
+        if model_kind == "ideogram4.6" and not info.get("exists"):
+            from .ideogram import ensure_ideogram_asset
+
+            filename = "VNCCS_IG4_PoseStudioV1.safetensors"
+            path = ensure_ideogram_asset("loras", filename)
+            info.update(path=path, file=filename, rel_path=f"IG4/{filename}", exists=True,
+                        status="ready", message=f"{name}: {filename}")
         if model_kind == "minimaxh3" and info.get("custom") and not info.get("enabled"):
             info.update(
                 status="disabled",
@@ -1898,6 +1961,9 @@ class VNCCS_CharacterGenerator:
         return info
 
     def _find_clothes_lora(self, pipe):
+        kind = _entry_kind(getattr(pipe, "model_entry", None)) or str(getattr(pipe, "model_kind", "")).lower()
+        if kind == "ideogram4.6":
+            return None
         info = self._find_lora(pipe, "ClothesCore")
         if info.get("custom") and not info.get("enabled"):
             info.update(
@@ -1935,14 +2001,13 @@ class VNCCS_CharacterGenerator:
             raise RuntimeError(f"{stage_label} requires LoRA from VNCCS Control Center: {message}")
         strength = float(lora_info.get("strength", 1.0))
         loader_type = getattr(pipe, "loader_type", "standard") or "standard"
-        log_event("lora_applied", level="debug", stage=stage_label, model=lora_info.get("name"), strength=strength)
         if loader_type == "nunchaku":
             # TECH DEBT: legacy Nunchaku path disabled. Delete this guard after
             # old workflow JSON no longer carries loader_type="nunchaku".
             loader_type = "standard"
         rel_path = lora_info.get("rel_path") or lora_info.get("file")
         try:
-            return _call_comfy_node(
+            model_lora = _call_comfy_node(
                 "LoraLoaderModelOnly",
                 model=model,
                 lora_name=rel_path,
@@ -1950,7 +2015,9 @@ class VNCCS_CharacterGenerator:
             )[0]
         except Exception as exc:
             log_event('fallback', component='Generator', level='warning', message=f"LoraLoaderModelOnly failed for '{rel_path}', using direct loader: {exc}", error=str(exc))
-        model_lora, _ = _apply_lora_standard(model, None, lora_info["path"], strength)
+            model_lora, _ = _apply_lora_standard(model, None, lora_info["path"], strength)
+        else:
+            log_event("lora_applied", stage=stage_label, model=rel_path, strength=strength, clip_strength=0.0)
         return model_lora
 
     def _apply_pose_lora_to_model(self, model, clip, pipe, lora_info):
@@ -2174,6 +2241,8 @@ class VNCCS_CharacterGenerator:
                     conditioning=positive,
                 )[0]
                 noise = _call_comfy_node("RandomNoise", noise_seed=sampler["seed"])[0]
+                log_stage("sampling", width=width, height=height, megapixels=target_size / 1024.0,
+                          **{**sampler, "cfg": None})
                 sampled = _call_comfy_node(
                     "SamplerCustomAdvanced",
                     noise=noise,
@@ -2263,9 +2332,11 @@ class VNCCS_CharacterGenerator:
             return (torch.cat(generated, dim=0) if self._is_qi2_pipe(pipe_values)
                     else self._safe_image_batch(generated, stage="incremental pose generation"))
         qwen_settings = self._qwen_settings(settings, background)
+        log_pipe_assets(pipe)
         sampler = self._sampler_settings(pipe_values, sampler_settings)
         vae_decode = self._vae_decode_settings(vae_decode_settings)
-        if not self._is_qi2_pipe(pipe_values):
+        is_ideogram = pipe_values.get("model_kind") == "ideogram4.6"
+        if not (self._is_qi2_pipe(pipe_values) or is_ideogram):
             character = VNCCS_MaskExtractor().fill_alpha_with_color(character, background_color=background)[0]
         if self._is_h3_pipe(pipe_values):
             return self._run_h3_pose_generation(
@@ -2288,6 +2359,20 @@ class VNCCS_CharacterGenerator:
             self._prompt_with_solid_background(value, background, bg_remove_settings)
             for value in self._pose_prompts(prompt, len(pose_parts))
         ]
+
+        if is_ideogram:
+            sampler_model = self._apply_pose_lora_to_model(
+                pipe_values["model"], pipe_values["clip"], pipe, lora_info,
+            )
+            # The pose map defines the canvas, not pixels to restore on the sprite.
+            decoded = [
+                self._ideogram_edit(
+                    pipe_values, sampler_model, text, (pose, character),
+                    qwen_settings["target_size"], sampler, snapback=False,
+                )
+                for pose, text in zip(pose_parts, prompts)
+            ]
+            return self._safe_image_batch(decoded, stage="Ideogram pose generation")
 
         if self._is_qi2_pipe(pipe_values):
             resolution = None
@@ -2362,6 +2447,7 @@ class VNCCS_CharacterGenerator:
             self._validate_conditioning_for_model(pipe_values, positive, negative, f"Pose Generation item {index}")
         if positive_list:
             del positive, negative
+        log_stage("sampling", **sampler)
         sampled_list = self._run_list_mapped(
             "KSampler",
             {"positive": positive_list, "negative": negative_list, "latent_image": latent_list},
@@ -2399,11 +2485,18 @@ class VNCCS_CharacterGenerator:
         unique_id=None,
     ):
         pipe_values = self._extract_pipe(pipe)
+        log_pipe_assets(pipe)
         qwen_settings = self._qwen_settings(
             settings,
             settings.get("background_color", "White"),
         )
         sampler = self._sampler_settings(pipe_values, sampler_settings)
+        if pipe_values.get("model_kind") == "ideogram4.6":
+            log_event("lora_skipped", model="Clothes Core", reason="No Ideogram adapter")
+            return self._ideogram_edit(
+                pipe_values, pipe_values["model"], settings.get("prompt", DEFAULT_WIDGET_DATA["remove_clothes"]["prompt"]),
+                (character,), qwen_settings["target_size"], sampler,
+            )
         vae_decode = self._vae_decode_settings(vae_decode_settings)
         character_rgb = character if self._is_qi2_pipe(pipe_values) else VNCCS_MaskExtractor().fill_alpha_with_color(
             character, background_color="Green",
@@ -2451,6 +2544,9 @@ class VNCCS_CharacterGenerator:
                 )[0]
                 guider = _call_comfy_node("BasicGuider", model=sampler_model, conditioning=positive)[0]
                 noise = _call_comfy_node("RandomNoise", noise_seed=sampler["seed"])[0]
+                log_stage("sampling", width=width, height=height,
+                          megapixels=_resolution_scale_megapixels(qwen_settings["target_size"]),
+                          **{**sampler, "cfg": None})
                 sampled = _call_comfy_node(
                     "SamplerCustomAdvanced", noise=noise, guider=guider, sampler=sampler_node,
                     sigmas=sigmas, latent_image=latent,
@@ -2460,6 +2556,7 @@ class VNCCS_CharacterGenerator:
                     sampler_model, positive, negative, latent, sampler, turbo=turbo,
                 )
             else:
+                log_stage("sampling", **sampler)
                 sampled = _call_comfy_node(
                     "KSampler", model=sampler_model, positive=positive,
                     negative=negative, latent_image=latent, **sampler,
@@ -2504,6 +2601,7 @@ class VNCCS_CharacterGenerator:
             weight_dtype="default",
             _vnccs_node_id=node_id,
         )[0]
+        log_event("model_loaded", role="SeedVR2", model=settings["model"], loader="UNETLoader")
         vae_name = settings.get("vae", defaults["vae"])
         if vae_name in SEEDVR_VAE_FILES:
             _ensure_seedvr_vae_model(vae_name)
@@ -2512,6 +2610,7 @@ class VNCCS_CharacterGenerator:
             vae_name=vae_name,
             _vnccs_node_id=node_id,
         )[0]
+        log_event("model_loaded", role="SeedVR2 VAE", model=vae_name, loader="VAELoader")
         return dit, vae
 
     def _resolve_seedvr_attention_mode(self, settings):
@@ -2621,11 +2720,13 @@ class VNCCS_CharacterGenerator:
             "SeedVR2Conditioning", model=dit, vae_conditioning=latent,
             _vnccs_node_id=node_id,
         )[:2]
+        sampler = dict(seed=int(seed), steps=1, cfg=1.0, sampler_name="euler", scheduler="simple", denoise=1.0)
+        log_stage("sampling", model="SeedVR2", width=target_width, height=target_height,
+                  color_correction=settings.get("color_correction", defaults["color_correction"]), **sampler)
         sampled = _call_comfy_node(
             "KSampler", model=dit, positive=positive, negative=negative,
             latent_image=latent,
-            seed=int(seed),
-            steps=1, cfg=1.0, sampler_name="euler", scheduler="simple", denoise=1.0,
+            **sampler,
             _vnccs_node_id=node_id,
         )[0]
         decoded = _call_comfy_node(
@@ -2678,6 +2779,7 @@ class VNCCS_CharacterGenerator:
         seed = self._upscaler_seed(settings, seed)
         mode = _upscaler_mode(settings)
         if mode == "off":
+            log_event("upscaler_skipped", stage=stage, reason="Disabled")
             result = self._list_to_batch(image)
             return result
 
@@ -2708,6 +2810,7 @@ class VNCCS_CharacterGenerator:
         seed = self._upscaler_seed(settings, seed)
         mode = _upscaler_mode(settings)
         if mode == "off":
+            log_event("upscaler_skipped", stage=stage, reason="Disabled")
             result = self._list_to_batch(image)
             return result
 
@@ -2808,7 +2911,7 @@ class VNCCS_CharacterGenerator:
 
     def _prepare_sprite_inputs(self, pipe, cache_dir, widget_payload, regenerate_from,
                                poses, character, prompt, background, sheets_path):
-        is_qi2 = self._is_qi2_pipe(self._extract_pipe(pipe))
+        native_references = self._extract_pipe(pipe).get("model_kind") in {"qi2", "ideogram4.6"}
         if regenerate_from:
             # The HTTP handler has already decoded and validated this snapshot.
             cached_inputs = self.__dict__.pop("_regeneration_inputs", None) or _load_run_inputs(cache_dir)
@@ -2821,14 +2924,14 @@ class VNCCS_CharacterGenerator:
             _rotate_preview_cache(cache_dir)
             _save_run_inputs(
                 cache_dir,
-                poses=self._image_list(poses) if is_qi2 else self._list_to_batch(poses),
-                character=character if is_qi2 else self._list_to_batch(character),
+                poses=self._image_list(poses) if native_references else self._list_to_batch(poses),
+                character=character if native_references else self._list_to_batch(character),
                 prompt=prompt if isinstance(prompt, list) else str(prompt or ""),
                 background=str(background or ""),
                 sheets_path=str(sheets_path or ""),
                 widget_payload=widget_payload,
             )
-        return poses, character, prompt, background, sheets_path, is_qi2
+        return poses, character, prompt, background, sheets_path, native_references
 
     def _save_final_sprites(self, images, sheets_path, character_name="", sprite_set="Naked", version_existing=True, normalized=False, publication=None):
         character_root = _character_root_from_sheets_path(sheets_path, character_name)
@@ -2859,7 +2962,7 @@ class VNCCS_CharacterGenerator:
     @logged_operation("CharacterGenerator", "generate")
     @serialized_generator
     def process(self, poses, character, pipe, prompt, background="Green", widget_data="{}", sheets_path="", unique_id=None):
-        settings = self._settings(widget_data)
+        settings = self._settings(widget_data, pipe)
         widget_payload = self._widget_data(widget_data)
         unique_id = self._unwrap_scalar(unique_id)
         self._begin_progress(widget_payload, unique_id)
@@ -2873,7 +2976,7 @@ class VNCCS_CharacterGenerator:
             sheets_path = self._unwrap_scalar(sheets_path)
             cache_dir = _character_cache_dir_from_sheets_path(sheets_path, widget_payload.get("character_name", ""), unique_id, self._progress_scope)
             _remember_generator_context(unique_id, self._generator_type, cache_dir, pipe, self._progress_scope)
-            poses, character, prompt, background, sheets_path, is_qi2 = self._prepare_sprite_inputs(
+            poses, character, prompt, background, sheets_path, native_references = self._prepare_sprite_inputs(
                 pipe, cache_dir, widget_payload, regenerate_from, poses, character, prompt, background, sheets_path)
             pose_lora_info = self._find_pose_lora(pipe)
             order = ("pose_generation", "upscaler", "bg_remove")
@@ -3005,12 +3108,12 @@ class VNCCS_AdditionalPosesGenerator(VNCCS_CharacterGenerator):
         bg_remove["screen_mode"] = "from_background"
         background = str(self._unwrap_scalar(background) or "Green").strip()
         if background.casefold() in {"alpha", "transparent"}:
-            if self._is_qi2_pipe(self._extract_pipe(self._unwrap_scalar(pipe))):
+            if self._extract_pipe(self._unwrap_scalar(pipe)).get("model_kind") in {"qi2", "ideogram4.6"}:
                 bg_remove["preset"] = "Native"
             else:
                 background = "Green"
                 bg_remove["preset"] = "balanced"
-        elif self._is_native_bg_remove(bg_remove):
+        elif "preset" not in bg_remove or self._is_native_bg_remove(bg_remove):
             bg_remove["preset"] = "balanced"
         return super().process(poses, character, pipe, prompt, background, json.dumps(data), sheets_path, unique_id)
 
@@ -3077,6 +3180,8 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
         sampler = self._sampler_settings(values, settings["pose_sampler"])
         target = settings["pose_generation"]["target_size"]
         model = values["model"]
+        if values.get("model_kind") == "ideogram4.6":
+            return self._ideogram_edit(values, model, prompt, (source,), target, sampler)
         if self._is_h3_pipe(values):
             require_h3_still_support()
             if values.get("audio_vae") is None:
@@ -3092,6 +3197,8 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
             algorithm = _call_comfy_node("KSamplerSelect", sampler_name=sampler["sampler_name"])[0]
             sigmas = _call_comfy_node("BasicScheduler", model=model, scheduler=sampler["scheduler"],
                                       steps=sampler["steps"], denoise=sampler["denoise"])[0]
+            log_stage("sampling", width=width, height=height, megapixels=_resolution_scale_megapixels(target),
+                      **{**sampler, "cfg": None})
             samples = _call_comfy_node("SamplerCustomAdvanced", noise=noise, guider=guider,
                                        sampler=algorithm, sigmas=sigmas, latent_image=latent)[0]
             return self._h3_decode(samples, values["vae"]).detach().cpu()
@@ -3101,6 +3208,7 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
             model, turbo = self._qi2_prepare_model(model, pipe, values)
             samples = self._qi2_sample(model, positive, negative, latent, sampler, turbo=turbo)
             return self._qi2_decode(samples, values["vae"]).detach().cpu()
+        log_stage("sampling", **sampler)
         samples = _call_comfy_node("KSampler", model=model, positive=positive, negative=negative,
                                    latent_image=latent, _vnccs_node_id=unique_id, **sampler)[0]
         return _call_comfy_node("VAEDecodeTiled", samples=samples, vae=values["vae"],
@@ -3137,8 +3245,10 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
             if getattr(background, "_vnccs_source_signature", source_signature) != source_signature:
                 raise ValueError("The source changed after Background Creator ran. Run the workflow again.")
             values = self._extract_pipe(pipe)
-            if not (self._is_qi2_pipe(values) or self._is_klein_pipe(values) or self._is_h3_pipe(values)):
-                raise ValueError("Select a QI2, Klein9b or MiniMax H3 editing model in Control Center")
+            if not (values.get("model_kind") in {"qi2", "ideogram4.6"} or self._is_klein_pipe(values) or self._is_h3_pipe(values)):
+                raise ValueError("Select a QI2, Ideogram 4.6, Klein9b or MiniMax H3 editing model in Control Center")
+            if values.get("model_kind") == "ideogram4.6" and "target_size" not in payload.get("pose_generation", {}):
+                settings["pose_generation"]["target_size"] = 3072
             cache_dir = scoped_cache_dir(str(backgrounds._path(document["name"], "cache", "generator", _safe_cache_part(unique_id))), self._progress_scope)
             _remember_generator_context(unique_id, "VNCCS_BackgroundGenerator", cache_dir, pipe, self._progress_scope)
             order = ("source_upscaler", "background_generation", "upscaler")
@@ -3169,6 +3279,8 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
                 source = self._run_source_upscaler(background, {**settings["upscaler"], "mode": "seedvr"}, values["seed"],
                                                    unique_id, cache_dir, stage=order[0])
                 self._save_stage(cache_dir, order[0], source)
+            else:
+                log_event("stage_cache", message="Reusing the upscaled background.")
             self._emit(unique_id, order[0], "done", source, "Original background ready", 1, 1,
                        cache_dir=cache_dir, labels=["Original"], preview_aspect=self._image_aspect(source))
             results = {order[1]: [source], order[2]: [source]}
@@ -3186,6 +3298,7 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
                         self._emit(unique_id, stage, "running", message=f"Processing {card['name']}", current=index,
                                    total=len(labels), processing_index=index, labels=labels)
                         if stage == order[1]:
+                            log_pipe_assets(pipe)
                             log_event("prompts", component="BackgroundGenerator", node_id=unique_id,
                                       context=f"Variant {index}/{len(cards)}: {card['name']}", model=values.get("model_kind"),
                                       variant_id=card["id"], positive=card["prompt"], negative="", truncate=False,
@@ -3193,10 +3306,17 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
                             image = self._background_variant(source, pipe, values, card["prompt"], settings, unique_id)
                         elif _upscaler_mode(settings["upscaler"]) == "off":
                             image = results[order[1]][index]
+                        elif values.get("model_kind") == "ideogram4.6":
+                            image = self._run_upscaler(
+                                results[order[1]][index], "", settings["upscaler"], values["seed"],
+                                stage=stage, bg_remove_settings={"preset": "Native"},
+                            )
                         else:
                             image = self._run_source_upscaler(results[order[1]][index], settings["upscaler"], values["seed"],
                                                               stage=stage)
                         _save_cached_images(cache_dir, cache_key, image)
+                    else:
+                        log_event("stage_cache", message=f"Reusing cached {stage.replace('_', ' ')} for {card['name']}.")
                     results[stage].append(image)
                     self._emit(unique_id, stage, "running", image, f"{card['name']} ready", index + 1, len(labels),
                                cache_dir=cache_dir, preview_start=index, replace_images=True, labels=labels)
@@ -3241,8 +3361,8 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
     CATEGORY = "VNCCS"
     DESCRIPTION = "Clone generator that creates original-clothes and cleaned-clothes sprite sets."
 
-    def _clone_settings(self, widget_data):
-        settings = self._settings(widget_data)
+    def _clone_settings(self, widget_data, pipe=None):
+        settings = self._settings(widget_data, pipe)
         common_size = settings.get("common", {}).get("target_size") or settings["pose_generation"].get("target_size", 1024)
         settings["pose_generation"]["target_size"] = common_size
         settings["remove_clothes"]["target_size"] = common_size
@@ -3372,7 +3492,7 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
     @logged_operation("CloneGenerator", "generate")
     @serialized_generator
     def process(self, poses, character, pipe, prompt, background="Green", widget_data="{}", sheets_path="", unique_id=None):
-        settings = self._clone_settings(widget_data)
+        settings = self._clone_settings(widget_data, pipe)
         widget_payload = self._widget_data(widget_data)
         unique_id = self._unwrap_scalar(unique_id)
         self._begin_progress(widget_payload, unique_id)
@@ -3391,7 +3511,7 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
             sheets_path = self._unwrap_scalar(sheets_path)
             cache_dir = _character_cache_dir_from_sheets_path(sheets_path, widget_payload.get("character_name", ""), unique_id, self._progress_scope)
             _remember_generator_context(unique_id, "VNCCS_CharacterCloneGenerator", cache_dir, pipe, self._progress_scope)
-            poses, character, prompt, background, sheets_path, is_qi2 = self._prepare_sprite_inputs(
+            poses, character, prompt, background, sheets_path, native_references = self._prepare_sprite_inputs(
                 pipe, cache_dir, widget_payload, regenerate_from, poses, character, prompt, background, sheets_path)
             pose_lora_info = self._find_pose_lora(pipe)
 
@@ -3507,7 +3627,7 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
     @logged_operation("ClothesGenerator", "generate")
     @serialized_generator
     def process(self, poses, character, pipe, prompt, background="Green", widget_data="{}", sheets_path="", unique_id=None):
-        settings = self._settings(widget_data)
+        settings = self._settings(widget_data, pipe)
         widget_payload = self._widget_data(widget_data)
         unique_id = self._unwrap_scalar(unique_id)
         self._begin_progress(widget_payload, unique_id)
@@ -3529,7 +3649,7 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
             require_existing_costume(os.path.basename(character_root or ""), costume_name)
             cache_dir = _character_cache_dir_from_sheets_path(sheets_path, widget_payload.get("character_name", ""), unique_id, self._progress_scope)
             _remember_generator_context(unique_id, "VNCCS_ClothesGenerator", cache_dir, pipe, self._progress_scope)
-            poses, character, prompt, background, sheets_path, is_qi2 = self._prepare_sprite_inputs(
+            poses, character, prompt, background, sheets_path, native_references = self._prepare_sprite_inputs(
                 pipe, cache_dir, widget_payload, regenerate_from, poses, character, prompt, background, sheets_path)
             pose_lora_info = self._find_pose_lora(pipe)
             order = ("source_upscaler", "pose_generation", "upscaler", "bg_remove")
@@ -3564,14 +3684,18 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
                     preview_aspect=self._image_aspect(pose_input),
                 )
             if source_upscaled is None:
+                values = self._extract_pipe(pipe)
+                rgba = values.get("model_kind") == "ideogram4.6" and character.shape[-1] == 4
                 source_upscaled = self._run_source_upscaler(
-                    character,
+                    character[..., :3] if rgba else character,
                     settings["upscaler"],
-                    self._extract_pipe(pipe)["seed"],
+                    values["seed"],
                     unique_id=unique_id,
                     cache_dir=cache_dir,
                     stage="source_upscaler",
                 )
+                if rgba:
+                    source_upscaled = self._restore_native_alpha(character, source_upscaled)
                 self._save_upscaled_stage(cache_dir, "source_upscaler", source_upscaled, unique_id)
 
             if not self._should_regenerate_stage(order, regenerate_from, "pose_generation"):
@@ -3592,7 +3716,7 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
                 )
                 pose_images = self._run_pose_generation(
                     pose_input,
-                    character if is_qi2 else source_upscaled,
+                    character if native_references else source_upscaled,
                     pipe,
                     self._slice_pose_prompt(prompt, regenerate_index),
                     settings["pose_generation"],
@@ -4479,23 +4603,23 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
             "sampler_name": pipe_values["sampler"],
             "scheduler": pipe_values["scheduler"],
         }
-        is_qi2 = self._is_qi2_pipe(pipe_values)
-        if is_qi2:
-            # QI2 crop generation always performs a complete edit pass.
+        use_crop = pipe_values.get("model_kind") in {"qi2", "ideogram4.6"}
+        if use_crop:
+            # Native crop generation always performs a complete edit pass.
             face_denoise = 1.0
         if not _as_bool(configured.get("inherit_pipe_sampler", True), True):
             sampler["sampler_name"] = str(configured.get("sampler_name", pipe_values["sampler"]))
             sampler["scheduler"] = str(configured.get("scheduler", pipe_values["scheduler"]))
         model_for_detailer = pipe_values["model"]
 
-        if is_qi2:
+        if use_crop:
             detailer_positive_text = self._qi2_emotion_prompt(emotion_prompt, configured)
             if self._is_native_bg_remove(bg_remove_settings):
                 detailer_positive_text += f"\n{NATIVE_BACKGROUND_PROMPT}"
         else:
             detailer_positive_text = self._detailer_positive_prompt(emotion_prompt, face_details)
-        log_event("emotion_prompt", level="debug", prompt=detailer_positive_text)
-        if not is_qi2:
+        log_pipe_assets(pipe)
+        if not use_crop:
             log_prompts("Emotion detailer", positive=detailer_positive_text, negative=str(negative_prompt or ""))
             positive = _call_comfy_node(
                 "CLIPTextEncode", clip=pipe_values["clip"], text=detailer_positive_text,
@@ -4504,12 +4628,14 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                 "CLIPTextEncode", clip=pipe_values["clip"], text=str(negative_prompt or ""),
             )[0]
 
+        bbox_name = _face_detector_name(str(configured.get("bbox_model", _DEFAULT_FACE_DETECTOR)))
         bbox_detector = _call_comfy_node(
             "UltralyticsDetectorProvider",
-            model_name=_face_detector_name(str(configured.get("bbox_model", _DEFAULT_FACE_DETECTOR))),
+            model_name=bbox_name,
         )[0]
+        log_event("model_loaded", role="Face detector", model=bbox_name, loader="UltralyticsDetectorProvider")
 
-        if is_qi2:
+        if use_crop:
             return self._run_qi2_emotion_crop_generation(
                 image,
                 pipe,
@@ -4537,11 +4663,17 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                 model_name=sam_name,
                 device_mode=str(configured.get("sam_device_mode", "AUTO")),
             )[0]
+            log_event("model_loaded", role="SAM", model=sam_name, loader="SAMLoader")
+            segm_name = _face_detector_name(str(configured.get("segm_model", _DEFAULT_FACE_DETECTOR)))
             segm_detector = _call_comfy_node(
                 "UltralyticsDetectorProvider",
-                model_name=_face_detector_name(str(configured.get("segm_model", _DEFAULT_FACE_DETECTOR))),
+                model_name=segm_name,
             )[1]
+            log_event("model_loaded", role="Segmentation detector", model=segm_name, loader="UltralyticsDetectorProvider")
 
+        log_stage("sampling", seed=int(pipe_values["seed"] if seed is None else seed), denoise=face_denoise,
+                  guide_size=int(configured.get("guide_size", 1536)), max_size=int(configured.get("max_size", 1536)),
+                  bbox_threshold=bbox_threshold, bbox_dilation=bbox_dilation, **sampler)
         detailed = _call_comfy_node(
             "FaceDetailer",
             image=image,
@@ -4575,8 +4707,8 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
             cycle=int(configured.get("cycle", 1)),
             inpaint_model=_as_bool(configured.get("inpaint_model", False), False),
             noise_mask_feather=int(configured.get("noise_mask_feather", 20)),
-            tiled_encode=False if is_qi2 else _as_bool(configured.get("tiled_encode", True), True),
-            tiled_decode=False if is_qi2 else _as_bool(configured.get("tiled_decode", True), True),
+            tiled_encode=False if use_crop else _as_bool(configured.get("tiled_encode", True), True),
+            tiled_decode=False if use_crop else _as_bool(configured.get("tiled_decode", True), True),
             wildcard=detailer_positive_text,
             detailer_hook=None,
             scheduler_func_opt=None,
@@ -4647,7 +4779,9 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                 _entry_kind(getattr(pipe, "model_entry", None))
                 or str(getattr(pipe, "model_kind", "") or "").strip().lower()
             )
-            emotion_is_qi2 = pipe_model_kind == "qi2"
+            preserve_alpha = pipe_model_kind in {"qi2", "ideogram4.6"}
+            if pipe_model_kind == "ideogram4.6" and "preset" not in widget_payload.get("bg_remove", {}):
+                bg_settings["preset"] = "Native"
             prompt = self._unwrap_scalar(prompt)
             extra_pnginfo = self._unwrap_scalar(extra_pnginfo)
             cache_dir = _character_cache_dir_from_sheets_path("", widget_payload.get("character_name", ""), unique_id, self._progress_scope)
@@ -4846,7 +4980,7 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                                 source_image,
                                 source_mask,
                                 background_color,
-                                preserve_transparency=emotion_is_qi2,
+                                preserve_transparency=preserve_alpha,
                             )
                             raw_result, face_crop, detailer_mask = self._run_emotion_generation_one(
                                 detailer_input,
@@ -4873,6 +5007,8 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                                 resize_mask_batch(detailer_mask, emotion_target_hw),
                                 mask=True,
                             )
+                        else:
+                            log_event("stage_cache", message=f"Reusing cached {stage_label} image {group_position + 1}/{group_total}.")
 
                         raw_preview = self._emotion_preview_tensor(raw_result)
                         if raw_preview is not None:

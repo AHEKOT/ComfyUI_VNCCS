@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from _vnccs.operation_logger import log_event, log_stage, logged_operation, log_prompts
+from _vnccs.operation_logger import log_event, log_stage, logged_operation, log_prompts, record_pipe_assets, log_pipe_assets
 
 
 def summaries(caplog):
@@ -76,7 +76,32 @@ def test_debug_failure_preserves_traceback(caplog):
     assert caplog.records[-1].exc_info[0] is ValueError
 
 
-def test_info_reports_prompt_length_and_preserves_error_tracebacks(caplog):
+def test_reused_pipe_identifies_confirmed_assets_once_per_operation(caplog):
+    @record_pipe_assets
+    def build():
+        log_event("model_loaded", role="VAE", model="rgba.safetensors", cache="hit")
+        log_event("lora_applied", model="outline.safetensors", strength=0.75, clip_strength=0.0)
+        return SimpleNamespace()
+
+    @logged_operation("CharacterGenerator", "generate")
+    def generate(pipe):
+        for seed in (0, 1):
+            log_pipe_assets(pipe)
+            log_stage("sampling", seed=seed, steps=12)
+
+    with caplog.at_level(logging.INFO, logger="VNCCS"):
+        pipe = build()
+        assert "Reused cached VAE: rgba.safetensors" in caplog.text
+        caplog.clear()
+        generate(pipe)
+    assert caplog.text.count("VAE: rgba.safetensors") == 1
+    assert caplog.text.count("LoRA: outline.safetensors  |  Model weight: 0.75") == 1
+    assert caplog.text.count("Generation started") == 2
+    assert "Seed: 0" in caplog.text and "Seed: 1" in caplog.text
+    assert summaries(caplog)[0]["operation"] not in caplog.text
+
+
+def test_info_reports_full_prompt_and_preserves_error_tracebacks(caplog):
     prompt = "Framing: full body\n" + "character detail " * 300
     with caplog.at_level(logging.INFO, logger="VNCCS"):
         log_event("prompts", component="Creator", positive=prompt, truncate=False)
@@ -84,24 +109,24 @@ def test_info_reports_prompt_length_and_preserves_error_tracebacks(caplog):
             raise ValueError("generation failed")
         except ValueError:
             log_event("exception", component="Creator", level="error", exc_info=True, truncate=False)
-    assert summaries(caplog)[0]["positive_chars"] == len(prompt)
-    assert "positive" not in summaries(caplog)[0]
-    assert "character detail" not in caplog.records[0].getMessage()
+    assert summaries(caplog)[0]["positive"] == prompt
+    assert prompt in caplog.records[0].getMessage()
     assert caplog.records[-1].exc_info[0] is ValueError
 
 
-def test_info_omits_model_text_and_editor_state_even_from_structured_logs(caplog):
-    text = "Private clothing brief"
+def test_info_shows_input_and_output_without_internal_templates_or_editor_state(caplog):
+    private = "Internal template"
     with caplog.at_level(logging.INFO, logger="VNCCS"):
-        log_prompts("Wizard", system=text, user=text, negative="")
-        log_event("text_generation_input", system_prompt=text, prompt=text, display_text=text)
-        log_event("text_generation_output", output=text, display_text=text)
-        log_event("generation_settings", settings={"details": text}, width=512, display_text=text)
+        log_prompts("Wizard", system=private, user="A coat", negative="")
+        log_event("text_generation_input", system_prompt=private, prompt="Blue coat", display_text=private)
+        log_event("text_generation_output", output="A blue velvet coat")
+        log_event("generation_settings", settings={"details": private}, width=512)
     records = summaries(caplog)
     assert len(records) == 4
-    assert text not in caplog.text and text not in json.dumps(records)
-    assert records[0]["negative_chars"] == 0
-    assert records[1]["prompt_chars"] == records[2]["output_chars"] == len(text)
+    assert private not in caplog.text and private not in json.dumps(records)
+    assert records[0]["negative"] == ""
+    for text in ("A coat", "Blue coat", "A blue velvet coat"):
+        assert text in caplog.text
     assert records[3]["width"] == 512
 
 
@@ -111,23 +136,23 @@ def test_readable_blocks_keep_real_line_breaks_and_complete_text(caplog):
         log_event("prompts", component="Creator", context="QI2 encoded preview", positive=prompt,
                   truncate=False, display_text=f"Positive prompt:\n{prompt}")
     message = caplog.records[-1].getMessage()
-    assert message.startswith("[VNCCS] Creator | QI2 encoded preview\n\nPositive prompt:\n")
+    assert message.startswith("[VNCCS] Character Creator V2 | QI2 encoded preview\nPositive prompt:\n")
     assert prompt in message
     assert "\\n" not in message and "positive=" not in message and "truncate=" not in message
     assert summaries(caplog)[0]["positive"] == prompt
 
 
-def test_model_prompt_blocks_are_complete_scoped_and_visible_at_debug(caplog):
+def test_model_prompt_blocks_are_complete_scoped_and_visible_at_info(caplog):
     positive = "Tailored coat\n" + "silver embroidery " * 400
 
     @logged_operation("ClothesDesigner", "preview")
     def generate(unique_id):
         log_prompts("QI2 conditioning", positive=positive, negative="", system=None)
 
-    with caplog.at_level(logging.DEBUG, logger="VNCCS"):
+    with caplog.at_level(logging.INFO, logger="VNCCS"):
         generate("753")
     record = next(record for record in caplog.records if record.vnccs["event"] == "prompts")
-    assert record.levelno == logging.DEBUG
+    assert record.levelno == logging.INFO
     assert record.vnccs["positive"] == positive
     assert record.vnccs["negative"] == ""
     assert "system" not in record.vnccs

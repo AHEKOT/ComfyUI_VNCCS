@@ -1,0 +1,117 @@
+"""Ideogram asset ownership and RGBA behavior with isolated model doubles."""
+
+import pytest
+
+from nodes import ideogram
+
+
+def test_managed_adapter_is_installed_once_and_applied_only_to_the_model(monkeypatch, tmp_path):
+    target = tmp_path / "IG4" / "VNCCS_IG4_RGBA_LoRA.safetensors"
+    cc = ideogram.cc
+    monkeypatch.setattr(cc.folder_paths, "get_folder_paths", lambda category: [str(tmp_path)])
+    downloads = []
+
+    def install(category, name, **metadata):
+        downloads.append((category, name, metadata))
+        target.parent.mkdir()
+        target.write_bytes(b"weights")
+
+    monkeypatch.setattr(ideogram, "ensure_runtime_model", install)
+    monkeypatch.setattr(cc, "_apply_lora_standard", lambda *args: (args, None))
+    for base in ("pose", "preview"):
+        assert ideogram.apply_rgba(base) == (base, None, str(target), 1.0)
+    assert len(downloads) == 1
+    category, name, metadata = downloads[0]
+    assert category == "loras" and name == ideogram.RGBA_LORA_NAME
+    assert metadata["repo_id"] == "MIUProject/VNCCS_Ideogram4.6_RGBA"
+    assert len(metadata["revision"]) == 40 and len(metadata["sha256"]) == 64
+
+
+def test_standalone_loading_uses_ideogram_clip_and_rgba_vae(monkeypatch, caplog):
+    cc = ideogram.cc
+    monkeypatch.setattr(cc, "_find_model_on_disk", lambda path: (path, True))
+    monkeypatch.setattr(cc, "_load_unet", lambda path, settings: "unpatched")
+    monkeypatch.setattr(cc, "_validate_downloaded_model_file", lambda *args: None)
+    monkeypatch.setattr(cc, "_load_lora_file", lambda path: (path, {}))
+    monkeypatch.setattr(cc.comfy.sd, "load_lora_for_models", lambda model, *args: (model + "+rgba", None), raising=False)
+    monkeypatch.setattr(cc.comfy.sd, "CLIPType", type("Types", (), {"IDEOGRAM4": "ig"}), raising=False)
+    monkeypatch.setattr(cc.comfy.sd, "load_clip", lambda **kw: kw["clip_type"], raising=False)
+    from nodes import vnccs_load_vae
+    monkeypatch.setattr(vnccs_load_vae, "load_flux2_klein_rgba_vae", lambda path: path)
+    from _vnccs.operation_logger import logged_operation
+    load = logged_operation("Creator", "preview")(ideogram.load_assets)
+    assert load({}) == ("unpatched+rgba", "ig", "models/vae/flux2-klein-rgba-vae.safetensors")
+    assert "Character Creator V2 | Loaded Text encoder: qwen3vl_8b_int8_convrot.safetensors" in caplog.text
+    assert "VAE: flux2-klein-rgba-vae.safetensors  |  Loader: VNCCS Load VAE (RGBA)" in caplog.text
+    assert "Applied LoRA: VNCCS_IG4_RGBA_LoRA.safetensors  |  Model weight: 1.0  |  CLIP weight: 0.0" in caplog.text
+
+
+@pytest.mark.parametrize("editing", [False, True])
+def test_prompt_writer_is_isolated_and_snapback_preserves_decoded_alpha(monkeypatch, editing, caplog):
+    torch = pytest.importorskip("torch")
+    from nodes import character_generator
+
+    source = torch.zeros(1, 64, 96, 4)
+    donor = torch.ones(1, 32, 64, 3)
+    references = (source, donor) if editing else ()
+    decoded = torch.full_like(source, 0.25)
+    monkeypatch.setattr(ideogram, "ensure_ideogram_asset", lambda category, name: name)
+    monkeypatch.setattr(ideogram.cc, "_load_lora_file", lambda path: (path, {}))
+
+    def apply(model, clip, weights, strength_model, strength_clip):
+        assert (model, clip, weights) == (None, "clean", ideogram.MAGIC_LORA_NAME)
+        assert (strength_model, strength_clip) == (0.0, 1.0)
+        return None, "writer"
+
+    def call(name, **kwargs):
+        if name == "Ideogram46MagicPrompt":
+            assert kwargs["clip"] == "writer"
+            if editing:
+                assert torch.all(kwargs["images"]["image1"] == 1)
+                assert kwargs["images"]["image1"].shape[-1] == 3
+                assert kwargs["images"]["image2"] is donor
+            else:
+                assert not kwargs["images"]
+            return ('{"caption":"ink"}',)
+        if name == "CLIPTextEncode":
+            assert kwargs == {"clip": "clean", "text": '{"caption":"ink"}'}
+            return ("text",)
+        if name == "ReferenceMultiLatent":
+            assert editing and kwargs["images"]["image0"] is source and kwargs["images"]["image1"] is donor
+            assert kwargs["vae"] == "rgba"
+            return "conditioned", None, "edit"
+        if name == "EmptyFlux2LatentImage":
+            assert not editing
+            return ("empty",)
+        if name == "BasicGuider":
+            assert kwargs["conditioning"] == ("conditioned" if editing else "text")
+        if name == "SamplerCustomAdvanced":
+            assert kwargs["latent_image"] == ("edit" if editing else "empty")
+        if name == "VAEDecode":
+            return (decoded,)
+        if name == "Ideogram46Snapback":
+            assert editing and kwargs["image"].shape == kwargs["reference"].shape == (1, 64, 96, 3)
+            return (kwargs["reference"],)
+        return (object(),)
+
+    monkeypatch.setattr(ideogram.comfy.sd, "load_lora_for_models", apply, raising=False)
+    monkeypatch.setattr(character_generator, "_call_comfy_node", call)
+    from _vnccs.operation_logger import logged_operation
+
+    @logged_operation("Creator", "preview")
+    def preview():
+        caption = ideogram.magic_prompt("clean", "ink", 96, 64, references)
+        return ideogram.generate("model", "clean", "rgba", caption, 96, 64, 7, images=references)
+
+    output = preview()
+    messages = [r.getMessage() for r in caplog.records if r.name == "VNCCS"]
+    assert all(message.startswith("[VNCCS] Character Creator V2 | ") for message in messages)
+    assert "User prompt:\nink" in caplog.text
+    assert ideogram.MAGIC_LORA_NAME.split("/")[-1] in caplog.text
+    assert "Model weight: 0.0  |  CLIP weight: 1.0" in caplog.text
+    assert caplog.text.count('{"caption":"ink"}') == 1
+    assert "Generation started  |  Resolution: 96 x 64" in caplog.text
+    assert "Seed: 7" in caplog.text and "Format: RGBA" in caplog.text
+    assert not any(token in caplog.text for token in ("operation=", "event=", "positive_chars="))
+    assert torch.equal(output[..., 3], decoded[..., 3])
+    assert torch.equal(output[..., :3], (source if editing else decoded)[..., :3])
