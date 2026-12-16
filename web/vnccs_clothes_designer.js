@@ -1609,10 +1609,15 @@ app.registerExtension({
                         ["qi2", "ideogram4.6"].includes(kind)
                         && state.activeTab === "generate"
                     );
-                    const label = kind === "ideogram4.6" ? "Magic Prompt" : "Prompt Enhancement";
-                    els.promptEnhancementLabel.textContent = label;
-                    els.promptEnhancement.setAttribute("aria-label", label);
-                    els.promptEnhancement.setValue(state.gen_settings.qi2_prompt_enhancement !== false);
+                    const input = els.promptEnhancement;
+                    if (kind === "ideogram4.6") {
+                        els.promptEnhancementLabel.textContent = "Magic Prompt";
+                        input.setAttribute("aria-label", "Magic Prompt");
+                    } else {
+                        els.promptEnhancementLabel.textContent = "Prompt Enhancement";
+                        input.setAttribute("aria-label", "Prompt Enhancement");
+                    }
+                    input.setValue(state.gen_settings.qi2_prompt_enhancement !== false);
                 };
 
                 const syncGenerationControls = () => {
