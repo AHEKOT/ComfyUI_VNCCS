@@ -336,8 +336,8 @@
       "hf_repo": "MIUProject/VNCCS_Ideogram4.6_RGBA",
       "revision": "cb10c54a7f90587c324d821c85d4819deb6bab6c",
       "sha256": "caab696ecc370d38141f72645354864fd5056764e149a14c343a946c2be9273f",
-      "hf_path": "VNCCS_IG4_RGBA_LoRA.safetensors",
-      "local_path": "models/loras/IG4/VNCCS_IG4_RGBA_LoRA.safetensors",
+      "hf_path": "VNCCS_IG4_RGBA_LoRA_v1.safetensors",
+      "local_path": "models/loras/IG4/VNCCS_IG4_RGBA_LoRA_v1.safetensors",
       "version": "1.0",
       "description": "Ideogram 4.6 LoRA for transparent backgrounds."
     },
@@ -348,8 +348,8 @@
       "hf_repo": "MIUProject/VNCCS_PoseStudio_Ideogram4.6",
       "revision": "0ec9b011fc5415ce4b253532483557914a24b59d",
       "sha256": "a62d8a95f96df63fbd7305d419b7d54c500073459d3678f6f105cb72abb96214",
-      "hf_path": "VNCCS_IG4_PoseStudioV1.safetensors",
-      "local_path": "models/loras/IG4/VNCCS_IG4_PoseStudioV1.safetensors",
+      "hf_path": "VNCCS_IG4_PoseStudioV1.1.safetensors",
+      "local_path": "models/loras/IG4/VNCCS_IG4_PoseStudioV1.1.safetensors",
       "version": "1.0",
       "description": "Pose Studio LoRA for Ideogram 4.6."
     },
