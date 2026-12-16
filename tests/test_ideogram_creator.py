@@ -48,9 +48,13 @@ def test_creator_uses_only_magic_prompt_and_keeps_alpha(monkeypatch, tmp_path, e
 
 def test_ideogram_emotion_pipe_uses_rgba_once_and_skips_qi2_turbo(monkeypatch):
     monkeypatch.setattr(ideogram, "load_assets", lambda settings: ("rgba", "clip", "vae"))
+    monkeypatch.setattr(ideogram.cc, "_get_cc_config", lambda repo: {"lora": [
+        {"name": name, "kind": "Ideogram4.6", "local_path": f"models/loras/demo/{file}"}
+        for name, file in [(ideogram.RGBA_LORA_NAME, "alpha.safetensors"), (ideogram.MAGIC_LORA_NAME, "writer.safetensors")]
+    ]})
     settings = {"mode_settings": {"ideogram4.6": {
         "seed": 7, "turbo_enabled": True, "qi2_cache": {"device": "gpu"},
-        "lora_stack": [{"name": ideogram.RGBA_LORA_NAME.replace("/", "\\")}, {"name": ideogram.MAGIC_LORA_NAME}],
+        "lora_stack": [{"name": r"demo\alpha.safetensors"}, {"name": "demo/writer.safetensors"}],
     }}}
     pipe, seed = emotion.build_emotion_pipe("Ideogram4.6", json.dumps(settings))
     assert seed == 7

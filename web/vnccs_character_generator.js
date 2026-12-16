@@ -20,6 +20,12 @@ const DEFAULT_DATA = {
     common: {
         target_size: 1024,
     },
+    snapback: {
+        change_threshold: 12,
+        blur: 16,
+        feather: 32,
+        shade_match: false,
+    },
     pose_generation: {
         target_size: 1024,
         override_resolution: false,
@@ -1805,6 +1811,15 @@ class CharacterGeneratorWidget {
             section, key, label, type: "textarea", wide: true, ...extra,
         });
         const groups = [];
+        const snapback = {
+            title: this.isClone ? "VNCCS Snapback · Remove Clothes" : "VNCCS Snapback",
+            fields: [
+                number("snapback", "change_threshold", "change_threshold", 0, 255, 0.5),
+                number("snapback", "blur", "blur", 0, 64, 0.5),
+                number("snapback", "feather", "feather", 0, 512),
+                check("snapback", "shade_match", "shade_match"),
+            ],
+        };
 
         if (!this.isEmotions) {
             const poseTargetSection = this.isClone ? "common" : "pose_generation";
@@ -1894,6 +1909,7 @@ class CharacterGeneratorWidget {
                 });
             }
 
+            if (this.isClothes || this.isClone) groups.push(snapback);
             groups.push({
                 title: "Generator Upscaler",
                 fields: [
@@ -1983,6 +1999,7 @@ class CharacterGeneratorWidget {
                     note: "Steps and CFG come from the connected pipe. Face Detailer denoise is controlled in the main panel. Sampler and scheduler can optionally be overridden here. Seed remains per emotion item.",
                 });
             }
+            groups.push(snapback);
             groups.push({
                 title: useCrop ? "VNCCS Emotion Crop Merge" : "VNCCS Emotion Matte Merge",
                 fields: [

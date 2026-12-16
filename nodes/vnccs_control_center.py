@@ -1534,7 +1534,7 @@ def _apply_loras(model, clip, lora_states, config, model_type, type_settings=Non
     state_by_name = {item["name"]: item for item in (lora_states or []) if item.get("name")}
     if _entry_kind(model_entry) == "ideogram4.6":
         from .ideogram import apply_rgba
-        model = apply_rgba(model)
+        model = apply_rgba(model, config)
 
     for entry in entries:
         name = entry.get("name", "")

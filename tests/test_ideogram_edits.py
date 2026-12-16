@@ -30,7 +30,7 @@ def test_pose_weights_only_apply_to_pose_generation(monkeypatch, pipe):
     def apply(name, **kwargs):
         assert name == "LoraLoaderModelOnly"
         assert kwargs["model"] == pipe.model and kwargs["strength_model"] == 1.0
-        assert kwargs["lora_name"].endswith("VNCCS_IG4_PoseStudioV1.safetensors")
+        assert kwargs["lora_name"] == "releases/new/pose.safetensors"
         return ("rgba+pose",)
 
     def generate(model, clip, vae, prompt, width, height, **kwargs):
@@ -38,7 +38,12 @@ def test_pose_weights_only_apply_to_pose_generation(monkeypatch, pipe):
         return source
 
     monkeypatch.setattr(cg, "_call_comfy_node", apply)
-    monkeypatch.setattr(ideogram, "ensure_ideogram_asset", lambda folder, name: name)
+    assert node._find_pose_lora(pipe)["status"] == "missing"
+    pipe.lora_entries = [{
+        "name": cg.IDEOGRAM_POSE_GENERATION_LORA_NAME, "kind": "Ideogram4.6",
+        "local_path": "models/loras/releases/new/pose.safetensors",
+    }]
+    monkeypatch.setattr(cg, "_find_model_on_disk", lambda path: (path, True))
     monkeypatch.setattr(ideogram, "generate", generate)
     node._run_pose_generation(pose, source, pipe, "Standing", settings["pose_generation"],
                               lora_info=node._find_pose_lora(pipe), bg_remove_settings=settings["bg_remove"])

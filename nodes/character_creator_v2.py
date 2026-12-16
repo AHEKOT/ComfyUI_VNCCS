@@ -693,7 +693,9 @@ def normalize_gen_settings(gen_settings):
         merged.update(clip_type="ideogram4", scheduler="ideogram4", cfg=1.0, turbo_enabled=False)
         for key in ("age_lora_name", "dmd_lora_name", "qi2_cache", "qi2_overhaul_strength"):
             merged.pop(key, None)
-        managed = {basename_agnostic(name).lower() for name in (ideogram.RGBA_LORA_NAME, ideogram.MAGIC_LORA_NAME)}
+        managed = {basename_agnostic(entry["local_path"]).lower()
+                   for name, entry in ideogram.managed_loras().items()
+                   if name in (ideogram.RGBA_LORA_NAME, ideogram.MAGIC_LORA_NAME)}
         merged["lora_stack"] = [
             item for item in merged["lora_stack"]
             if basename_agnostic(item.get("name")).lower() not in managed
@@ -740,9 +742,12 @@ def _generation_file_signatures(settings):
                   *(item.get("name") for item in settings.get("lora_stack", []))]
     paths = [get_lora_full_path(name) for name in lora_names if name and name != "None"]
     if mode == "ideogram4.6":
-        paths.append(control_center._find_model_on_disk(f"models/loras/{ideogram.RGBA_LORA_NAME}")[0])
+        managed = ideogram.managed_loras()
+        names = [ideogram.RGBA_LORA_NAME]
         if settings.get("qi2_prompt_enhancement", True) is not False:
-            paths.append(control_center._find_model_on_disk(f"models/loras/{ideogram.MAGIC_LORA_NAME}")[0])
+            names.append(ideogram.MAGIC_LORA_NAME)
+        paths.extend(control_center._find_model_on_disk(managed[name]["local_path"])[0]
+                     for name in names if name in managed)
     if mode == "qi2":
         if normalize_overhaul_strength(settings.get("qi2_overhaul_strength", .5)):
             paths.append(_creator_overhaul_lora_path())

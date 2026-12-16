@@ -5,30 +5,29 @@ import pytest
 from nodes import ideogram
 
 
-def test_managed_adapter_is_installed_once_and_applied_only_to_the_model(monkeypatch, tmp_path):
-    target = tmp_path / "IG4" / "VNCCS_IG4_RGBA_LoRA.safetensors"
+@pytest.mark.parametrize("relative", ["first/a.safetensors", "other/subdir/b.safetensors"])
+def test_rgba_uses_only_installed_catalog_weights(monkeypatch, tmp_path, relative):
     cc = ideogram.cc
+    catalog = {"lora": [{"name": ideogram.RGBA_LORA_NAME, "kind": "Ideogram4.6",
+                         "local_path": f"models/loras/{relative}", "type": "Helper"}]}
     monkeypatch.setattr(cc.folder_paths, "get_folder_paths", lambda category: [str(tmp_path)])
-    downloads = []
-
-    def install(category, name, **metadata):
-        downloads.append((category, name, metadata))
-        target.parent.mkdir()
-        target.write_bytes(b"weights")
-
-    monkeypatch.setattr(ideogram, "ensure_runtime_model", install)
     monkeypatch.setattr(cc, "_apply_lora_standard", lambda *args: (args, None))
+    monkeypatch.setattr(cc, "_download_with_progress", lambda *a, **kw: pytest.fail("Unexpected download"))
+    monkeypatch.setattr(ideogram, "ensure_runtime_model", lambda *a, **kw: pytest.fail("Unexpected download"))
+    with pytest.raises(FileNotFoundError, match="Install it in Control Center"):
+        ideogram.apply_rgba("pose", catalog)
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"installed")
     for base in ("pose", "preview"):
-        assert ideogram.apply_rgba(base) == (base, None, str(target), 1.0)
-    assert len(downloads) == 1
-    category, name, metadata = downloads[0]
-    assert category == "loras" and name == ideogram.RGBA_LORA_NAME
-    assert metadata["repo_id"] == "MIUProject/VNCCS_Ideogram4.6_RGBA"
-    assert len(metadata["revision"]) == 40 and len(metadata["sha256"]) == 64
+        assert ideogram.apply_rgba(base, catalog) == (base, None, str(target), 1.0)
 
 
 def test_standalone_loading_uses_ideogram_clip_and_rgba_vae(monkeypatch, caplog):
     cc = ideogram.cc
+    monkeypatch.setattr(cc, "_get_cc_config", lambda repo: {"lora": [{
+        "kind": "Ideogram4.6", "name": ideogram.RGBA_LORA_NAME, "local_path": "models/loras/demo/alpha.safetensors",
+    }]})
     monkeypatch.setattr(cc, "_find_model_on_disk", lambda path: (path, True))
     monkeypatch.setattr(cc, "_load_unet", lambda path, settings: "unpatched")
     monkeypatch.setattr(cc, "_validate_downloaded_model_file", lambda *args: None)
@@ -43,7 +42,7 @@ def test_standalone_loading_uses_ideogram_clip_and_rgba_vae(monkeypatch, caplog)
     assert load({}) == ("unpatched+rgba", "ig", "models/vae/flux2-klein-rgba-vae.safetensors")
     assert "Character Creator V2 | Loaded Text encoder: qwen3vl_8b_int8_convrot.safetensors" in caplog.text
     assert "VAE: flux2-klein-rgba-vae.safetensors  |  Loader: VNCCS Load VAE (RGBA)" in caplog.text
-    assert "Applied LoRA: VNCCS_IG4_RGBA_LoRA.safetensors  |  Model weight: 1.0  |  CLIP weight: 0.0" in caplog.text
+    assert "Applied LoRA: alpha.safetensors  |  Model weight: 1.0  |  CLIP weight: 0.0" in caplog.text
 
 
 @pytest.mark.parametrize("editing", [False, True])
@@ -55,11 +54,15 @@ def test_prompt_writer_is_isolated_and_snapback_preserves_decoded_alpha(monkeypa
     donor = torch.ones(1, 32, 64, 3)
     references = (source, donor) if editing else ()
     decoded = torch.full_like(source, 0.25)
-    monkeypatch.setattr(ideogram, "ensure_ideogram_asset", lambda category, name: name)
+    writer_path = "demo/writer.safetensors"
+    monkeypatch.setattr(ideogram.cc, "_get_cc_config", lambda repo: {"lora": [{
+        "kind": "Ideogram4.6", "name": ideogram.MAGIC_LORA_NAME, "local_path": f"models/loras/{writer_path}",
+    }]})
+    monkeypatch.setattr(ideogram.cc, "_find_model_on_disk", lambda path: (writer_path, True))
     monkeypatch.setattr(ideogram.cc, "_load_lora_file", lambda path: (path, {}))
 
     def apply(model, clip, weights, strength_model, strength_clip):
-        assert (model, clip, weights) == (None, "clean", ideogram.MAGIC_LORA_NAME)
+        assert (model, clip, weights) == (None, "clean", writer_path)
         assert (strength_model, strength_clip) == (0.0, 1.0)
         return None, "writer"
 
@@ -107,7 +110,7 @@ def test_prompt_writer_is_isolated_and_snapback_preserves_decoded_alpha(monkeypa
     messages = [r.getMessage() for r in caplog.records if r.name == "VNCCS"]
     assert all(message.startswith("[VNCCS] Character Creator V2 | ") for message in messages)
     assert "User prompt:\nink" in caplog.text
-    assert ideogram.MAGIC_LORA_NAME.split("/")[-1] in caplog.text
+    assert "writer.safetensors" in caplog.text
     assert "Model weight: 0.0  |  CLIP weight: 1.0" in caplog.text
     assert caplog.text.count('{"caption":"ink"}') == 1
     assert "Generation started  |  Resolution: 96 x 64" in caplog.text

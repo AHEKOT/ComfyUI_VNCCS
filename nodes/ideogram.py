@@ -9,8 +9,9 @@ from .runtime_cleanup import inference_stage
 from .runtime_model_download import ensure_runtime_model
 
 
-RGBA_LORA_NAME = "IG4/VNCCS_IG4_RGBA_LoRA.safetensors"
-MAGIC_LORA_NAME = "IG4/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors"
+RGBA_LORA_NAME = "VNCCS RGBA Ideogram 4.6"
+MAGIC_LORA_NAME = "Ideogram 4.6 Magic Prompt"
+CATALOG = "MIUProject/VNCCS_v3.0"
 DEFAULTS = {
     "generation_mode": "ideogram4.6",
     "diffusion_model_name": "ideogram_4.6_int8_convrot.safetensors",
@@ -29,10 +30,27 @@ DEFAULTS = {
 }
 
 
+def managed_loras(config=None):
+    if config is None:
+        config = cc._apply_active_installed_paths(cc._get_cc_config(CATALOG))
+    return {item["name"]: item for item in config.get("lora", [])
+            if cc._entry_kind(item) == "ideogram4.6" and not item.get("custom")}
+
+
+def _installed_lora_path(name, config=None):
+    entry = managed_loras(config).get(name)
+    if not entry:
+        raise FileNotFoundError(f"LoRA not found in Control Center: {name}")
+    path, installed = cc._find_model_on_disk(entry["local_path"])
+    if not installed:
+        raise FileNotFoundError(f"LoRA '{name}' is not installed. Install it in Control Center.")
+    return path
+
+
 def ensure_ideogram_asset(category, filename):
     """Resolve an installed file or install its pinned Control Center entry."""
-    section = {"diffusion_models": "models", "text_encoders": "clip", "vae": "vae", "loras": "lora"}[category]
-    config = cc._get_cc_config("MIUProject/VNCCS_v3.0")
+    section = {"diffusion_models": "models", "text_encoders": "clip", "vae": "vae"}[category]
+    config = cc._get_cc_config(CATALOG)
     entry = next((item for item in config[section]
                   if cc._entry_kind(item) == "ideogram4.6" and not item.get("custom")
                   and filename.replace("\\", "/") in {
@@ -65,8 +83,8 @@ def ensure_ideogram_asset(category, filename):
     return path
 
 
-def apply_rgba(model):
-    path = ensure_ideogram_asset("loras", RGBA_LORA_NAME)
+def apply_rgba(model, config=None):
+    path = _installed_lora_path(RGBA_LORA_NAME, config)
     return cc._apply_lora_standard(model, None, path, 1.0)[0]
 
 
@@ -105,7 +123,7 @@ def magic_prompt(clip, prompt, width, height, images=()):
 
     with torch.inference_mode():
         log_prompts("Magic Prompt input", user=prompt)
-        path = ensure_ideogram_asset("loras", MAGIC_LORA_NAME)
+        path = _installed_lora_path(MAGIC_LORA_NAME)
         weights, _ = cc._load_lora_file(path)
         _, writer = comfy.sd.load_lora_for_models(None, clip, weights, 0.0, 1.0)
         log_event("lora_applied", component="Ideogram", model=basename_agnostic(path),

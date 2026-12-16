@@ -190,7 +190,7 @@ def test_ideogram_keeps_rgba_on_and_refreshes_the_prompt_encoder(monkeypatch, tm
     monkeypatch.setitem(sys.modules, f"{cc.__package__}.vnccs_load_vae", SimpleNamespace(
         load_flux2_klein_rgba_vae=lambda path: calls.append(path) or Asset()))
     monkeypatch.setitem(sys.modules, f"{cc.__package__}.ideogram", SimpleNamespace(
-        apply_rgba=lambda model: calls.append("rgba") or model))
+        apply_rgba=lambda model, catalog: calls.append("rgba") or model))
     first = cc._build_control_center_pipe("test/repo", state)
     second = cc._build_control_center_pipe("test/repo", state)
     assert (first.model_kind, first.sample_steps, first.cfg, first.sampler_name, first.scheduler) == (

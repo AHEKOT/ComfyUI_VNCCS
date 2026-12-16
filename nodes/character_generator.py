@@ -68,6 +68,7 @@ from .vnccs_control_center import (
     _download_with_progress,
 )
 from .qi2_viggle import viggle_turbo_sigmas
+from .snapback import VNCCSSnapback, _premultiply, _unpremultiply
 from .vnccs_utils import VNCCSChromaKey, VNCCS_MaskExtractor, _flatten_image_tensors, _as_bool, _ensure_float01
 from ..utils import (
     atomic_output_path,
@@ -819,6 +820,10 @@ QI2_EMOTION_PROMPT_TEMPLATE = (
 DEFAULT_WIDGET_DATA = {
     "common": {
         "target_size": 1024,
+    },
+    "snapback": {
+        key: spec["default"] for key, (_, spec) in VNCCSSnapback.INPUT_TYPES()["required"].items()
+        if "default" in spec
     },
     "upscaler": {
         "mode": "seedvr",
@@ -1715,6 +1720,24 @@ class VNCCS_CharacterGenerator:
         ).permute(0, 2, 3, 1).contiguous()
         return aligned, (left, top, right, bottom)
 
+    def _apply_snapback(self, image, reference, settings, background="White"):
+        # Compare on the decoded canvas, before resizing or compositing the edit.
+        reference = reference.to(image)
+        if reference.shape[-1] == 4 and image.shape[-1] == 3:
+            # An RGB edit can extend beyond the old silhouette. Match the
+            # encoder's background instead of clipping it to the source alpha.
+            reference = VNCCS_MaskExtractor().fill_alpha_with_color(reference, background)[0]
+        if reference.shape[1:3] != image.shape[1:3]:
+            rgba = reference.shape[-1] == 4
+            reference = _resize_image_batch(_premultiply(reference) if rgba else reference, image.shape[1:3])
+            if rgba:
+                reference = _unpremultiply(reference)
+        options = {key: settings.get(key, default) for key, default in DEFAULT_WIDGET_DATA["snapback"].items()}
+        options["shade_match"] = _as_bool(options["shade_match"])
+        # Kornia's reflection padding needs a radius smaller than both axes.
+        options["blur"] = min(options["blur"], (min(image.shape[1:3]) - 1) / 4)
+        return VNCCSSnapback().snapback(image, reference, **options)[0]
+
     def _run_qi2_emotion_crop_generation(
         self,
         image,
@@ -1726,6 +1749,7 @@ class VNCCS_CharacterGenerator:
         sampler,
         bbox_detector,
         configured,
+        snapback_settings=None,
     ):
         try:
             bbox_threshold = max(0.0, min(1.0, float(configured.get("bbox_threshold", 0.5))))
@@ -1767,6 +1791,7 @@ class VNCCS_CharacterGenerator:
         if pipe_values.get("model_kind") == "ideogram4.6":
             generated_crop = self._ideogram_edit(
                 pipe_values, pipe_values["model"], prompt, (aligned_crop,), target_size, sampler,
+                snapback=False,
             )
         else:
             scaled_crop = _call_comfy_node(
@@ -1803,6 +1828,7 @@ class VNCCS_CharacterGenerator:
             samples = self._qi2_sample(model, positive, negative, latent, sampler, turbo=turbo)
             generated_crop = self._qi2_decode(samples, pipe_values["vae"])
         generated_crop = self._list_to_batch(generated_crop)
+        generated_crop = self._apply_snapback(generated_crop, aligned_crop, snapback_settings or {})
         aligned_h, aligned_w = int(aligned_crop.shape[1]), int(aligned_crop.shape[2])
         paste_crop = self._tensor_resize_like_impact(generated_crop, aligned_w, aligned_h)
         left, top, right, bottom = crop_padding
@@ -1946,13 +1972,6 @@ class VNCCS_CharacterGenerator:
         else:
             raise RuntimeError(f"Unsupported pose generation model family: {model_kind or 'unknown'}")
         info = self._find_lora(pipe, name)
-        if model_kind == "ideogram4.6" and not info.get("exists"):
-            from .ideogram import ensure_ideogram_asset
-
-            filename = "VNCCS_IG4_PoseStudioV1.safetensors"
-            path = ensure_ideogram_asset("loras", filename)
-            info.update(path=path, file=filename, rel_path=f"IG4/{filename}", exists=True,
-                        status="ready", message=f"{name}: {filename}")
         if model_kind == "minimaxh3" and info.get("custom") and not info.get("enabled"):
             info.update(
                 status="disabled",
@@ -2294,6 +2313,7 @@ class VNCCS_CharacterGenerator:
         progress_start=0,
         progress_total=None,
         align_image1=False,
+        snapback_settings=None,
     ):
         pipe_values = self._extract_pipe(pipe)
         pose_parts = self._image_list(poses)
@@ -2319,6 +2339,9 @@ class VNCCS_CharacterGenerator:
                     progress_start=index, progress_total=total,
                     align_image1=align_image1,
                 )
+                if snapback_settings is not None:
+                    image = self._apply_snapback(image, pose, snapback_settings,
+                                                 "White" if self._is_qi2_pipe(pipe_values) else background)
                 generated.append(image)
                 self._emit(
                     unique_id, stage, "running", image,
@@ -2495,7 +2518,7 @@ class VNCCS_CharacterGenerator:
             log_event("lora_skipped", model="Clothes Core", reason="No Ideogram adapter")
             return self._ideogram_edit(
                 pipe_values, pipe_values["model"], settings.get("prompt", DEFAULT_WIDGET_DATA["remove_clothes"]["prompt"]),
-                (character,), qwen_settings["target_size"], sampler,
+                (character,), qwen_settings["target_size"], sampler, snapback=False,
             )
         vae_decode = self._vae_decode_settings(vae_decode_settings)
         character_rgb = character if self._is_qi2_pipe(pipe_values) else VNCCS_MaskExtractor().fill_alpha_with_color(
@@ -3572,6 +3595,9 @@ class VNCCS_CharacterCloneGenerator(VNCCS_CharacterGenerator):
                     vae_decode_settings=settings["vae_decode"],
                     unique_id=unique_id,
                 )
+                naked_character = self._apply_snapback(
+                    naked_character, character, settings["snapback"], "White" if native_references else "Green",
+                )
                 self._save_stage(cache_dir, "remove_clothes", naked_character)
                 self._emit(
                     unique_id,
@@ -3729,8 +3755,12 @@ class VNCCS_ClothesGenerator(VNCCS_CharacterGenerator):
                     publish_each=regenerate_index is None,
                     preview_cache_dir=cache_dir,
                     align_image1=True,
+                    snapback_settings=settings["snapback"],
                 )
                 if regenerate_index is not None:
+                    pose_images = self._apply_snapback(
+                        pose_images, pose_input, settings["snapback"], "White" if native_references else background,
+                    )
                     pose_images = self._replace_batch_item(_load_cached_images(cache_dir, "pose_generation"), regenerate_index, pose_images)
                 self._save_stage(cache_dir, "pose_generation", pose_images)
             pose_total = pose_images.shape[0] if torch.is_tensor(pose_images) and pose_images.ndim == 4 else 0
@@ -4584,6 +4614,7 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
         use_sam=False,
         detailer_settings=None,
         bg_remove_settings=None,
+        snapback_settings=None,
     ):
         pipe_values = self._extract_pipe(pipe)
         configured = detailer_settings if isinstance(detailer_settings, dict) else {}
@@ -4646,6 +4677,7 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                 {**sampler, "seed": int(pipe_values["seed"] if seed is None else seed), "denoise": 1.0},
                 bbox_detector,
                 configured,
+                snapback_settings,
             )
 
         sam_model = None
@@ -4714,6 +4746,7 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
             scheduler_func_opt=None,
         )
         full_image = self._list_to_batch(detailed[0])
+        full_image = self._apply_snapback(full_image, image, snapback_settings or {})
         face_crop = self._list_to_batch(detailed[1]) if len(detailed) > 1 and detailed[1] is not None else full_image
         detailer_mask = self._detailer_mask_from_result(detailed, image, full_image)
         return full_image, face_crop, detailer_mask
@@ -4998,6 +5031,7 @@ class VNCCS_EmotionsGenerator(VNCCS_CharacterGenerator):
                                 use_sam=use_sam,
                                 detailer_settings=emotion_settings,
                                 bg_remove_settings=bg_settings,
+                                snapback_settings=widget_payload.get("snapback"),
                             )
                             self._save_emotion_cache_item(cache_dir, stage_key, group_position, raw_result)
                             self._save_emotion_cache_item(
