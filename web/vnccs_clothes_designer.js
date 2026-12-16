@@ -1604,10 +1604,14 @@ app.registerExtension({
 
                 const syncPromptEnhancementControl = () => {
                     if (!els.promptEnhancementRow || !els.promptEnhancement) return;
+                    const kind = getConnectedModelKind().trim().toLowerCase();
                     els.promptEnhancementRow.hidden = !(
-                        ["qi2", "ideogram4.6"].includes(getConnectedModelKind().trim().toLowerCase())
+                        ["qi2", "ideogram4.6"].includes(kind)
                         && state.activeTab === "generate"
                     );
+                    const label = kind === "ideogram4.6" ? "Magic Prompt" : "Prompt Enhancement";
+                    els.promptEnhancementLabel.textContent = label;
+                    els.promptEnhancement.setAttribute("aria-label", label);
                     els.promptEnhancement.setValue(state.gen_settings.qi2_prompt_enhancement !== false);
                 };
 
@@ -1702,14 +1706,12 @@ app.registerExtension({
                     badge.className = "vnccs-clothes-prompt-badge";
                     const name = document.createElement("div");
                     name.className = "vnccs-clothes-prompt-name";
-                    name.textContent = "Prompt Enhancement";
                     const status = document.createElement("div");
                     const toggle = document.createElement("label");
                     toggle.className = "vnccs-clothes-prompt-toggle";
                     toggle.onclick = event => event.stopPropagation();
                     const input = document.createElement("input");
                     input.type = "checkbox";
-                    input.setAttribute("aria-label", "Prompt Enhancement");
                     input.setValue = enabled => {
                         input.checked = enabled;
                         row.classList.toggle("is-selected", enabled);
@@ -1738,6 +1740,7 @@ app.registerExtension({
                     toggle.append(input, track, thumb);
                     row.append(badge, name, status, toggle);
                     els.promptEnhancementRow = row;
+                    els.promptEnhancementLabel = name;
                     els.promptEnhancement = input;
                     syncPromptEnhancementControl();
                     return row;

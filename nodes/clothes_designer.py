@@ -570,6 +570,8 @@ class ClothesDesigner:
             use_magic_prompt = is_ideogram and enhance
             edit_system_prompt = _qi2_edit_system_prompt() if use_qi2_rewriter else None
             style_description = _clothes_style_description(character_name) if use_qi2_rewriter or use_magic_prompt else ""
+            from .character_generator import DEFAULT_WIDGET_DATA
+            snapback_settings = DEFAULT_WIDGET_DATA["snapback"]
 
             # 3. Cache check
             c_img_path, c_info_path = self.get_cache_paths(character_name, costume_name)
@@ -590,6 +592,7 @@ class ClothesDesigner:
                         "scheduler": scheduler,
                     },
                     "clothes_core_lora": clothes_core_lora,
+                    "vnccs_snapback": snapback_settings,
                     "resolution": {"model_kind": model_kind, "target_size": target_size, "image1_multiple": 32},
                 }
                 if is_ideogram:
@@ -664,6 +667,7 @@ class ClothesDesigner:
                 )
 
             def publish_preview(image):
+                image = VNCCS_CharacterGenerator()._apply_snapback(image, ref_image, snapback_settings)
                 # Publish the preview before reporting success to the widget.
                 i_pil = Image.fromarray(np.clip(255. * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
                 _save_preview_cache(i_pil, c_img_path, c_info_path, {"hash": input_hash, "widget_data": data})
@@ -687,7 +691,7 @@ class ClothesDesigner:
                     positive_prompt = magic_prompt(clip, f"{positive_prompt}\n{constraints}", width, height, images=references)
                 image = generate(
                     model, clip, vae, positive_prompt, width, height, seed=seed_int,
-                    steps=sample_steps, sampler_name=sampler_name, images=references,
+                    steps=sample_steps, sampler_name=sampler_name, images=references, snapback=False,
                 )
                 return publish_preview(image)
 
