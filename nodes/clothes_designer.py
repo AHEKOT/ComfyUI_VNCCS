@@ -1,4 +1,4 @@
-from ..operation_logger import log_event, log_stage, logged_operation, log_prompts
+from ..operation_logger import log_event, log_stage, logged_operation, log_prompts, log_pipe_assets
 
 from .preview_runtime import run_wizard_job, run_preview_job
 from .generator_context import serialized_generator, forget_character_contexts
@@ -15,14 +15,15 @@ from PIL import Image, ImageOps
 import numpy as np
 import re
 
+from .runtime_cleanup import NodeUnavailable
 from ..utils import (
-    character_dir, save_costume_info, delete_costume,
-    list_pose_preview_files as list_preview_sprite_files,
-    load_character_info, load_costume_info, list_costumes, ensure_costume_structure,
+    character_dir, save_costume_entry, delete_costume,
+    list_pose_preview_files as list_preview_sprite_files, indexed_pose_paths,
+    load_character_info, load_costume_info, list_costumes,
     sheets_dir,
     ensure_safe_name, safe_join_under, safe_relative_path, atomic_output_path,
     validate_costume_info, privileged_route, character_storage_lock, load_costume_snapshot,
-    require_existing_costume, is_sprite_archive_dir,
+    require_existing_costume, is_sprite_archive_dir, costume_cache_name,
 )
 from .character_generator import (
     _call_comfy_node,
@@ -117,10 +118,7 @@ def _clothes_style_description(character_name):
     return _character_style_prompt({"style": "none", **info})
 
 
-def _rewrite_qi2_clothes_prompt(clip, prompt, reference, background_color, system_prompt, style_description=""):
-    from .character_generator import _qi2_reference_image
-    from .character_creator_v2 import QI2_TEXT_GENERATION_DEFAULTS, _qi2_rewritten_prompt
-
+def _clothes_edit_constraints(background_color, style_description):
     constraints = (
         "Edit the outfit of the character in the image using the requested clothing. "
         "Preserve the identity, all face details, hair, body proportions and physique, skin color and its texture, "
@@ -129,10 +127,19 @@ def _rewrite_qi2_clothes_prompt(clip, prompt, reference, background_color, syste
     )
     if style_description:
         constraints += f" Align clothing render image with character's: {style_description}"
+    return constraints
+
+
+def _rewrite_qi2_clothes_prompt(clip, prompt, reference, background_color, system_prompt, style_description=""):
+    from .character_generator import _qi2_reference_image
+    from .character_creator_v2 import QI2_TEXT_GENERATION_DEFAULTS, _qi2_rewritten_prompt
+
+    constraints = _clothes_edit_constraints(background_color, style_description)
     request = (
         f"{prompt}\n{constraints}\n"
         "This is an outfit edit of the target canvas, preserving its framing and aspect ratio."
     )
+    log_prompts("Original clothing request", positive=prompt)
     log_stage("rewriting_prompt", component="ClothesDesigner")
     generated_text = _call_comfy_node(
         "TextGenerate", clip=clip,
@@ -141,12 +148,13 @@ def _rewrite_qi2_clothes_prompt(clip, prompt, reference, background_color, syste
         **QI2_TEXT_GENERATION_DEFAULTS,
     )[0]
     rewritten = _qi2_rewritten_prompt(generated_text, prompt)
+    log_event("prompt_enhancement_result", applied=rewritten != prompt, template="Qwen Image 2.1 edit")
     # Keep application-owned constraints after PE too.
     return f"{rewritten}\n{constraints}"
 
 
 def _clothes_target_size(settings, model_kind):
-    default = 1536 if model_kind == "minimaxh3" else 1024
+    default = {"minimaxh3": 1536, "ideogram4.6": 3072}.get(model_kind, 1024)
     value = settings.get("target_size")
     if value is None or value == "":
         return default
@@ -280,7 +288,9 @@ def _normalize_lora_rel_path(value):
 
 
 def _resolve_pipe_clothes_core_lora(pipe):
-    model_kind = _entry_kind(getattr(pipe, "model_entry", None))
+    model_kind = _entry_kind(getattr(pipe, "model_entry", None)) or str(getattr(pipe, "model_kind", "")).lower()
+    if model_kind == "ideogram4.6":
+        return ""
     for entry in getattr(pipe, "lora_entries", []) or []:
         if not isinstance(entry, dict):
             continue
@@ -344,7 +354,9 @@ class ClothesDesigner:
     @staticmethod
     def _effective_background_color(value, model_kind=""):
         background = ClothesDesigner._normalize_background_color(value)
-        if background == TRANSPARENT_BACKGROUND and str(model_kind or "").lower() != "qi2":
+        if model_kind == "ideogram4.6" and not value:
+            return TRANSPARENT_BACKGROUND
+        if background == TRANSPARENT_BACKGROUND and str(model_kind or "").lower() not in {"qi2", "ideogram4.6"}:
             return "Green"
         return background
 
@@ -428,13 +440,12 @@ class ClothesDesigner:
         return positive_prompt, negative_prompt
 
     @staticmethod
-    def get_cache_paths(character, costume):
-        def clean_name(n):
-            return "".join([c for c in n if c.isalnum() or c in (' ', '_', '-')]).strip().replace(' ', '_')
-        
-        safe_costume = clean_name(costume)
+    def get_cache_paths(character, costume, *, create=True, legacy=False):
+        clean = "".join(c for c in costume if c.isalnum() or c in " _-").strip()
+        safe_costume = clean.replace(" ", "_") if legacy else costume_cache_name(clean)
         cache_dir = safe_join_under(character_dir(character), "cache")
-        os.makedirs(cache_dir, exist_ok=True)
+        if create:
+            os.makedirs(cache_dir, exist_ok=True)
         
         img_path = safe_join_under(cache_dir, f"preview_{safe_costume}.png")
         info_path = safe_join_under(cache_dir, f"preview_info_{safe_costume}.json")
@@ -444,18 +455,19 @@ class ClothesDesigner:
     def reference_sprite_path(character_name, data=None):
         if not character_name:
             return None
+        selected = data.get("selected_preview_sprite") if isinstance(data, dict) else None
+        if isinstance(selected, dict) and selected.get("character") == character_name:
+            files = list_preview_sprite_files(character_name, "Naked")
+            if selected.get("pose_id") is not None:
+                reference = indexed_pose_paths(files).get(selected["pose_id"])
+            else:
+                # Drafts saved before pose IDs refer to a zero-based list position.
+                index = int(selected.get("index", 0))
+                reference = files[index] if 0 <= index < len(files) else None
+            if not reference:
+                raise ValueError("The selected pose has no matching base sprite. Select a different reference.")
+            return reference
         try:
-            selected = data.get("selected_preview_sprite") if isinstance(data, dict) else None
-            if isinstance(selected, dict) and selected.get("character") == character_name:
-                try:
-                    index = int(selected.get("index", 0))
-                    files = list_preview_sprite_files(character_name, "Naked")
-                    if files:
-                        return files[index % len(files)]
-                    log_event("fallback", component="ClothesDesigner", level="warning", message=f'Selected base sprite list is empty for {character_name}; falling back to latest base sprite.')
-                except Exception as exc:
-                    log_event('fallback', component='ClothesDesigner', level='warning', message=f'Failed to load selected base sprite index: {exc}. Falling back to latest base sprite.', error=str(exc))
-
             sprite_path = get_latest_sprite_path(character_name, "Naked") or get_latest_sprite_path(character_name, "Original")
             return sprite_path
         except (ValueError, OSError):
@@ -514,7 +526,8 @@ class ClothesDesigner:
             if not has_base_body(character_name):
                  raise ValueError(f"Character '{character_name}' is incomplete. Missing 'Naked' or 'Original' sprites.")
 
-            model_kind = _entry_kind(getattr(pipe, "model_entry", None))
+            model_kind = _entry_kind(getattr(pipe, "model_entry", None)) or str(getattr(pipe, "model_kind", "")).lower()
+            is_ideogram = model_kind == "ideogram4.6"
             is_h3 = model_kind == "minimaxh3"
             if is_h3:
                 require_h3_still_support()
@@ -529,7 +542,7 @@ class ClothesDesigner:
             # 2. Paths
             sheet_path = sheets_dir(character_name, costume_name, "neutral")
 
-            default_steps = 25 if model_kind == "qi2" else WORKFLOW_SAMPLER_DEFAULTS["steps"]
+            default_steps = {"qi2": 25, "ideogram4.6": 12}.get(model_kind, WORKFLOW_SAMPLER_DEFAULTS["steps"])
             default_cfg = 3.0 if model_kind == "qi2" else WORKFLOW_SAMPLER_DEFAULTS["cfg"]
             seed_value = gen_settings.get("seed")
             if seed_value is None or seed_value == "":
@@ -552,13 +565,13 @@ class ClothesDesigner:
             source_reference_hash = hashlib.sha256(
                 ref_image.detach().cpu().contiguous().numpy().tobytes()
             ).hexdigest()
-            use_qi2_rewriter = (
-                is_qi2
-                and active_tab != "clone"
-                and gen_settings.get("qi2_prompt_enhancement", True) is not False
-            )
+            enhance = active_tab != "clone" and gen_settings.get("qi2_prompt_enhancement", True) is not False
+            use_qi2_rewriter = is_qi2 and enhance
+            use_magic_prompt = is_ideogram and enhance
             edit_system_prompt = _qi2_edit_system_prompt() if use_qi2_rewriter else None
-            style_description = _clothes_style_description(character_name) if use_qi2_rewriter else ""
+            style_description = _clothes_style_description(character_name) if use_qi2_rewriter or use_magic_prompt else ""
+            from .character_generator import DEFAULT_WIDGET_DATA
+            snapback_settings = DEFAULT_WIDGET_DATA["snapback"]
 
             # 3. Cache check
             c_img_path, c_info_path = self.get_cache_paths(character_name, costume_name)
@@ -579,8 +592,12 @@ class ClothesDesigner:
                         "scheduler": scheduler,
                     },
                     "clothes_core_lora": clothes_core_lora,
+                    "vnccs_snapback": snapback_settings,
                     "resolution": {"model_kind": model_kind, "target_size": target_size, "image1_multiple": 32},
                 }
+                if is_ideogram:
+                    cache_payload["reference_preparation"] = "rgba"
+                    cache_payload["magic_prompt"] = {"enabled": use_magic_prompt, "style": style_description}
                 if use_qi2_rewriter:
                     from .character_creator_v2 import QI2_TEXT_GENERATION_DEFAULTS
 
@@ -622,7 +639,7 @@ class ClothesDesigner:
                 except Exception as exc:
                     log_event('fallback', component='ClothesDesigner', level='warning', message=f'Cache read failed, regenerating preview: {exc}', error=str(exc))
 
-            if not is_qi2:
+            if not (is_qi2 or is_ideogram):
                 ref_image = self._prepare_reference_background(ref_image, background_color)
 
             # Load Clone Image. In clone mode it becomes Picture 2 from the reference workflow.
@@ -638,13 +655,46 @@ class ClothesDesigner:
                      raise
 
             image2 = clone_image_tensor if active_tab == "clone" and clone_image_tensor is not None else None
+            log_pipe_assets(pipe)
+            log_event("generation_settings", context="Outfit preview", background=background_color,
+                      references=2 if image2 is not None else 1, magic_prompt=use_magic_prompt if is_ideogram else None,
+                      prompt_enhancement=use_qi2_rewriter if is_qi2 else None,
+                      megapixels=_resolution_scale_megapixels(target_size) if is_h3 or is_ideogram else None)
             if use_qi2_rewriter:
                 positive_prompt = _rewrite_qi2_clothes_prompt(
                     clip, positive_prompt, ref_image,
                     background_color, edit_system_prompt, style_description,
                 )
-            log_event("encoder_inputs", component="ClothesDesigner", character=character_name, costume=costume_name,
-                      mode=active_tab, model_family=model_kind, clone_reference=image2 is not None)
+
+            def publish_preview(image):
+                image = VNCCS_CharacterGenerator()._apply_snapback(image, ref_image, snapback_settings)
+                # Publish the preview before reporting success to the widget.
+                i_pil = Image.fromarray(np.clip(255. * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
+                _save_preview_cache(i_pil, c_img_path, c_info_path, {"hash": input_hash, "widget_data": data})
+                try:
+                     log_event("diagnostic", component="ClothesDesigner", level="debug", message=f'Sending Preview Update Event: ID={unique_id}, Char={character_name}')
+                     server.PromptServer.instance.send_sync("vnccs.preview.updated", {"node_id": str(unique_id), "character": character_name})
+                except Exception as e:
+                     log_event('warning', component='ClothesDesigner', level='warning', message=f'Failed to send preview update: {e}', error=str(e))
+                     log_event('exception', component='ClothesDesigner', level='debug', exc_info=True, message='Operation failed', error=str(e))
+
+                return (image, sheet_path, self._background_output_value(background_color))
+
+            if is_ideogram:
+                from .ideogram import generate, magic_prompt
+
+                log_event("lora_skipped", model="Clothes Core", reason="No Ideogram adapter")
+                width, height = VNCCS_CharacterGenerator()._resolution_scale_dimensions(ref_image, target_size)
+                references = (ref_image, image2) if image2 is not None else (ref_image,)
+                if use_magic_prompt:
+                    constraints = _clothes_edit_constraints(background_color, style_description)
+                    positive_prompt = magic_prompt(clip, f"{positive_prompt}\n{constraints}", width, height, images=references)
+                image = generate(
+                    model, clip, vae, positive_prompt, width, height, seed=seed_int,
+                    steps=sample_steps, sampler_name=sampler_name, images=references, snapback=False,
+                )
+                return publish_preview(image)
+
             is_klein = model_kind == "klein9b"
             if not (is_h3 or is_qi2 or is_klein):
                 raise ValueError(f"Unsupported clothes model family: {model_kind or 'unknown'}")
@@ -694,7 +744,6 @@ class ClothesDesigner:
 
             sampler_model = model
             if clothes_core_lora:
-                log_event("lora_applied", component="ClothesDesigner", model=clothes_core_lora, strength=1)
                 lora_path, exists = _find_model_on_disk(f"models/loras/{clothes_core_lora}")
                 if not exists:
                     raise ValueError(f"VNCCS Clothes Core LoRA is not installed: {clothes_core_lora}")
@@ -706,12 +755,13 @@ class ClothesDesigner:
                 )
 
             # 4. Sampling using the incoming Control Center pipe configuration
-            log_stage("sampling", component="ClothesDesigner")
             if is_h3:
                 sampler = _call_comfy_node("KSamplerSelect", sampler_name=sampler_name)[0]
                 sigmas = _call_comfy_node("BasicScheduler", model=sampler_model, scheduler=scheduler, steps=sample_steps, denoise=denoise)[0]
                 guider = _call_comfy_node("BasicGuider", model=sampler_model, conditioning=pos_cond)[0]
                 noise = _call_comfy_node("RandomNoise", noise_seed=seed_int)[0]
+                log_stage("sampling", width=width, height=height, seed=seed_int, steps=sample_steps,
+                          sampler_name=sampler_name, scheduler=scheduler, denoise=denoise)
                 latent_result = _call_comfy_node(
                     "SamplerCustomAdvanced", noise=noise, guider=guider, sampler=sampler,
                     sigmas=sigmas, latent_image=sampling_latent,
@@ -725,6 +775,8 @@ class ClothesDesigner:
                     turbo=qi2_turbo,
                 )
             else:
+                log_stage("sampling", seed=seed_int, steps=sample_steps, cfg=cfg,
+                          sampler_name=sampler_name, scheduler=scheduler, denoise=denoise)
                 latent_result = _call_comfy_node(
                     "KSampler",
                     model=sampler_model, seed=seed_int, steps=sample_steps,
@@ -762,22 +814,12 @@ class ClothesDesigner:
                             samples=latent_for_decode,
                             **WORKFLOW_DECODE_DEFAULTS,
                         )
-                except Exception as e:
+                except (NodeUnavailable, NotImplementedError) as e:
                     log_event('fallback', component='ClothesDesigner', level='warning', message=f'VAEDecodeTiled failed ({e}), falling back to VAEDecode...', error=str(e))
                     with torch.inference_mode():
                         image, = _call_comfy_node("VAEDecode", vae=vae, samples=latent_for_decode)
 
-            # Publish the preview before reporting success to the widget.
-            i_pil = Image.fromarray(np.clip(255. * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
-            _save_preview_cache(i_pil, c_img_path, c_info_path, {"hash": input_hash, "widget_data": data})
-            try:
-                 log_event("diagnostic", component="ClothesDesigner", level="debug", message=f'Sending Preview Update Event: ID={unique_id}, Char={character_name}')
-                 server.PromptServer.instance.send_sync("vnccs.preview.updated", {"node_id": str(unique_id), "character": character_name})
-            except Exception as e:
-                 log_event('warning', component='ClothesDesigner', level='warning', message=f'Failed to send preview update: {e}', error=str(e))
-                 log_event('exception', component='ClothesDesigner', level='debug', exc_info=True, message='Operation failed', error=str(e))
-
-            return (image, sheet_path, self._background_output_value(background_color))
+            return publish_preview(image)
         except BaseException:
             # Release loaded clones before an exception traceback can outlive their patchers.
             try:
@@ -826,28 +868,21 @@ async def vnccs_save_costume(request):
             raise ValueError("Costume request must be an object")
         character = data.get("character")
         costume = data.get("costume")
-        info = validate_costume_info(data.get("info", {}))
+        info = validate_costume_info(data.get("info"))
         if not character or not costume: return web.Response(status=400)
         character = ensure_safe_name(character, "character")
         costume = ensure_safe_name(costume, "costume")
-        def save():
-            with character_storage_lock(character_dir(character)):
-                existing = list_costumes(character)
-                if data.get("create_only") is True:
-                    if costume.casefold() in {"naked", "original"} or any(name.casefold() == costume.casefold() for name in existing):
-                        return web.json_response({"error": f"Costume '{costume}' already exists. Choose a new name or edit the existing costume."}, status=409)
-                else:
-                    if costume not in existing:
-                        return web.json_response({"error": "This costume no longer exists. Select or create a costume before saving; your local draft is retained."}, status=404)
-                ensure_costume_structure(character, costume)
-                if not save_costume_info(character, costume, info):
-                    return web.json_response({"error": f"Could not save costume '{costume}'. Check storage permissions and free space."}, status=500)
-                return web.json_response({"status": "ok", "revision": load_costume_snapshot(character, costume)[1]})
-        return await asyncio.to_thread(save)
+        revision = await asyncio.to_thread(save_costume_entry, character, costume, info,
+                                           create=data.get("create_only") is True)
+        return web.json_response({"status": "ok", "revision": revision})
+    except FileExistsError as e:
+        return web.json_response({"error": str(e)}, status=409)
+    except FileNotFoundError as e:
+        return web.json_response({"error": str(e)}, status=404)
     except ValueError as e:
         return web.json_response({"error": str(e)}, status=400)
     except Exception as e:
-        return web.Response(status=500, text=str(e))
+        return web.json_response({"error": str(e)}, status=500)
 
 
 @server.PromptServer.instance.routes.post("/vnccs/delete_costume")
@@ -935,7 +970,7 @@ Example for "Santa Claus costume":
         log_prompts("Clothes Wizard", system=system_prompt, user=user_prompt)
         content = generate_wizard_text(model, system_prompt, user_prompt, max_length=900, temperature=0.35)
         log_stage("parsing_description")
-        log_event("wizard_output", component="ClothesDesigner", level="debug", output=content)
+        log_event("wizard_output", component="ClothesDesigner", output=content, truncate=False)
         parsed = _parse_clothes_wizard_json(content or "")
         if parsed is None:
             return web.json_response({
@@ -985,9 +1020,11 @@ def _get_preview_response(request):
     
     target_file = None
     
-    cache_file, cache_info_file = ClothesDesigner.get_cache_paths(character, costume)
     cached_preview = None
     with character_storage_lock(character_dir(character)):
+        cache_file, cache_info_file = ClothesDesigner.get_cache_paths(character, costume, create=False)
+        if " " in costume and not os.path.exists(cache_file):
+            cache_file, cache_info_file = ClothesDesigner.get_cache_paths(character, costume, create=False, legacy=True)
         try:
             if os.path.exists(cache_info_file):
                 with open(cache_info_file, "r", encoding="utf-8") as handle:

@@ -164,7 +164,10 @@ def test_pose_prompt_lists_survive_caching_and_single_pose_regeneration(runtime,
         state['costume'] = 'Coat'
     with pytest.raises(ReachedEncoder):
         node.process(poses, character, SimpleNamespace(), prompts, widget_data=json.dumps(state))
-    assert cached[0]['prompt'] == prompts
+    if regenerate:
+        assert cached == []
+    else:
+        assert cached[0]['prompt'] == prompts
     assert seen == ['back light' if regenerate else prompts]
 
 

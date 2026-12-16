@@ -1,3 +1,59 @@
+# VNCCS 3.4.6 Changelog
+
+## Ideogram 4.6
+
+- **Control Center** now supports Ideogram 4.6 INT8 ConvRot with the Qwen3-VL 8B text encoder, a four-channel VAE, and separate LoRAs for transparency, pose generation, and Magic Prompt. The Ideogram tab links to the Hugging Face terms required to download the model and Magic Prompt LoRA.
+- **Character Creator** and **Emotion Studio** now have dedicated Ideogram profiles. The default sampler is Euler with 12 steps. Ideogram uses its own scheduler and a fixed CFG of 1.
+- **Character Creator** and **Clothes Designer** show **Magic Prompt** for Ideogram and **Prompt Enhancement** for Qwen Image 2.1. Turn off Magic Prompt to use the structured prompt directly. **Clone Clothes** skips prompt rewriting.
+- **Character Cloner**, **Clothes Designer**, and the sprite generators support native transparency with Ideogram. **Clothes Designer** defaults to 3.0 MP and hides the Clothes Core LoRA card. Ideogram outfit edits do not require Clothes Core.
+- **Emotions Generator** edits a cropped face with Ideogram and blends it back into the original image. **Background Generator** can also use Ideogram to generate variants from the source background.
+- Added **VNCCS Load VAE** for FLUX.2 Klein RGBA checkpoints, including variants with a smaller decoder.
+
+## VNCCS Snapback
+
+- Added **VNCCS Snapback** to restore unchanged areas from the reference image and blend the edges of edits. It supports RGB and RGBA images, separate transparency masks, and an optional mask for areas that should always keep the edited pixels.
+- **Clothes Designer** applies Snapback before saving previews in both **Generate Clothes** and **Clone Clothes**. Ideogram 4.6, Qwen Image 2.1, Flux Klein 9B, and MiniMax H3 all use the character sprite as the reference. Previews cached before this change regenerate on the next run.
+- **Clothes Generator**, **Character Clone Generator** (Remove Clothes), and **Emotions Generator** now expose controls for the change threshold, blur, feathering, and shade matching.
+
+## Characters and Clothes
+
+- **Character Creator** and **Clothes Designer** now remember the pose number from the sprite filename. Removing an earlier pose no longer shifts the saved reference to a different image. Older drafts that store only a list position still load.
+- **Character Cloner** now distinguishes a missing upload, a deleted file, an unreadable image, and a reference belonging to another character.
+- **Clothes Designer** keeps browser drafts separate by workflow. Costumes such as `Red Dress` and `Red_Dress` now have distinct preview caches.
+- **Clothes Designer** checks for existing sprites, faces, and sheets before creating a costume. Saving a draft can no longer recreate a deleted character. If the save fails, VNCCS removes only the empty folders created by that attempt.
+- Deleting a character or background now removes it from the library before clearing its files. If cleanup fails, VNCCS reports the problem and keeps the partially deleted entry out of the library.
+- Fixed overflowing columns in **Character Creator**. A malformed character preset file now produces a warning and leaves the rest of VNCCS available.
+- **Qwen Image 2.1** previews now account for changes to the prompt enhancement template and generation settings. Character and background style libraries hide outdated user previews when the recorded prompt or reference no longer matches the style.
+
+## Emotions and Poses
+
+- **Emotion Studio** shows the actual pose numbers available across the selected costumes, including additional poses and gaps in numbering. The generation count reflects the poses available for each costume.
+- **Emotion Studio** and **Additional Poses** preserve unavailable selections so you can restore the missing files or choose a replacement.
+- Custom emotion names now avoid version folders such as `V1`. If saving the emotion fails, VNCCS removes the newly written artwork.
+- **Pose Manager** reports incompatible VNCCS-Utils installations. The pose set library loads individual thumbnails without copying the entire set and processes large preview batches in smaller groups.
+- Removing a pose set repository during a refresh now prevents the pending download from adding it back. The preview source picker checks that the costume has every numbered sprite needed to save the set.
+
+## Generation and Image Processing
+
+- VNCCS checks the editors and generators before randomizing seeds or preparing the gallery for a queued run. Unrelated interruption events no longer stop an active background preview or mark gallery stages as stopped.
+- Related sprite writes now roll back together if a later write fails. This covers the Original and Naked sets from **Character Clone Generator** and the sprite and face crop from **Emotions Generator**.
+- Regeneration reuses decoded inputs and avoids rewriting unchanged cache files. Updating sprites also avoids copying the contents of older version folders.
+- VNCCS now normalizes each image in a batch independently and preserves alpha values in the 0–1 range when RGB values use the 0–255 range. **Screen Matte** uses less temporary memory for batches.
+
+## Backgrounds and CG Creator
+
+- **Background Creator** keeps the draft when its saved background is missing and attempts to finish pending saves when the editor closes. An unreadable folder no longer blocks the entire background library.
+- **Background Generator** checks that the input image still matches the saved source and clears regeneration state after a failed run.
+- **CG Creator** now counts only active CGs toward the 512-CG limit per background. Cancelled or rejected generations clean up newly written dataset files.
+- Camera movement and gallery scrolling trigger fewer saves. If scene settings grow too large to reload, CG Creator warns you and keeps the last valid save.
+- **MoGe** reads vertex and triangle data using the layout recorded in the GLB file. **WorldMirror** limits cached position data and restores temporary memory settings after reconstruction.
+
+## Models and Diagnostics
+
+- **Control Center** avoids invalidating the selected model cache when unrelated models or LoRAs change. Widgets share simultaneous catalog and download status requests and retry less often after repeated failures.
+- VNCCS verifies existing managed model files against their pinned checksums when available. A mismatch leaves the file in place and reports the problem.
+- Console logs now show full generation prompts, Magic Prompt input and output, sampling settings, and which models and LoRAs each node used. Set the `VNCCS` logger to `DEBUG` to see internal system prompts.
+
 # VNCCS 3.4.5 Changelog
 
 ## CG Creator

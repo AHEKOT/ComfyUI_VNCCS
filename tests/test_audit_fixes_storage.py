@@ -82,6 +82,9 @@ def test_create_costume_requires_privileged_request(routes):
     result = asyncio.run(handler(request(query, headers={"Sec-Fetch-Site": "cross-site"})))
     assert result.status == 403
     assert not Path(utils.character_dir("Alice")).exists()
+    assert asyncio.run(handler(request(query))).status == 404
+    assert not Path(utils.character_dir("Alice")).exists()
+    utils.ensure_character_structure("Alice")
     assert asyncio.run(handler(request(query))).data == {"ok": True, "costume": "Coat"}
 
 

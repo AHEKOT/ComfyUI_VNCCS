@@ -87,33 +87,36 @@ def _vnccs_register_endpoint():  # lazy registration to avoid import errors in a
             return web.json_response({"error": str(e)}, status=403)
 
         try:
-            data = await request.json()
-        except Exception:
-            data = {}
-        name = str(data.get("name") or request.rel_url.query.get("name", "")).strip()
-        if not name:
-            return web.json_response({"error": "name required"}, status=400)
-        
+            from .utils import (character_dir, safe_join_under, base_output_dir, ensure_safe_name,
+                                character_storage_lock, remove_library_directory)
+            query = request.rel_url.query.get("name", "")
+            data = await request.json() if getattr(request, "can_read_body", True) else {}
+            if not isinstance(data, dict) or ("name" in data and not isinstance(data["name"], str)):
+                raise ValueError("Invalid character deletion request")
+            name = ensure_safe_name(data.get("name", query), "character")
+            if query and query.strip() != name:
+                raise ValueError("Conflicting character names")
+        except (ValueError, TypeError, UnicodeError) as error:
+            return web.json_response({"error": str(error)}, status=400)
+
         try:
-            from .utils import character_dir, safe_join_under, base_output_dir, ensure_safe_name, character_storage_lock
             from .nodes.preview_runtime import run_preview_job
             from .nodes.generator_context import forget_character_contexts
-            import shutil
-            name = ensure_safe_name(name, "character")
             char_path = character_dir(name)
             safe_join_under(base_output_dir(), os.path.relpath(char_path, base_output_dir()))
             def remove_character():
                 with character_storage_lock(char_path):
                     if not os.path.exists(char_path):
-                        return False
-                    shutil.rmtree(char_path)
+                        return None
+                    warning = remove_library_directory(char_path)
                     forget_character_contexts(char_path)
-                    return True
+                    return {"ok": True, "name": name, "deleted": True, **({"warning": warning} if warning else {})}
 
-            if not await run_preview_job(remove_character):
+            result = await run_preview_job(remove_character)
+            if result is None:
                 return web.json_response({"error": f"Character '{name}' not found"}, status=404)
             
-            return web.json_response({"ok": True, "name": name, "deleted": True})
+            return web.json_response(result)
             
         except Exception as e:
             traceback.print_exc()
@@ -171,21 +174,14 @@ def _vnccs_register_endpoint():  # lazy registration to avoid import errors in a
         except ValueError as e:
             return web.json_response({"error": str(e)}, status=400)
         try:
-            from .utils import load_config, save_costume_info, ensure_costume_structure, character_dir, character_storage_lock
-            def create_costume():
-                with character_storage_lock(character_dir(character_name)):
-                    config = load_config(character_name, strict=True)
-                    if config is None:
-                        config = {"character_info": {}, "costumes": {}}
-                    costumes = config.setdefault("costumes", {})
-                    if costume_name.casefold() in {"naked", "original"} or any(c.casefold() == costume_name.casefold() for c in costumes):
-                        return web.json_response({"error": "Costume already exists"})
-                    info = dict.fromkeys(("face", "head", "top", "bottom", "shoes", "negative_prompt"), "")
-                    ensure_costume_structure(character_name, costume_name)
-                    if not save_costume_info(character_name, costume_name, info):
-                        return web.json_response({"error": "Failed to save"}, status=500)
-                    return web.json_response({"ok": True, "costume": costume_name})
-            return await asyncio.to_thread(create_costume)
+            from .utils import save_costume_entry
+            info = dict.fromkeys(("face", "head", "top", "bottom", "shoes", "negative_prompt"), "")
+            await asyncio.to_thread(save_costume_entry, character_name, costume_name, info, create=True)
+            return web.json_response({"ok": True, "costume": costume_name})
+        except FileExistsError:
+            return web.json_response({"error": "Costume already exists"})
+        except FileNotFoundError as error:
+            return web.json_response({"error": str(error)}, status=404)
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
 

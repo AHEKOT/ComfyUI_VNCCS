@@ -80,6 +80,14 @@ ${POSE_LIBRARY_CSS}
 `;
 
 export function mountManager(widget) {
+    const section = widget?.managerSidebar?.querySelector?.(".vnccs-ps-section-content");
+    const title = widget?.managerPanel?.querySelector?.(".vnccs-ps-manager-title");
+    const checkbox = widget?.managerAutoAnalyzeCheckbox?.closest?.("label");
+    const required = ["generatePromptFromLights", "renderPoseManager", "showLibraryModal",
+        "refreshAllManagerPreviews", "awaitReadyForCompositeCapture", "updatePoseManagerPreviewImage",
+        "scheduleAllManagerPreviewRefresh", "commitViewerPoseToCurrentEditor", "applyInterfaceMode", "dispose"];
+    if (!section || !title || !checkbox || !widget.managerControls || !widget.managerGrid
+        || typeof widget.viewer?.animate !== "function" || required.some(key => typeof widget[key] !== "function")) return false;
     mountPoseLibrary(widget);
     const generatePrompt = widget.generatePromptFromLights;
     // Omit light descriptions from Manager prompts without changing the rendered lights.
@@ -88,10 +96,9 @@ export function mountManager(widget) {
     };
     injectStyles(CSS, "vnccs-pose-manager-style");
     widget.container.classList.add("vnccs-pm-shell");
-    widget.managerSidebar.querySelector(".vnccs-ps-section-content")
-        .append(widget.managerAutoAnalyzeCheckbox.closest("label"));
+    section.append(checkbox);
     for (const [key, control] of Object.entries(widget.managerControls)) {
-        const nativeReset = widget.sliders[key]?.slider.closest(".vnccs-ps-field")?.querySelector(".vnccs-ps-reset-btn");
+        const nativeReset = widget.sliders?.[key]?.slider?.closest(".vnccs-ps-field")?.querySelector(".vnccs-ps-reset-btn");
         const value = control.value || control.input?._vnccsNumberInput;
         if (!nativeReset || !value) continue;
         const row = document.createElement("span"), reset = nativeReset.cloneNode(true);
@@ -113,7 +120,7 @@ export function mountManager(widget) {
     library.type = "button";
     library.className = "vnccs-ps-btn vnccs-pm-library";
     library.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M3 5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span>Library</span>';
-    widget.managerPanel.querySelector(".vnccs-ps-manager-title").replaceWith(library, count);
+    title.replaceWith(library, count);
     widget.layoutPoseManager = function () {
         const grid = this.managerGrid;
         if (!grid?.isConnected || !this.poses.length || !grid.children.length) return;
@@ -136,6 +143,7 @@ export function mountManager(widget) {
     // A card picker must never replace the whole set or switch to animation mode.
     for (const name of ["loadPoseSetAsset", "loadAnimationLibraryAsset", "loadCharacterSceneLibraryAsset"]) {
         const original = widget[name];
+        if (typeof original !== "function") continue;
         widget[name] = function () {
             if (this._poseCardLibraryOpen) throw new Error("Choose a single pose for this card.");
             return original.apply(this, arguments);
@@ -150,7 +158,7 @@ export function mountManager(widget) {
         this.poses.forEach((_, index) => {
             previews.decorate(index);
             const card = this.managerGrid.children[index];
-            if (card.querySelector(".vnccs-pm-pose-library")) return;
+            if (!card || card.querySelector(".vnccs-pm-pose-library")) return;
             const button = document.createElement("button");
             button.type = "button";
             button.className = "vnccs-pm-pose-library";

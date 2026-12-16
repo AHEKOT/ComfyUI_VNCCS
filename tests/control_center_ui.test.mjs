@@ -178,6 +178,44 @@ function key(key, extra = {}) {
     return { key, preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }, ...extra };
 }
 
+test("Ideogram uses its own sampler profile without QI2 controls", () => {
+    const { widget, serialized, focused, flush } = setup();
+    widget.config.models.push({ name: "Ideogram", kind: "Ideogram4.6", type: "unet", status: "installed" });
+    focused("family-Ideogram4.6").onclick();
+    flush();
+    assert.equal(JSON.parse(serialized.value).selected_model, "Ideogram");
+    assert.deepEqual(JSON.parse(serialized.value).model_params,
+        { steps: 12, cfg: 1, sampler: "euler", scheduler: "ideogram4" });
+    assert.equal(focused("CFG").disabled, true);
+    assert.equal(focused("vnccs-cc-scheduler").value, "ideogram4");
+    assert.equal(focused("vnccs-cc-scheduler").disabled, true);
+    assert.equal(focused("vnccs-cc-qi2-cache-device"), undefined);
+    assert.equal(widget._buildModelTurboInlineSection(), null);
+    widget._modelParamsSave({ steps: 16 });
+    widget._setActiveKind("QI2");
+    assert.equal(JSON.parse(serialized.value).model_params.steps, 25);
+    widget._setActiveKind("Ideogram4.6");
+    assert.equal(JSON.parse(serialized.value).model_params.steps, 16);
+});
+
+test("Ideogram links to the official repository and reports gated downloads until retry", () => {
+    const { widget, focused } = setup();
+    assert.equal(focused("ideogram-repository"), undefined);
+    widget.config.models.push({ name: "Ideogram", kind: "Ideogram4.6", type: "unet", status: "missing",
+        hf_repo: "ideogram-ai/Ideogram-4.6-dev-Comfy" });
+    focused("family-Ideogram4.6").onclick();
+    const link = focused("ideogram-repository");
+    assert.equal(link.href, "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy");
+    assert.match(link.parentNode.textContent, /Gated model/);
+    widget.dlStatus.cc_models_Ideogram = { status: "error", code: "gated_model" };
+    widget._updateDownloadIndicators();
+    assert.match(link.parentNode.textContent, /Access denied for Ideogram.*accept the terms.*Download again/);
+    assert.equal(focused("download-models-Ideogram").disabled, false);
+    widget.dlStatus.cc_models_Ideogram = { status: "queued" };
+    widget._updateDownloadIndicators();
+    assert.doesNotMatch(link.parentNode.textContent, /Access denied/);
+});
+
 test("unsupported H3 shows an accessible update modal once per selection", () => {
     const { widget, document, serialized, flush } = setup();
     widget._h3Runtime = { version: "0.38.0", h3_still_supported: false,

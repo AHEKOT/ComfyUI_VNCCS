@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON } from "./vnccs_transport.js";
 import { presetSelection } from "./character_presets.mjs";
-import { createTraitInput, createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, createLoadingOverlay, injectStyles, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, registerCleanup, animateWizardRows, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
+import { createTraitInput, createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, createLoadingOverlay, injectStyles, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, registerCleanup, animateWizardRows, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
 
 // --- STYLES: Sakura Archive Design System ---
 const STYLE = `
@@ -953,17 +953,7 @@ ${SAKURA_THEME_CSS}
 app.registerExtension({
     name: "VNCCS.CharacterCloner",
     async setup() {
-        if (app._vnccsClonerQueuePatched) return;
-        app._vnccsClonerQueuePatched = true;
-        const queuePrompt = app.queuePrompt;
-        app.queuePrompt = async function (...args) {
-            for (const node of app.graph?._nodes || []) {
-                if (node.type === "CharacterCloner" && ![2, 4].includes(node.mode) && node._vnccsStateRestoreError) {
-                    throw new Error(node._vnccsStateRestoreError);
-                }
-            }
-            return queuePrompt.apply(app, args);
-        };
+        installQueuePreparation(app);
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name === "CharacterCloner") {
@@ -1163,7 +1153,6 @@ app.registerExtension({
                     restoredInfoCharacter = null;
                     if (dataWidget) {
                         try {
-                            console.log("[VNCCS] Loading State from widget_data:", dataWidget.value);
                             const hasStoredState = !!dataWidget.value && dataWidget.value !== "{}";
                             const parsed = JSON.parse(dataWidget.value || "{}");
                             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
@@ -1225,7 +1214,7 @@ app.registerExtension({
                 };
 
                 const FIELD_HELP = {
-                    background_color: "Sets the background for generated clone sheets. Alpha requires Qwen Image 2.1 in Control Center.",
+                    background_color: "Sets the background for generated clone sheets. Alpha requires Qwen Image 2.1 or Ideogram 4.6 in Control Center.",
                     sex: "Character gender profile used for prompt defaults and pose/body synchronization.",
                     nsfw: "Allows adult-oriented prompt details and clone generation behavior.",
                     age: "Controls the cloned character age used for prompt building and pose/body synchronization.",
@@ -1368,6 +1357,7 @@ app.registerExtension({
                     }
                 };
 
+                const supportsAlpha = () => ["qi2", "ideogram4.6"].includes(getConnectedModelKind());
                 const createSegmentedField = (lbl, key, options, targetObj = state.character_info) => {
                     const wrap = document.createElement("div");
                     wrap.className = "vnccs-cloner-field";
@@ -1385,21 +1375,21 @@ app.registerExtension({
 
                     const setValue = (value, persist = false, enforce = false) => {
                         let normalized = String(value || options[0]?.value || "");
-                        const kind = key === "background_color" ? getConnectedModelKind() : "";
+                        const allowAlpha = key === "background_color" && supportsAlpha();
                         if (key === "background_color") {
                             const lower = normalized.trim().toLowerCase();
                             normalized = ["alpha", "transparent"].includes(lower) ? "Transparent" : lower === "blue" ? "Blue" : "Green";
                             // Restoration can run before the connected generator and its model are configured.
-                            if (normalized === "Transparent" && kind !== "qi2" && (persist || enforce)) {
+                            if (normalized === "Transparent" && !allowAlpha && (persist || enforce)) {
                                 normalized = state.previous_background_color === "Blue" ? "Blue" : "Green";
                             }
                             if (normalized !== "Transparent") state.previous_background_color = normalized;
                         }
                         targetObj[key] = normalized;
                         buttons.forEach(({ btn, value: btnValue }) => {
-                            const disabled = key === "background_color" && btnValue === "Transparent" && kind !== "qi2";
+                            const disabled = key === "background_color" && btnValue === "Transparent" && !allowAlpha;
                             btn.disabled = disabled;
-                            btn.title = disabled ? "Native transparency requires Qwen Image 2.1 in Control Center" : "";
+                            btn.title = disabled ? "Native transparency requires Qwen Image 2.1 or Ideogram 4.6 in Control Center" : "";
                             btn.classList.toggle("is-active", btnValue === normalized);
                             btn.setAttribute("aria-pressed", btnValue === normalized ? "true" : "false");
                         });
@@ -1416,7 +1406,7 @@ app.registerExtension({
                         btn.className = "vnccs-cloner-segmented-btn";
                         btn.textContent = option.label;
                         btn.onclick = () => {
-                            if (key === "background_color" && option.value === "Transparent" && getConnectedModelKind() !== "qi2") return;
+                            if (key === "background_color" && option.value === "Transparent" && !supportsAlpha()) return;
                             const canvas = key === "background_color" ? app.canvas : null;
                             canvas?.emitEvent?.({ subType: "before-change" });
                             try {
@@ -2271,14 +2261,12 @@ app.registerExtension({
                         if (r.ok) {
                             const data = await r.json();
                             if (!isCurrent()) return;
-                            console.log("[VNCCS] Auto-Gen Success. Data:", data);
 
                             const rowKeys = ["race", "skin_color", "body", "face", "hair", "eyes", "additional_details", "aesthetics"];
                             const nextSex = String(data.sex || data.gender || state.character_info.sex || "").trim().toLowerCase();
                             const wizardRows = typeof els === "undefined" ? [] : rowKeys.map(key => els._wizardRows?.[key]);
                             animateWizardRows(wizardRows, () => {
                                 Object.assign(state.character_info, data);
-                                console.log("[VNCCS] State Updated:", state.character_info);
                                 updateUIFromState();
                                 console.log("[VNCCS] UI Updated.");
                                 saveState();
@@ -2408,7 +2396,7 @@ app.registerExtension({
 
                 // ADD WIDGET
                 enableMiddleMouseCanvasPan(container);
-                attachHelpTooltips(container);
+                attachHelpTooltips(container, { owner: node });
                 node.addDOMWidget("ui", "ui", container, { serialize: false, hideOnZoom: false });
                 syncDOMWidgetWidthSoon(node, "ui");
 

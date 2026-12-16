@@ -14,7 +14,7 @@ def test_emotions_generator_hides_face_denoise_slider_for_qi2():
     assert "face_denoise: 0.55" in SOURCE
     assert 'slider.type = "range"' in SOURCE
     assert 'this.set("emotion_generation", "face_denoise", next)' in SOURCE
-    assert 'return this.connectedEmotionStudioMode() !== "qi2"' in SOURCE
+    assert 'return !NATIVE_ALPHA_MODELS.includes(this.connectedEmotionStudioMode())' in SOURCE
     assert "if (this.shouldShowEmotionDenoiseControl())" in SOURCE
     assert 'this.block("Emotion Strength", [' in SOURCE
     assert "this.faceDenoiseSlider()" in SOURCE

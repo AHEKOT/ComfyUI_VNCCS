@@ -222,7 +222,14 @@ export function openSetLibrary(w, opener, previewFor) {
                 await w.awaitCurrentManagerPreviews();
                 if (!active()) return;
                 const poses = w.poses.map((pose, i) => ({ ...structuredClone(pose), prompt: w.getPosePrompt(i) }));
-                const previews = source.value ? [] : await Promise.all(poses.map((_, i) => thumbnail(previewFor(i))));
+                const previews = [];
+                if (!source.value) {
+                    for (let start = 0; start < poses.length; start += 8) {
+                        if (!active()) return;
+                        const batch = poses.slice(start, start + 8);
+                        previews.push(...await Promise.all(batch.map((_, i) => thumbnail(previewFor(start + i)))));
+                    }
+                }
                 if (!active()) return;
                 catalog = { ...catalog, ...await post("save", { name: name.value, description: description.value,
                     asset: { type: "pose_set", poses }, previews,

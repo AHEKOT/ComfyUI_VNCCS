@@ -692,16 +692,20 @@ def creative_modules(generator_module, monkeypatch, tmp_path):
 
 def test_creator_and_clothes_routes_report_failed_configuration_saves(creative_modules, monkeypatch):
     import json
+    from pathlib import Path
     m = creative_modules
     monkeypatch.setattr(m.creator, 'save_config', lambda *args: '')
     with pytest.raises(OSError, match='Could not save character configuration'):
         m.creator.CharacterCreatorV2().process(json.dumps({'character': 'Alice'}))
-    monkeypatch.setattr(m.clothes, 'save_costume_info', lambda *args: False)
+    m.utils.ensure_character_structure('Alice')
+    monkeypatch.setattr(m.utils, 'save_costume_info', lambda *args: False)
     async def payload():
         return {'character': 'Alice', 'costume': 'Dress', 'info': {'top': 'silk'}, 'create_only': True}
     response = asyncio.run(m.clothes.vnccs_save_costume(SimpleNamespace(json=payload, headers={'X-VNCCS-CSRF': '1'})))
     assert response.status == 500
     assert 'Could not save costume' in response.data['error']
+    for group in m.utils.MAIN_DIRS:
+        assert not (Path(m.utils.character_dir('Alice')) / group / 'Dress').exists()
 
 
 @pytest.mark.parametrize('payload,status', [

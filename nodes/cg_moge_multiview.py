@@ -381,36 +381,65 @@ def capture_depth_tracks(raw_rgb, generated, existing, anchors):
     return np.concatenate((tracks, np.asarray(feature_tracks, dtype=np.float64).reshape(-1, 3)))
 
 
-def rasterize_expansion_depth(path, camera, shape, focal, check_cancel):
+def _read_moge_mesh(path):
+    """Read the single indexed triangle primitive produced by MeshToFile3D."""
     import struct
 
+    def natural(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("Invalid MoGe mesh offset or count")
+        return value
+
+    try:
+        with path.open("rb") as stream:
+            magic, version, total, length, kind = struct.unpack("<4sIII4s", stream.read(20))
+            if (magic != b"glTF" or version != 2 or kind != b"JSON" or length > 4 * 1024 * 1024
+                    or total != path.stat().st_size):
+                raise ValueError("Unsupported saved MoGe mesh")
+            document = json.loads(stream.read(length))
+            size, kind = struct.unpack("<I4s", stream.read(8))
+            offset = stream.tell()
+            if kind != b"BIN\x00" or not size or size != total - offset:
+                raise ValueError("Invalid saved MoGe mesh buffer")
+            data = np.memmap(stream, mode="r", dtype=np.uint8, offset=offset, shape=(size,))
+
+        def accessor(index, channels):
+            item = document["accessors"][natural(index)]
+            view = document["bufferViews"][natural(item["bufferView"])]
+            types = {5126: "<f4"} if channels == 3 else {5123: "<u2", 5125: "<u4"}
+            if (view.get("buffer", 0) != 0 or "sparse" in item or item.get("normalized")
+                    or item["type"] != ("VEC3" if channels == 3 else "SCALAR")):
+                raise ValueError("Unsupported MoGe mesh accessor")
+            dtype = np.dtype(types[item["componentType"]])
+            width = channels * dtype.itemsize
+            count, stride = natural(item["count"]), natural(view.get("byteStride", width))
+            start = natural(view.get("byteOffset", 0))
+            relative, length = natural(item.get("byteOffset", 0)), natural(view["byteLength"])
+            if (not count or stride < width or stride % dtype.itemsize or (start + relative) % dtype.itemsize
+                    or start + length > size or relative + (count - 1) * stride + width > length):
+                raise ValueError("MoGe mesh accessor exceeds its buffer view")
+            return np.ndarray((count, channels), dtype, data, start + relative, (stride, dtype.itemsize))
+
+        mesh, = document["meshes"]
+        primitive, = mesh["primitives"]
+        if primitive.get("mode", 4) != 4:
+            raise ValueError("MoGe mesh must use triangles")
+        vertices = accessor(primitive["attributes"]["POSITION"], 3)
+        faces = accessor(primitive["indices"], 1).reshape(-1, 3)
+        if faces.max() >= len(vertices) or not np.isfinite(vertices).all():
+            raise ValueError("Invalid MoGe mesh geometry")
+        return vertices.copy(), faces.astype(np.int64)
+    except (KeyError, IndexError, TypeError, OverflowError, struct.error, ValueError) as error:
+        raise ValueError(f"Invalid saved MoGe mesh ({error})") from error
+
+
+def rasterize_expansion_depth(path, camera, shape, focal, check_cancel):
     import torch
     from comfy.model_management import get_torch_device
     from comfy_extras.sam3d_body.rasterizer import _rasterize_person
 
-    # Read the single textured primitive emitted by MeshToFile3D for this model.
-    with path.open("rb") as stream:
-        magic, version, _, length, kind = struct.unpack("<4sIII4s", stream.read(20))
-        if magic != b"glTF" or version != 2 or kind != b"JSON" or length > 4 * 1024 * 1024:
-            raise ValueError("Unsupported saved MoGe mesh")
-        document = json.loads(stream.read(length))
-        size, kind = struct.unpack("<I4s", stream.read(8))
-        if kind != b"BIN\x00" or size > path.stat().st_size - stream.tell():
-            raise ValueError("Invalid saved MoGe mesh buffer")
-        data = stream.read(size)
-
-    def accessor(index, channels):
-        item = document["accessors"][index]
-        view = document["bufferViews"][item["bufferView"]]
-        dtype = {5123: "<u2", 5125: "<u4", 5126: "<f4"}[item["componentType"]]
-        offset = view.get("byteOffset", 0) + item.get("byteOffset", 0)
-        return torch.from_numpy(np.frombuffer(data, dtype=dtype, count=item["count"] * channels, offset=offset)
-                                .reshape(-1, channels).copy())
-
-    primitive, = document["meshes"][0]["primitives"]
-    vertices = accessor(primitive["attributes"]["POSITION"], 3)
-    faces = accessor(primitive["indices"], 1).long().reshape(-1, 3)
-    del data
+    check_cancel()
+    vertices, faces = map(torch.from_numpy, _read_moge_mesh(path))
 
     position = vertices.new_tensor(camera["position"])
     forward = torch.nn.functional.normalize(vertices.new_tensor(camera["target"]) - position, dim=0)

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from ..operation_logger import log_event
 from ..utils import (
     base_output_dir, character_dir, character_storage_lock, config_path,
     ensure_safe_name, file_fingerprint, is_sprite_archive_dir, list_characters,
@@ -62,7 +63,7 @@ def _sprite_groups(root):
 def catalog(character="", costume=""):
     if not character:
         characters = []
-        for name in list_characters():
+        for name in list_characters(strict=True):
             try:
                 if ensure_safe_name(name, "character") == name and os.path.isfile(config_path(name)):
                     characters.append(name)
@@ -144,6 +145,8 @@ class VNCCS_AdditionalPoses:
             with Image.open(path) as image:
                 tensor = ClothesDesigner._pil_image_tensor(image)
             background = config.get("character_info", {}).get("background_color") or "Green"
+            log_event("reference_loaded", component="Additional Poses", character=selection[0],
+                      costume=selection[1], file=path.name, background=background)
             return tensor, sheets_dir(*selection), ClothesDesigner._background_output_value(background)
 
 

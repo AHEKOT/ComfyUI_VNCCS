@@ -259,6 +259,8 @@ class PositionGetter:
         if key not in self.position_cache:
             y_coords = torch.arange(height, device=device)
             x_coords = torch.arange(width, device=device)
+            if len(self.position_cache) >= 4:
+                self.position_cache.pop(next(iter(self.position_cache)))
             self.position_cache[key] = torch.cartesian_prod(y_coords, x_coords)
         cached_positions = self.position_cache[key]
         return cached_positions.view(1, height * width, 2).expand(batch_size, -1, -1).clone()

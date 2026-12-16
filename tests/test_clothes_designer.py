@@ -275,6 +275,7 @@ class TestEditableCostumeValidation:
 @pytest.mark.parametrize("clone", [False, True])
 @pytest.mark.parametrize("cfg", [None, 0.0, 1.0])
 def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog, kind, size, expected, clone, cfg):
+    caplog.set_level("DEBUG", logger="VNCCS")
     from _vnccs.nodes import clothes_designer as cd
     from _vnccs.nodes import character_generator as cg
     from PIL import Image
@@ -502,7 +503,7 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
             assert record.vnccs["node_id"] == "123"
             assert record.vnccs["encoder"] == encoder_name
             assert record.vnccs["resolution"] == resolution
-            assert f"resolution={resolution}" in record.getMessage()
+            assert f"Resolution: {resolution}" in record.getMessage()
             if not clone:
                 rewrite = next(record for record in records if record.vnccs["context"] == "Text generation")
                 assert rewrite.vnccs["user"] == calls["TextGenerate"]["prompt"]

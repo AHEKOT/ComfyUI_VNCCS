@@ -295,16 +295,18 @@ try {
     for (const [field, name] of [["character", "Retired from catalog"], ["costume", "Removed costume"],
         ["emotion", "Removed emotion"], ["sprite", "missing.png"]]) {
         await page.evaluate(({ raw, field, name }) => restore(JSON.stringify({ ...JSON.parse(raw), [field]: name })), { raw: saved, field, name });
-        const expected = field === "sprite" ? { ...JSON.parse(saved), sprite: "happy_1.png" }
-            : { character: "Ada", costume: "Coat", emotion: "Neutral", sprite: "neutral.png" };
-        await shown(expected.sprite);
+        const expected = { ...JSON.parse(saved), [field]: name };
+        await page.getByText("Saved selection unavailable.", { exact: false }).waitFor();
         assert.deepEqual(await page.evaluate(() => selectState()), expected);
     }
     await layout("restored-missing-selection");
     characters = [];
     await page.evaluate(raw => restore(raw), saved);
+    await page.getByText("Saved selection unavailable.", { exact: false }).waitFor();
+    assert.deepEqual(await page.evaluate(() => selectState()), JSON.parse(saved));
+    await page.evaluate(() => restore("{}"));
     await page.getByText("No saved characters.").waitFor();
-    assert.deepEqual(await page.evaluate(() => selectState()), { character: "", costume: "", emotion: "", sprite: "" });
+    assert.deepEqual(await page.evaluate(() => selectState()), {}, "An empty library leaves the original empty selection untouched");
     await layout("empty-library");
     await page.evaluate(() => { source.onRemoved();target.onRemoved(); });
     assert.deepEqual(errors, []);

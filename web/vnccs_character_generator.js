@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { fitPreviewGrid } from "./preview_grid_layout.mjs?v=pose-manager-11";
 import { createSakuraInteractions, mountSakuraDialogMotion } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON, storage, workflowScope, cacheIdentity, watchConnection } from "./vnccs_transport.js";
-import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, showModelDownloadDialog, registerCleanup, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, resolutionScaleMegapixels, finiteResolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
+import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, showModelDownloadDialog, registerCleanup, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, resolutionScaleMegapixels, finiteResolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
 
 const CHARACTER_MANNEQUIN_URL = new URL("./assets/VNCCS_Character_Mannequin.png", import.meta.url).href;
 const CHARACTER_MANNEQUIN_MALE_URL = new URL("./assets/VNCCS_Character_Mannequin_Male.png", import.meta.url).href;
@@ -19,6 +19,12 @@ const DEFAULT_DATA = {
     emotion_pairs: [],
     common: {
         target_size: 1024,
+    },
+    snapback: {
+        change_threshold: 12,
+        blur: 16,
+        feather: 32,
+        shade_match: false,
     },
     pose_generation: {
         target_size: 1024,
@@ -230,6 +236,7 @@ const WORKFLOW_UPSCALER_VAE_MODELS = [
 const SEEDVR_ATTENTION_MODES = ["sdpa", "flash_attn_2", "flash_attn_3", "sageattn_2", "sageattn_3"];
 const SEEDVR_COLOR_CORRECTION_MODES = ["lab", "wavelet", "adain", "none"];
 const NATIVE_SEEDVR_NODE_NAMES = ["SeedVR2Preprocess", "SeedVR2Conditioning", "SeedVR2PostProcessing"];
+const NATIVE_ALPHA_MODELS = ["qi2", "ideogram4.6"];
 const BG_REMOVE_MODES = ["Native", "disabled", "ultra_light", "light", "balanced", "strong", "aggressive"];
 
 const CLOTHES_CORE_LORA_LABEL = "VNCCS Clothes Core";
@@ -1379,7 +1386,7 @@ class CharacterGeneratorWidget {
         this._ui = createSakuraInteractions(root, this.node);
         registerCleanup(this.node, () => this._ui.dispose());
         enableMiddleMouseCanvasPan(root, this.node);
-        attachHelpTooltips(root);
+        attachHelpTooltips(root, { owner: this.node });
         this.updateModeClasses();
 
         this.settingsEl = document.createElement("div");
@@ -1433,7 +1440,6 @@ class CharacterGeneratorWidget {
             this.syncCharacterSourceData();
             this.syncStagesFromData();
             this.syncModelResolution();
-            writeData(this.node, this.data);
             return this.validateNativeSeedvr(true) && this.validateSeedvrModels();
         };
         registerCleanup(this.node, () => delete this.node._vnccsCharacterGeneratorSyncBeforeQueue);
@@ -1608,8 +1614,16 @@ class CharacterGeneratorWidget {
             this.renderChain();
             this.saveBrowserState();
         };
-        this.onExecutionInterrupted = () => {
+        this.onExecutionInterrupted = event => {
             if (this._disposed) return;
+            const detail = event?.detail || {};
+            const nodeId = detail.node_id ?? detail.node;
+            if (nodeId != null && String(nodeId) !== String(this.node.id)) return;
+            if (detail.run_id && detail.run_id !== this._activeProgressRunId) return;
+            if (nodeId == null && !detail.run_id) {
+                this.refreshProgress();
+                return;
+            }
             const regenerateStage = this.regenerateState?.activeStage;
             let changed = false;
             for (const [key, state] of Object.entries(this.stageState)) {
@@ -1772,13 +1786,15 @@ class CharacterGeneratorWidget {
     }
 
     bgRemoveModes() {
-        return !this.isAdditionalPoses && this.data.ui?.bg_remove_model_kind === "qi2"
+        return !this.isAdditionalPoses && NATIVE_ALPHA_MODELS.includes(this.data.ui?.bg_remove_model_kind)
             ? BG_REMOVE_MODES
             : BG_REMOVE_MODES.filter(mode => mode !== "Native");
     }
 
     generatorSettingsGroups() {
         const isQI2 = this.data.ui?.resolution_model_kind === "qi2";
+        const isIdeogram = this.data.ui?.resolution_model_kind === "ideogram4.6";
+        const useCrop = isQI2 || isIdeogram;
         const isNativeBgRemove = this.isNativeBgRemove();
         const number = (section, key, label, min, max, step = 1, extra = {}) => ({
             section, key, label, type: "number", min, max, step, ...extra,
@@ -1795,12 +1811,21 @@ class CharacterGeneratorWidget {
             section, key, label, type: "textarea", wide: true, ...extra,
         });
         const groups = [];
+        const snapback = {
+            title: this.isClone ? "VNCCS Snapback · Remove Clothes" : "VNCCS Snapback",
+            fields: [
+                number("snapback", "change_threshold", "change_threshold", 0, 255, 0.5),
+                number("snapback", "blur", "blur", 0, 64, 0.5),
+                number("snapback", "feather", "feather", 0, 512),
+                check("snapback", "shade_match", "shade_match"),
+            ],
+        };
 
         if (!this.isEmotions) {
             const poseTargetSection = this.isClone ? "common" : "pose_generation";
             groups.push({
                 title: isQI2 ? "Text Encode Qwen Image 2.1 · Pose Generation" : "Encoder · Pose Generation",
-                fields: isQI2 ? [
+                fields: isIdeogram ? [resolutionScale(poseTargetSection)] : isQI2 ? [
                     resolutionScale(poseTargetSection),
                     select("pose_generation", "background_color", "background_color", ["from_generator", "White", "Green", "Blue"]),
                     number("pose_generation", "resolution", "resolution", 0, 4096, 32, {
@@ -1837,7 +1862,7 @@ class CharacterGeneratorWidget {
                 ],
                 note: "Seed, steps, CFG, sampler and scheduler are used only when pipe inheritance is disabled. Denoise is always local.",
             });
-            groups.push({
+            if (!isIdeogram) groups.push({
                 title: "VAEDecodeTiled",
                 fields: [
                     number("vae_decode", "tile_size", "tile_size", 64, 4096, 8),
@@ -1849,7 +1874,7 @@ class CharacterGeneratorWidget {
             if (this.isClone) {
                 groups.push({
                     title: isQI2 ? "Text Encode Qwen Image 2.1 · Remove Clothes" : "Encoder · Remove Clothes",
-                    fields: isQI2 ? [
+                    fields: isIdeogram ? [textarea("remove_clothes", "prompt", "prompt")] : isQI2 ? [
                         textarea("remove_clothes", "prompt", "prompt"),
                         select("remove_clothes", "background_color", "background_color", ["White", "Green", "Blue"]),
                     ] : [
@@ -1884,6 +1909,7 @@ class CharacterGeneratorWidget {
                 });
             }
 
+            if (this.isClothes || this.isClone) groups.push(snapback);
             groups.push({
                 title: "Generator Upscaler",
                 fields: [
@@ -1905,16 +1931,18 @@ class CharacterGeneratorWidget {
         } else {
             groups.push({
                 title: "UltralyticsDetectorProvider",
-                fields: isQI2 ? [
+                fields: useCrop ? [
                     select("emotion_generation", "bbox_model", "bbox detector model", [], { nodeName: "UltralyticsDetectorProvider", inputName: "model_name", wide: true }),
                 ] : [
                     select("emotion_generation", "bbox_model", "bbox detector model", [], { nodeName: "UltralyticsDetectorProvider", inputName: "model_name", wide: true }),
                     select("emotion_generation", "segm_model", "segmentation detector model", [], { nodeName: "UltralyticsDetectorProvider", inputName: "model_name", wide: true }),
                 ],
             });
-            if (isQI2) {
+            if (useCrop) {
+                const modelLabel = isIdeogram ? "Ideogram 4.6" : "QI2";
+                const encoderLabel = isIdeogram ? "Ideogram 4.6" : "Text Encode Qwen Image 2.1";
                 groups.push({
-                    title: "VNCCS BBox Extractor · QI2 Face Generation",
+                    title: `VNCCS BBox Extractor · ${modelLabel} Face Generation`,
                     fields: [
                         resolutionScale("emotion_generation", "target_size"),
                         number("emotion_generation", "bbox_threshold", "threshold", 0, 1, 0.01),
@@ -1922,10 +1950,10 @@ class CharacterGeneratorWidget {
                         number("emotion_generation", "feather", "feather", 0, 1024, 1),
                         number("emotion_generation", "drop_size", "drop_size", 1, 4096, 1),
                     ],
-                    note: "The crop is encoded by Text Encode Qwen Image 2.1, generated at the selected megapixel scale, resized to the original crop bounds, and pasted back at the same coordinates. Feather controls the blend at the paste boundary.",
+                    note: "Increase feather to soften the edges of the face crop.",
                 });
                 groups.push({
-                    title: "Text Encode Qwen Image 2.1 · Emotion Prompt",
+                    title: `${encoderLabel} · Emotion Prompt`,
                     fields: [
                         textarea("emotion_generation", "qi2_prompt_template", "prompt template"),
                     ],
@@ -1971,19 +1999,28 @@ class CharacterGeneratorWidget {
                     note: "Steps and CFG come from the connected pipe. Face Detailer denoise is controlled in the main panel. Sampler and scheduler can optionally be overridden here. Seed remains per emotion item.",
                 });
             }
+            groups.push(snapback);
             groups.push({
-                title: isQI2 ? "VNCCS Emotion Crop Merge" : "VNCCS Emotion Matte Merge",
+                title: useCrop ? "VNCCS Emotion Crop Merge" : "VNCCS Emotion Matte Merge",
                 fields: [
                     number("emotion_generation", "matte_expand_radius", "matte_expand_radius", 0, 256, 1),
                     number("emotion_generation", "matte_feather_radius", "matte_feather_radius", 0, 256, 1),
                     number("emotion_generation", "chroma_context", "chroma_context", 0, 1024, 1),
                 ],
-                note: isQI2
-                    ? "The generated QI2 face crop is returned to its original coordinates before background processing."
+                note: useCrop
+                    ? "Expand radius widens the mask around the face. Feather radius softens the mask edges."
                     : "These parameters affect only the FaceDetailer region. The original sprite alpha remains untouched elsewhere.",
             });
         }
 
+        if (isIdeogram) {
+            for (const group of groups) {
+                if (!["pose_sampler", "remove_clothes_sampler"].includes(group.fields[0]?.section)) continue;
+                group.fields = group.fields.filter(field => !["cfg", "scheduler", "denoise"].includes(field.key));
+                group.title = group.title.replace("KSampler", "Ideogram 4.6");
+                group.note = "Seed, steps and sampler are used only when pipe inheritance is disabled.";
+            }
+        }
         if (this.isBackground) return groups.map(group => {
             if (group.fields[0]?.section !== "pose_generation") return { ...group, title: group.title.replace("Pose Generation", "Background Generation") };
             return { title: "Background Generation", fields: [resolutionScale("pose_generation")] };
@@ -2003,7 +2040,8 @@ class CharacterGeneratorWidget {
                 number("bg_remove", "edge_decontaminate", "edge_decontaminate", 0, 1, 0.01),
                 number("bg_remove", "edge_choke", "edge_choke", 0, 1, 0.01),
                 select("bg_remove", "matte_method", "matte_method", ["chroma_soft", "guided_edge", "pymatting_if_available", "screen_matte"]),
-                select("bg_remove", "screen_mode", "screen_mode", ["from_background", "auto", "green", "blue", "red"]),
+                select("bg_remove", "screen_mode", "screen_mode", ["from_background", "auto", "green", "blue", "red"],
+                    { help: "Screen matte detects the background color automatically. This choice applies to the other matte methods." }),
                 select("bg_remove", "output_mode", "output_mode", ["straight_rgba", "premultiplied_rgba"]),
                 ...(!isNativeBgRemove ? [check("bg_remove", "use_sam3_details_recovery", "Use SAM3 recovery mask")] : []),
             ],
@@ -2212,6 +2250,14 @@ class CharacterGeneratorWidget {
                     draft[field.section] = draft[field.section] || {};
                     draft[field.section][field.key] = sectionDefaults[field.key];
                 }
+            }
+            if (this.data.ui?.resolution_model_kind === "ideogram4.6") {
+                if (!this.isEmotions) {
+                    draft[this.isClone ? "common" : "pose_generation"].target_size = 3072;
+                    draft.pose_sampler.steps = 12;
+                    if (this.isClone) draft.remove_clothes_sampler.steps = 12;
+                }
+                if (!this.isAdditionalPoses && !this.isBackground) draft.bg_remove.preset = "Native";
             }
             renderGroups();
         };
@@ -2501,11 +2547,12 @@ class CharacterGeneratorWidget {
         } else {
             return false;
         }
-        if (!["qi2", "klein9b", "minimaxh3", "anima", "illustrious"].includes(kind)) return false;
+        if (![...NATIVE_ALPHA_MODELS, "klein9b", "minimaxh3", "anima", "illustrious"].includes(kind)) return false;
         const previousKind = this.data.ui?.resolution_model_kind;
         const previousBgKind = this.data.ui?.bg_remove_model_kind;
         let changed = false;
-        if (kind === "qi2" && this.qi2EmotionDefaultsPending) {
+        const supportsAlpha = NATIVE_ALPHA_MODELS.includes(kind);
+        if (supportsAlpha && this.qi2EmotionDefaultsPending) {
             this.data.emotion_generation = {
                 ...(this.data.emotion_generation || {}),
                 ...QI2_EMOTION_BBOX_DEFAULTS,
@@ -2524,7 +2571,7 @@ class CharacterGeneratorWidget {
                 settings.target_size = finiteResolutionScaleValue(resolutionScaleMegapixels(savedSize));
             } else if (previousKey || (previousKind && previousKind !== kind) || (!previousKind && Number(settings.target_size) === 1024)) {
                 // Use family defaults only for a model without a saved choice.
-                settings.target_size = kind === "minimaxh3" ? 1536 : 1024;
+                settings.target_size = kind === "ideogram4.6" ? 3072 : kind === "minimaxh3" ? 1536 : 1024;
             }
             this.data.ui = { ...this.data.ui, resolution_model_key: modelKey };
             if (this.isClone) {
@@ -2535,9 +2582,9 @@ class CharacterGeneratorWidget {
         }
         this.rememberModelResolution();
 
-        if (!this.isAdditionalPoses && (previousBgKind !== kind || (kind !== "qi2" && this.isNativeBgRemove()))) {
+        if (!this.isAdditionalPoses && (previousBgKind !== kind || (!supportsAlpha && this.isNativeBgRemove()))) {
             const preset = String(this.data.bg_remove?.preset || "balanced");
-            if (kind === "qi2") {
+            if (supportsAlpha) {
                 if (preset.toLowerCase() !== "native") {
                     this.data.ui.bg_remove_previous_preset = preset;
                 }
@@ -3498,13 +3545,13 @@ class CharacterGeneratorWidget {
         try {
             const settings = settingsWidget?.value ? JSON.parse(settingsWidget.value) : {};
             const settingsMode = String(settings?.generation_mode || "").toLowerCase();
-            if (["qi2", "anima", "illustrious"].includes(settingsMode)) return settingsMode;
+            if ([...NATIVE_ALPHA_MODELS, "anima", "illustrious"].includes(settingsMode)) return settingsMode;
         } catch (_) {
             // Fall back to the hidden mode widget below.
         }
         const modeWidget = sourceNode.widgets?.find(widget => widget.name === "generation_model");
         const mode = String(modeWidget?.value || "").toLowerCase();
-        return ["qi2", "anima", "illustrious"].includes(mode) ? mode : "";
+        return [...NATIVE_ALPHA_MODELS, "anima", "illustrious"].includes(mode) ? mode : "";
     }
 
     connectedEmotionStudioNode() {
@@ -3534,7 +3581,7 @@ class CharacterGeneratorWidget {
     }
 
     shouldShowEmotionDenoiseControl() {
-        return this.connectedEmotionStudioMode() !== "qi2";
+        return !NATIVE_ALPHA_MODELS.includes(this.connectedEmotionStudioMode());
     }
 
     async loadSeedvrAssets(force = false) {
@@ -3727,7 +3774,8 @@ class CharacterGeneratorWidget {
         title.textContent = this.title;
         this.settingsEl.appendChild(title);
         if (this.isEmotions) {
-            const qi2Emotion = this.connectedEmotionStudioMode() === "qi2";
+            const mode = this.connectedEmotionStudioMode();
+            const useCrop = NATIVE_ALPHA_MODELS.includes(mode);
             const count = Array.isArray(this.data.emotion_pairs) ? this.data.emotion_pairs.length : 0;
             const info = document.createElement("div");
             info.className = "vnccs-pipe-block";
@@ -3741,8 +3789,8 @@ class CharacterGeneratorWidget {
                 </div>`;
             info.querySelector(".vnccs-pipe-character").textContent = this.data.character_name || "Select in Emotion Studio";
             this.settingsEl.appendChild(info);
-            if (qi2Emotion) {
-                this.settingsEl.appendChild(this.block("QI2 Face Generation", [
+            if (useCrop) {
+                this.settingsEl.appendChild(this.block(mode === "ideogram4.6" ? "Ideogram 4.6 Face Generation" : "QI2 Face Generation", [
                     this.resolutionScaleSlider("emotion_generation", "target_size"),
                 ]));
                 this.settingsEl.appendChild(this.block("VNCCS BBox Extractor", [
@@ -3756,7 +3804,7 @@ class CharacterGeneratorWidget {
                     this.faceDenoiseSlider(),
                 ]));
             }
-            if (!qi2Emotion) {
+            if (!useCrop) {
                 const faceDetailerFields = [
                     this.faceDetailerNumberField("task_batch_size", "task_batch_size (0 = auto)", { min: 0, max: 32, step: 1 }),
                     this.field("emotion_generation", "use_sam", "Use SAM", "checkbox"),
@@ -4442,12 +4490,13 @@ class CharacterGeneratorWidget {
             if (key === "pose_generation" || key === "original_pose_generation" || key === "naked_pose_generation") {
                 const l = document.createElement("div");
                 l.className = "vnccs-pipe-stage-lora";
-                const poseLora = this.data.ui?.resolution_model_kind === "klein9b"
-                    ? "VNCCS Pose Studio Klein9b" : "VNCCS Pose Studio QI2";
+                const kind = this.data.ui?.resolution_model_kind;
+                const poseLora = kind === "ideogram4.6" ? "VNCCS Pose Studio Ideogram 4.6"
+                    : kind === "klein9b" ? "VNCCS Pose Studio Klein9b" : "VNCCS Pose Studio QI2";
                 l.textContent = `LoRA: ${poseLora}`;
                 stage.appendChild(l);
             }
-            if (key === "remove_clothes") {
+            if (key === "remove_clothes" && this.data.ui?.resolution_model_kind !== "ideogram4.6") {
                 const l = document.createElement("div");
                 l.className = "vnccs-pipe-stage-lora";
                 l.textContent = `LoRA: ${CLOTHES_CORE_LORA_LABEL}`;
@@ -4863,19 +4912,7 @@ class CharacterGeneratorWidget {
 app.registerExtension({
     name: "VNCCS.CharacterGenerator",
     async setup() {
-        if (app._vnccsCharacterGeneratorQueueHooked) return;
-        app._vnccsCharacterGeneratorQueueHooked = true;
-        const queuePrompt = app.queuePrompt;
-        if (typeof queuePrompt !== "function") return;
-        const originalQueuePrompt = (...args) => queuePrompt.apply(app, args);
-        app.queuePrompt = async function (...args) {
-            const nodes = (app.graph?._nodes || []).filter(node => node.mode !== 2 && node.mode !== 4);
-            for (const node of nodes) {
-                if (await node._vnccsCharacterGeneratorSyncBeforeQueue?.() === false) return;
-            }
-            for (const node of nodes) node._vnccsCharacterGeneratorWidget?.prepareQueuedRun();
-            return originalQueuePrompt(...args);
-        };
+        installQueuePreparation(app);
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
         const isBaseGenerator = nodeData.name === "VNCCS_CharacterGenerator";

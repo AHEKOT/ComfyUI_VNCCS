@@ -23,9 +23,22 @@ for (const filename of ['vnccs_character_creator_v2.js', 'vnccs_emotion_v2.js'])
         vm.runInContext(section('                const ccNormalize =', '                const ccHasRequiredFamilies =')
             + section('                const ccDownloadEntry =', field === 'gen' ? '                const ensureAnimaDefaultAux =' : '                const els =')
             + section('                const ensureAnimaDefaultAux =', '                const setCcTurboMode =')
-            + '\nthis.status = ccResolveStatus; this.bundle = ' + (mode === 'anima' ? 'downloadAnimaBundle' : 'downloadQi2Bundle') + ';', context);
+            + '\nthis.status = ccResolveStatus; this.bundle = ' + (mode === 'ideogram4.6' ? 'downloadIdeogramBundle' : mode === 'anima' ? 'downloadAnimaBundle' : 'downloadQi2Bundle') + ';', context);
         return { context, config, ccState, profile, calls, model: config.models[0] };
     }
+    test(`${filename} Ideogram requires RGBA and only uses Magic Prompt for Creator enhancement`, async () => {
+        const h = setup('ideogram4.6');
+        const rgba = 'VNCCS RGBA Ideogram 4.6', magic = 'Ideogram 4.6 Magic Prompt';
+        h.config.lora = [rgba, magic, 'Pose'].map(name => ({ name, kind: 'Ideogram4.6', status: 'missing' }));
+        await h.context.bundle('models', h.model);
+        const creator = field === 'gen_settings';
+        assert.deepEqual(h.calls.map(call => call.name), ['models', 'clip', 'vae', rgba, ...(creator ? [magic] : [])]);
+        h.ccState.downloadStatus = {};
+        for (const group of Object.values(h.config)) group[0].status = 'installed';
+        assert.equal(h.context.status(h.model, 'models'), creator ? 'missing' : 'installed');
+        h.profile.qi2_prompt_enhancement = false;
+        assert.equal(h.context.status(h.model, 'models'), 'installed');
+    });
     for (const mode of ['anima', 'qi2']) {
         test(`${filename} ${mode} stays Missing until all parts are installed and retries only missing parts`, async () => {
             const h = setup(mode); h.model.status = 'installed'; h.config.vae[0].status = 'installed';

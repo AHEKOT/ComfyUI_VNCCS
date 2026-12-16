@@ -12,7 +12,7 @@ from PIL import Image
 from conftest import _preload_node
 
 backgrounds = _preload_node("background_creator")
-from _vnccs.operation_logger import log_event
+from _vnccs.operation_logger import log_event, log_stage, log_pipe_assets
 
 
 class Tensor(np.ndarray):
@@ -49,13 +49,14 @@ def pipeline(tmp_path, monkeypatch):
             return "positive", "negative", "latent" if name.startswith("VNCCS") else "unused"
         return (tensor(.4),)
     namespace = {"__name__": "_vnccs.nodes.background_generator_contract", "__package__": "_vnccs.nodes",
+        "log_pipe_assets": log_pipe_assets, "log_stage": log_stage,
         "log_event": log_event, "torch": SimpleNamespace(is_tensor=lambda item: isinstance(item, Tensor)), "json": json,
         "DEFAULT_WIDGET_DATA": {}, "_as_bool": lambda value, default=True: default if value is None else bool(value), "_entry_kind": lambda entry: entry.get("kind", "") if entry else "",
         "_call_comfy_node": call, "_resolution_scale_megapixels": lambda target: target / 1024,
         "_safe_cache_part": lambda value: str(value), "scoped_cache_dir": lambda path, scope: path,
         "_remember_generator_context": lambda *args: None, "_rotate_preview_cache": lambda path: None,
         "_save_run_inputs": lambda path, **kwargs: inputs.update(kwargs),
-        "_load_run_inputs": lambda path: inputs,
+        "_load_run_inputs": lambda path, keys=None: inputs, "_forget_generator_context": lambda *args: None,
         "_save_cached_images": lambda path, key, value: cache.__setitem__(key, value),
         "_load_cached_images": lambda path, key: cache.get(key), "_upscaler_mode": lambda value: value.get("mode", "seedvr"),
         "require_h3_still_support": lambda: None, "H3_FRAME_COUNT": 5}
@@ -125,6 +126,17 @@ def test_background_generator_owns_workspace_until_failure_and_releases_it(pipel
         p.node.process([object()], [tensor()], p.prompts, ["{}"], ["node-7"])
     backgrounds.ensure_idle(identity)
     assert set(p.node.INPUT_TYPES()["required"]) == {"pipe", "background", "prompt", "widget_data"}
+
+
+def test_replaced_source_invalidates_the_live_run_before_sampling(pipeline, monkeypatch):
+    image = tensor()
+    image._vnccs_source_signature = "old-image"
+    forgotten = []
+    monkeypatch.setitem(pipeline.node.process.__globals__, "_forget_generator_context", lambda *args: forgotten.append(args))
+    with pytest.raises(ValueError, match="source changed"):
+        pipeline.node.process(object(), image, pipeline.prompts, "{}", "node-7")
+    assert forgotten == [("node-7", None)]
+    assert not pipeline.upscales
 
 
 def test_regenerating_one_variant_uses_caches_and_preserves_the_others(pipeline, monkeypatch):

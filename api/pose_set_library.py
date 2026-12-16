@@ -1,7 +1,6 @@
 """HTTP adapter for the project-owned pose set library."""
 
 import asyncio
-import base64
 import json
 
 from aiohttp import web
@@ -37,11 +36,8 @@ def register_routes(routes):
     @routes.get("/vnccs/pose-sets/{source}/{id}/preview/{index}")
     async def preview(request):
         def read():
-            record = pose_sets.get_set(request.match_info["source"], request.match_info["id"])
-            index = int(request.match_info["index"])
-            if not 0 <= index < len(record["previews"]):
-                raise ValueError("Invalid pose index")
-            return web.Response(body=base64.b64decode(record["previews"][index], validate=True), content_type="image/webp")
+            raw = pose_sets.get_preview(request.match_info["source"], request.match_info["id"], request.match_info["index"])
+            return web.Response(body=raw, content_type="image/webp")
         return await respond(read)
 
     @routes.get("/vnccs/pose-sets/{source}/{id}")
@@ -55,8 +51,12 @@ def register_routes(routes):
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=403)
         try:
+            # A set may include 600 encoded thumbnails. Control messages carry only IDs and flags.
+            limit = 128 * 1024 * 1024 if request.match_info["action"] == "save" else 4096
             raw = bytearray()
             async for chunk in request.content.iter_chunked(65536):
+                if len(raw) + len(chunk) > limit:
+                    return web.json_response({"error": "Pose library request is too large"}, status=413)
                 raw.extend(chunk)
             data = json.loads(raw)
             if not isinstance(data, dict):

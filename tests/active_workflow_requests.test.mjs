@@ -247,6 +247,18 @@ for (const previewSource of ['gen', 'pose']) {
     });
 }
 
+test('Creator retains the missing pose number without substituting a different preview', async () => {
+    const h = creatorImageHarness();
+    Object.assign(h.state, { preview_valid: true, preview_source: 'pose', sprite_preview_index: 1, sprite_pose_id: 5 });
+    const operation = h.loadChar('Alice', true);
+    h.requests[0].resolve(response({ count: 2, pose_ids: [1, 6] }));
+    await operation;
+    assert.equal(h.images.length, 0);
+    assert.equal(h.state.preview_valid, true);
+    assert.equal(h.state.sprite_pose_id, 5);
+    assert.equal(h.state.preview_source, 'pose');
+});
+
 test('Creator defaults a fresh pose preview to the first sprite', async () => {
     const h = creatorImageHarness();
     vm.runInContext('Math.random = () => 0.75;', h.context);

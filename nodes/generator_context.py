@@ -10,6 +10,7 @@ import inspect
 import json
 import re
 import shutil
+import uuid
 from contextlib import contextmanager
 from functools import wraps
 from .progress_state import _valid_scope, expire_cache_progress
@@ -22,6 +23,7 @@ TTL_SECONDS = 60 * 60
 MAX_DISK_CACHES = 8
 DISK_TTL_SECONDS = 24 * 60 * 60
 _execution_locks = {}
+_expiry_timer = None
 
 
 @contextmanager
@@ -39,6 +41,7 @@ def generator_execution_lock(unique_id, scope=None):
         with inference_lock, entry[0]:
             yield
     finally:
+        context = None
         with _lock:
             entry[1] -= 1
             if not entry[1]:
@@ -47,12 +50,12 @@ def generator_execution_lock(unique_id, scope=None):
                 if context is not None:
                     context["updated_at"] = time.monotonic()
                 _prune_contexts()
-                if context is not None:
-                    try:
-                        prune_workflow_caches(context["cache_dir"])
-                    except OSError as error:
-                        # Retry on the next run; cleanup must not mask its result.
-                        log_event('warning', component='GeneratorCache', level='warning', message=f'Could not prune inactive generator caches: {error}', error=str(error))
+        if context is not None:
+            try:
+                prune_workflow_caches(context["cache_dir"])
+            except OSError as error:
+                log_event('warning', component='GeneratorCache', level='warning',
+                          message=f'Could not prune inactive generator caches: {error}', error=str(error))
 
 
 def serialized_generator(process):
@@ -120,8 +123,8 @@ def prune_workflow_caches(cache_dir, *, touch=False):
             or os.path.basename(cache_root) != "cache"
             or any(os.path.islink(path) for path in (directory, workflows, node_root, cache_group, cache_root))):
         return
-    # Hold the registry lock during removal so a new execution cannot start
-    # using an inactive directory between the protection check and deletion.
+    # Detach while protected so a new execution cannot reuse a retiring directory.
+    retired = []
     with _lock:
         if touch:
             os.makedirs(directory, exist_ok=True)
@@ -146,11 +149,30 @@ def prune_workflow_caches(cache_dir, *, touch=False):
             if time.time() - updated <= DISK_TTL_SECONDS and retained < MAX_DISK_CACHES:
                 retained += 1
                 continue
-            shutil.rmtree(path)
+            detached = os.path.join(workflows, ".expired-" + uuid.uuid4().hex)
+            try:
+                os.replace(path, detached)
+            except OSError as error:
+                log_event("cleanup_warning", component="GeneratorCache", level="warning", error=str(error))
+                continue
+            retired.append(detached)
             expire_cache_progress(name)
+    for path in retired:
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            log_event("cleanup_warning", component="GeneratorCache", level="warning", error=str(error))
+
+
+def _expire_idle():
+    global _expiry_timer
+    with _lock:
+        _expiry_timer = None
+        _prune_contexts()
 
 
 def _prune_contexts():
+    global _expiry_timer
     now = time.monotonic()
     for key, context in list(_LIVE_GENERATOR_CONTEXTS.items()):
         if key not in _execution_locks and now - context["updated_at"] > TTL_SECONDS:
@@ -160,6 +182,13 @@ def _prune_contexts():
         if key is None:
             break
         del _LIVE_GENERATOR_CONTEXTS[key]
+    if _expiry_timer is None:
+        deadlines = [entry["updated_at"] + TTL_SECONDS for key, entry in _LIVE_GENERATOR_CONTEXTS.items()
+                     if key not in _execution_locks]
+        if deadlines:
+            _expiry_timer = threading.Timer(max(0.1, min(deadlines) - now), _expire_idle)
+            _expiry_timer.daemon = True
+            _expiry_timer.start()
 
 
 def _get_generator_context(unique_id, scope=None):
@@ -191,5 +220,6 @@ def _remember_generator_context(unique_id, generator_type, cache_dir, pipe, scop
         }
         _LIVE_GENERATOR_CONTEXTS.move_to_end(key)
         _prune_contexts()
-        prune_workflow_caches(cache_dir, touch=True)
-        return _LIVE_GENERATOR_CONTEXTS.get(key)
+        context = _LIVE_GENERATOR_CONTEXTS.get(key)
+    prune_workflow_caches(cache_dir, touch=True)
+    return context

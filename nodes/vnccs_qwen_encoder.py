@@ -228,7 +228,10 @@ class VNCCS_QWEN_Encoder:
                 # Add special tokens for this image
                 image_prompt += "{}: <|vision_start|><|image_pad|><|vision_end|>".format(names[i])
                 
-        log_prompts("Qwen conditioning", system=instruction_content, positive=image_prompt + prompt)
+        log_event("encoder_resolution", component="QwenEncoder", target_size=target_size,
+                  references=len(vl_images), upscale_method=upscale_method,
+                  weights=[weight for weight, image in zip((weight1, weight2, weight3), input_images) if image is not None])
+        log_prompts("Qwen conditioning", component="QwenEncoder", system=instruction_content, positive=image_prompt + prompt)
         tokens = clip.tokenize(image_prompt + prompt, images=vl_images, llama_template=llama_template)
         conditioning = clip.encode_from_tokens_scheduled(tokens)
 

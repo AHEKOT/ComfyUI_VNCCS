@@ -190,6 +190,25 @@ def test_publication_preserves_lowercase_archives_on_case_insensitive_filesystem
     assert list(tmp_path.iterdir()) == [target]
 
 
+def test_grouped_publication_restores_both_families_without_copying_history(tmp_path, monkeypatch):
+    roots = [tmp_path / name for name in ("one", "two")]
+    for root in roots:
+        (root / "V1").mkdir(parents=True)
+        (root / "V1" / "archive.png").write_bytes(b"history")
+        (root / "current.png").write_bytes(b"old")
+    monkeypatch.setattr(utils.shutil, "copytree", lambda *args, **kwargs: pytest.fail("Traversed history"))
+    with pytest.raises(OSError, match="later write"):
+        with utils.image_publication(tmp_path) as group:
+            for root in roots:
+                with utils.staged_image_batch(root, publication=group, lock_root=tmp_path) as stage:
+                    Path(stage, "current.png").write_bytes(b"new")
+            raise OSError("later write")
+    for root in roots:
+        assert (root / "current.png").read_bytes() == b"old"
+        assert (root / "V1" / "archive.png").read_bytes() == b"history"
+        assert not (root / "V2").exists()
+
+
 def test_archive_current_image_batch_retires_only_active_images(tmp_path):
     target = tmp_path / "Original" / "Neutral"
     (target / "V1").mkdir(parents=True)

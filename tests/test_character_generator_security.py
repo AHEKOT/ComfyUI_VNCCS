@@ -686,8 +686,10 @@ def test_emotions_generator_single_bg_regenerate_slices_cached_raw_batch(tmp_pat
     monkeypatch.setattr(node, "_run_emotion_bg_remove", capture_bg_remove)
 
     images = torch.rand(4, 4, 4, 3)
+    monkeypatch.setattr(cg, "_safe_character_root", lambda name: str(tmp_path))
+    prefix = str(tmp_path / "Sprites" / "Test" / "angry" / "sprite_angry_")
     emotion_data = [
-        json.dumps({"emotion_prompt": "angry", "sprite_output_path": "same", "background_color": "Green"})
+        json.dumps({"emotion_prompt": "angry", "sprite_output_path": prefix, "background_color": "Green"})
         for _ in range(4)
     ]
     widget_data = json.dumps({
@@ -1108,7 +1110,7 @@ def test_comfy_v3_node_output_is_unwrapped_for_h3_nodes(monkeypatch):
     monkeypatch.setattr(
         cg,
         "comfy_nodes",
-        cg.SimpleNamespace(NODE_CLASS_MAPPINGS={"MiniMaxH3ReferenceToVideo": FakeH3Node}),
+        types.SimpleNamespace(NODE_CLASS_MAPPINGS={"MiniMaxH3ReferenceToVideo": FakeH3Node}),
     )
 
     assert cg._call_comfy_node("MiniMaxH3ReferenceToVideo") == ("positive", "latent")
@@ -1120,7 +1122,7 @@ def test_h3_custom_pose_lora_must_be_enabled_in_control_center(monkeypatch):
         "_find_model_on_disk",
         lambda path: ("/models/loras/MiniMax/H3_PoseStudioV1.safetensors", True),
     )
-    pipe = cg.SimpleNamespace(
+    pipe = types.SimpleNamespace(
         model_entry={"kind": "MiniMaxH3"},
         model_kind="minimaxh3",
         lora_entries=[{

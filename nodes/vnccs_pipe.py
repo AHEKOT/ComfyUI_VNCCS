@@ -16,6 +16,7 @@ Sampler / scheduler:
 import os
 from copy import copy
 import folder_paths
+from ..operation_logger import log_event
 from .sampler_scheduler_picker import (
     fetch_sampler_scheduler_lists,
     DEFAULT_SAMPLERS,
@@ -120,6 +121,10 @@ class VNCCS_Pipe:
         model = self._inherit(model, pipe, "model", zero_is_empty=False)
         clip = self._inherit(clip, pipe, "clip", zero_is_empty=False)
         vae = self._inherit(vae, pipe, "vae", zero_is_empty=False)
+        self._vnccs_assets = getattr(pipe, "_vnccs_assets", ()) if pipe and (
+            model is getattr(pipe, "model", None) and clip is getattr(pipe, "clip", None)
+            and vae is getattr(pipe, "vae", None)
+        ) else ()
         pos = self._inherit(pos, pipe, "pos", zero_is_empty=False)
         neg = self._inherit(neg, pipe, "neg", zero_is_empty=False)
 
@@ -145,15 +150,10 @@ class VNCCS_Pipe:
             scheduler = SCHEDULER_ENUM[0] if SCHEDULER_ENUM else DEFAULT_SCHEDULERS[0]
 
         if lora_name and lora_name != "none" and model is not None and lora_strength != 0:
-            loader_type = getattr(pipe, "loader_type", "standard") if pipe else "standard"
-            if loader_type == "nunchaku":
-                # TECH DEBT: legacy Nunchaku LoRA passthrough disabled. Delete
-                # this guard after old workflow JSON no longer stores it.
-                loader_type = "standard"
             full_path = get_full_path_agnostic(folder_paths, "loras", lora_name, require_exists=True)
             if full_path and os.path.exists(full_path):
-                print(f"[VNCCS Pipe] Applying LoRA: {lora_name} (strength={lora_strength}, loader={loader_type})")
                 model, clip = _apply_lora_standard(model, clip, full_path, lora_strength)
+                self._vnccs_assets += (f"LoRA: {lora_name}  |  Model weight: {lora_strength}",)
             else:
                 raise FileNotFoundError(
                     f"Selected LoRA '{lora_name}' is not installed. Restore it or disable it before generating."
@@ -189,6 +189,8 @@ class VNCCS_Pipe:
         self.repo_id = getattr(pipe, "repo_id", None)
         self.lora_entries = getattr(pipe, "lora_entries", [])
         self.lora_states = getattr(pipe, "lora_states", [])
+        log_event("pipeline_settings", component="Pipe", seed=seed_int, steps=sample_steps,
+                  cfg=cfg, denoise=denoise, sampler=sampler_name, scheduler=scheduler)
 
         return (
             self.model,

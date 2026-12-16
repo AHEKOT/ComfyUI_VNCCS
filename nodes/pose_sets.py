@@ -15,11 +15,12 @@ from .pose_repository import checkout_repository, read_repository_file
 
 from ..utils import (atomic_output_path, character_dir, character_storage_lock,
                      ensure_safe_name, list_characters, list_costumes,
-                     list_pose_preview_files, safe_join_under)
+                     indexed_pose_paths, list_pose_preview_files, safe_join_under)
 
 ROOT = Path(__file__).resolve().parents[1] / "PoseSetLibrary"
 BUNDLED = Path(__file__).resolve().parents[1] / "pose_set_defaults"
 MAX_POSES = 600
+_pending_downloads = {}
 
 
 def identifier(value):
@@ -102,19 +103,20 @@ def sprite_paths(character, costume):
     root = character_dir(character)
     costume = ensure_safe_name(costume, "costume")
     allowed = Path(safe_join_under(root, "Sprites", costume)).resolve()
-    indexed = {}
-    for path in list_pose_preview_files(character, costume=costume):
-        file = Path(path)
-        if not file.resolve().is_relative_to(allowed):
-            continue
-        match = re.fullmatch(r"sprite_pose_(\d+)\.(png|webp|jpe?g)", file.name, re.IGNORECASE)
-        if match:
-            indexed[int(match[1])] = file
-    return indexed
+    files = (Path(path) for path in list_pose_preview_files(character, costume=costume))
+    return indexed_pose_paths((file for file in files if file.resolve().is_relative_to(allowed)), numbered_only=True)
+
+
+def _preview_count(paths):
+    # Saving reads exactly 1..N, even when later numbered sprites exist.
+    count = 0
+    while count + 1 in paths:
+        count += 1
+    return count
 
 
 def preview_sources():
-    return [{"character": character, "costume": costume, "count": len(paths)}
+    return [{"character": character, "costume": costume, "count": _preview_count(paths)}
             for character in list_characters() for costume in list_costumes(character)
             if (paths := sprite_paths(character, costume))]
 
@@ -151,7 +153,7 @@ def _cached_document(path, signature):
     return read_json(path)
 
 
-def get_set(source, name):
+def _read_set(source, name, preview_index=None):
     identifier(name)
     direct = source in {"local", "bundled"}
     path = library_path(source, name) if direct else library_path("repositories", source)
@@ -162,8 +164,20 @@ def get_set(source, name):
             if isinstance(item, dict) and item.get("id") == name), None)
         if record is None:
             return _missing()
+        if preview_index is not None:
+            if not 0 <= preview_index < len(record["previews"]):
+                raise ValueError("Invalid pose index")
+            return base64.b64decode(record["previews"][preview_index], validate=True)
         # Callers may edit returned data; never let them mutate the shared preview cache.
         return copy.deepcopy(record)
+
+
+def get_set(source, name):
+    return _read_set(source, name)
+
+
+def get_preview(source, name, index):
+    return _read_set(source, name, int(index))
 
 
 def _missing():
@@ -233,6 +247,7 @@ def repository_action(data):
             path = library_path("repositories", data.get("id"))
             if action == "remove":
                 path.unlink()
+                _pending_downloads.pop(path, None)
             else:
                 record = read_json(path)
                 if not isinstance(data.get("enabled"), bool):
@@ -245,6 +260,29 @@ def repository_action(data):
     repo_id = data.get("repo_id", "")
     if not isinstance(repo_id, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id, re.ASCII) or ".." in repo_id:
         raise ValueError("Use a public Hugging Face repository in owner/name format")
+    key = hashlib.sha256(repo_id.encode()).hexdigest()[:32]
+    destination = library_path("repositories", key)
+    token = object()
+    with character_storage_lock(str(ROOT)):
+        if action == "refresh" and not destination.is_file():
+            raise FileNotFoundError("Pose repository not found")
+        _pending_downloads[destination] = token
+    try:
+        revision, records = _download_sets(repo_id)
+        with character_storage_lock(str(ROOT)):
+            if _pending_downloads.get(destination) is not token:
+                return
+            target = library_path("repositories", key)
+            enabled = read_json(target)["enabled"] if target.exists() else True
+            write_json(target, {"id": key, "repo_id": repo_id, "revision": revision,
+                                "enabled": enabled, "sets": records})
+    finally:
+        with character_storage_lock(str(ROOT)):
+            if _pending_downloads.get(destination) is token:
+                del _pending_downloads[destination]
+
+
+def _download_sets(repo_id):
     with checkout_repository(ROOT, repo_id) as repository:
         revision = repository.head().decode("ascii")
         manifest = json.loads(read_repository_file(repository, "pose_sets.json", repo_id, ROOT))
@@ -253,9 +291,4 @@ def repository_action(data):
     records = [validate_record(item) for item in manifest["sets"]]
     if len({record["id"] for record in records}) != len(records):
         raise ValueError("Duplicate set identifiers")
-    key = hashlib.sha256(repo_id.encode()).hexdigest()[:32]
-    with character_storage_lock(str(ROOT)):
-        destination = library_path("repositories", key)
-        enabled = read_json(destination)["enabled"] if destination.exists() else True
-        write_json(destination, {"id": key, "repo_id": repo_id, "revision": revision,
-                                 "enabled": enabled, "sets": records})
+    return revision, records

@@ -46,6 +46,7 @@ def test_encoder_leaves_rgb_untouched():
 @pytest.mark.parametrize("slots", [(2,), (3,), (1, 3), (1, 2, 3), ()])
 @pytest.mark.parametrize("selected", [1, 2, 3])
 def test_sparse_image_slots_keep_their_weights_and_selected_latent(monkeypatch, caplog, slots, selected):
+    caplog.set_level("DEBUG", logger="VNCCS")
     from types import SimpleNamespace
     from nodes import vnccs_qwen_encoder as module
 

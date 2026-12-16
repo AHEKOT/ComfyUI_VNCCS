@@ -1,6 +1,7 @@
 """User-owned style library; packaged updates never write this file."""
 from ..operation_logger import log_event
 
+from functools import lru_cache
 import json
 import math
 import os
@@ -30,11 +31,30 @@ def style_preview_path(style_id, *, directory=None):
     return safe_join_under(directory or STYLE_PREVIEWS_DIR, style_id + ".webp")
 
 
-def style_preview_url(style_id, *, directory=None, base_url="/vnccs/character_styles/preview"):
+def _style_signature(style):
+    return "VNCCS:" + json_revision({key: style.get(key, "") for key in ("prompt", "reference")})
+
+
+@lru_cache(maxsize=1024)
+def _preview_signature(path, modified, changed, size):
+    try:
+        with Image.open(path) as image:
+            value = image.getexif().get(270)
+            if isinstance(value, str) and value.startswith("VNCCS:"):
+                return value
+    except (ValueError, OSError):
+        return None
+
+
+def style_preview_url(style_id, *, directory=None, base_url="/vnccs/character_styles/preview", style=None):
     path = style_preview_path(style_id, directory=directory)
     if not os.path.isfile(path):
         return ""
     stat = os.stat(path)
+    if style and style.get("user"):
+        signature = _preview_signature(path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        if signature and signature != _style_signature(style):
+            return ""
     return f"{base_url}?style={style_id}&v={stat.st_mtime_ns}_{stat.st_size}"
 
 
@@ -61,7 +81,7 @@ def flatten_style_preview(image):
     return background
 
 
-def save_style_preview(style_id, image, *, directory=None, base_url="/vnccs/character_styles/preview"):
+def save_style_preview(style_id, image, *, directory=None, base_url="/vnccs/character_styles/preview", style=None):
     if image.width != image.height:
         raise ValueError("Style preview must be generated as a square image")
     path = style_preview_path(style_id, directory=directory)
@@ -72,7 +92,11 @@ def save_style_preview(style_id, image, *, directory=None, base_url="/vnccs/char
     image = flatten_style_preview(image)
     started = time.perf_counter()
     with atomic_output_path(path) as temporary:
-        image.save(temporary, format="WEBP", quality=90, method=6)
+        metadata = {}
+        if style is not None:
+            metadata["exif"] = Image.Exif()
+            metadata["exif"][270] = _style_signature(style)
+        image.save(temporary, format="WEBP", quality=90, method=6, **metadata)
         encoded = time.perf_counter()
         with Image.open(temporary) as stored:
             stored.load()
@@ -189,4 +213,4 @@ def save_user_style_preview(style_id, image, revision, *, path=None, directory=N
             raise ValueError("User style no longer exists")
         if revision != style["revision"]:
             raise StorageConflictError("This style changed during rendering. Generate its preview again.")
-        return save_style_preview(style_id, image, directory=directory, base_url=base_url)
+        return save_style_preview(style_id, image, directory=directory, base_url=base_url, style=style)

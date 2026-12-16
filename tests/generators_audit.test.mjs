@@ -279,7 +279,7 @@ function emotionModalContext() {
         renderEmotions() {}, updateEmotionsData() { writes.push([...state.selectedEmotions]); },
         charWidget: null, modelWidget: null, generationSettingsWidget: null, styleWidget: null,
         costumesDataWidget: null, emotionsDataWidget: null,
-        syncGenerationControls() {}, renderPoseSelection() {}, renderCostumes() {}, saveGenerationSettings() {},
+        syncGenerationControls() {}, renderPoseSelection() {}, renderCostumes() {}, updateCostumesData() {}, saveGenerationSettings() {},
     });
     const cleanupStart = commonSource.indexOf('export function registerCleanup');
     const cleanupEnd = commonSource.indexOf('// ── DOM Widget Width Sync', cleanupStart);
@@ -1302,14 +1302,14 @@ for (const available of [[], ['Bob'], ['Bob', 'Alice']]) {
         const serializeEnd = emotionSource.indexOf('                // Fix layout', serializeStart);
         vm.runInContext(emotionSource.slice(start, end) + '\nthis.setOptions = setCharacterOptions;\n'
             + emotionSource.slice(serializeStart, serializeEnd), context);
-        const expected = available.includes('Alice') ? 'Alice' : available[0] || '';
+        const expected = 'Alice';
         assert.equal(context.setOptions(available), expected);
         assert.equal(character.value, expected);
         assert.equal(select.value, expected);
         const saved = { widgets_values: ['old'] };
         node.onSerialize(saved);
         assert.equal(saved.widgets_values[0], expected);
-        assert.deepEqual(Array.from(character.options.values), available);
+        assert.deepEqual(Array.from(character.options.values), available.includes('Alice') ? available : ['Alice', ...available]);
     });
 }
 
@@ -1344,21 +1344,38 @@ for (const result of [[], ['Bob'], ['Bob', 'Alice'], 'http', 'schema', 'network'
             : result === 'http' ? { ok: false, status: 503 }
             : { ok: true, json: async () => Array.isArray(result) ? result : null });
         await operation;
-        const confirmed = Array.isArray(result), switched = confirmed && !result.includes('Alice');
-        const expected = switched ? result[0] || '' : 'Alice';
-        assert.equal(state.character, expected);
-        assert.equal(character.value, expected);
-        assert.equal(select.value, expected);
-        assert.deepEqual([...state.selectedCostumes], switched ? [] : ['Dress']);
-        assert.deepEqual([...state.selectedEmotions], switched ? [] : ['happy']);
-        assert.deepEqual(loads, switched && expected ? [expected] : []);
-        assert.deepEqual(previews, confirmed && !expected ? [''] : []);
+        const confirmed = Array.isArray(result);
+        assert.equal(state.character, 'Alice');
+        assert.equal(character.value, 'Alice');
+        assert.equal(select.value, 'Alice');
+        assert.deepEqual([...state.selectedCostumes], ['Dress']);
+        assert.deepEqual([...state.selectedEmotions], ['happy']);
+        assert.deepEqual(loads, []);
+        assert.deepEqual(previews, []);
         assert.equal(errors.length, confirmed || result === 'obsolete' ? 0 : 1);
     });
 }
 
+test('Emotion Studio uses sparse pose numbers and the costume that owns each preview', () => {
+    const state = { character: 'Alice', selectedCostumes: new Set(['Coat', 'Missing', 'Dress']),
+        costumePoses: { Coat: [1, 4], Dress: [1, 2, 8] }, selectedPreviewSprite: { character: 'Alice', pose: 4 } };
+    const loads = [];
+    const context = createWidgetContext({ state, URLSearchParams, renderPoseSelection() {},
+        spritePreviewNavigator: { loadList: (character, urls, index) => loads.push({ character, urls, index }) } });
+    vm.runInContext(emotionSource.slice(emotionSource.indexOf('function refreshPosePreviews()'),
+        emotionSource.indexOf('async function fetchCharacterData(')), context);
+    context.refreshPosePreviews();
+    assert.deepEqual([...state.poseIds], [1, 2, 4, 8]);
+    assert.equal(loads[0].index, 2);
+    assert.match(loads[0].urls[2], /costume=Coat&pose=4/);
+    assert.match(loads[0].urls[3], /costume=Dress&pose=8/);
+    state.selectedCostumes.delete('Coat');
+    context.refreshPosePreviews();
+    assert.deepEqual([...state.poseIds], [1, 2, 8]);
+});
+
 for (const available of [[], ['Naked', 'Coat'], ['Original']]) {
-    test(`Emotion Studio drops saved costumes missing from confirmed inventory (${available.join(', ') || 'empty'})`, async () => {
+    test(`Emotion Studio preserves saved costumes missing from the current inventory (${available.join(', ') || 'empty'})`, async () => {
         class Element {
             constructor() { this.children = []; this.dataset = {}; }
             set innerHTML(value) { this.children = []; }
@@ -1389,13 +1406,13 @@ for (const available of [[], ['Naked', 'Coat'], ['Original']]) {
             + emotionSource.slice(fetchStart, fetchEnd), context);
         const labels = () => costumesList.children.map(label => label.children[1].innerText);
         context.renderCostumes();
-        assert.deepEqual(labels(), ['Coat (missing sprites)']);
+        assert.deepEqual(labels(), ['Original (missing sprites)', 'Coat (missing sprites)']);
         assert.equal(costumes.value, '["Original","Coat"]', 'Rendering before inventory must preserve saved data');
         await context.fetchCharacterData('Alice');
         assert.deepEqual(previewLoads[0], { character: 'Alice', index: 4 });
-        const expected = ['Original', 'Coat'].filter(costume => available.includes(costume));
+        const expected = ['Original', 'Coat'];
         assert.deepEqual([...context.state.selectedCostumes], expected);
-        assert.deepEqual(labels(), available);
+        assert.deepEqual(labels(), [...available, ...expected.filter(name => !available.includes(name)).map(name => name + ' (missing sprites)')]);
         assert.equal(costumes.value, JSON.stringify(expected));
         context.updateCostumesData();
         assert.equal(costumes.value, JSON.stringify(expected));
@@ -1404,7 +1421,7 @@ for (const available of [[], ['Naked', 'Coat'], ['Original']]) {
             assert.equal(checkbox.checked, true);
             checkbox.checked = false;
             checkbox.onchange();
-            assert.equal(costumes.value, '[]');
+            assert.equal(costumes.value, '["Coat"]');
         }
         costumes.value = '["Original","Coat"]';
         context.api.fetchApi = async () => ({ ok: false, status: 503 });

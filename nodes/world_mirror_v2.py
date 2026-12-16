@@ -4,6 +4,7 @@ Adapted from AHEKOT/ComfyUI_HYWorld2 and AHEKOT/ComfyUI_VNCCS_World.
 Copyright (c) 2025 MiuProject. Distributed under the MIT license in ../LICENSE.
 """
 
+from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
@@ -16,6 +17,7 @@ from torch.nn import functional as F
 
 from ._world_mirror_v2_model import depth_to_world_coords_points
 from .cg_camera_visibility import capture_visibility_conflicts, reference_depth_range
+from ..operation_logger import log_event, logged_operation
 
 _MODEL_TYPE = "VNCCS_WORLDMIRROR_V2_MODEL"
 _MODEL_REPO = "tencent/HY-World-2.0"
@@ -23,6 +25,10 @@ _MODEL_REVISION = "c662dc2e9dea89f57d12c94eb61b0c8a572c6654"
 _PRECISIONS = ("bf16", "convrot8", "convrot4")
 _PATCH_SIZE = 14
 _MAX_SPLATS = 2_000_000
+
+
+def _reconstruction_log(level, message):
+    log_event("reconstruction", component="WorldMirror V2 3D Reconstruction", level=level, message=message)
 
 
 class VNCCS_WorldMirrorV2Loader:
@@ -74,7 +80,10 @@ class VNCCS_WorldMirrorV2Loader:
         if precision != "bf16":
             _quantize_mirror(model, precision, load_device)
         _native_mirror_ops(model)
-        return (ModelPatcher(model, load_device=load_device, offload_device=cpu),)
+        patcher = ModelPatcher(model, load_device=load_device, offload_device=cpu)
+        log_event("model_loaded", component="WorldMirror V2 Model Loader", role="WorldMirror V2",
+                  model=str(weights_path), device=load_device, precision=precision)
+        return (patcher,)
 
 
 def _model_files():
@@ -93,7 +102,7 @@ def _model_files():
         if not path.is_file():
             from huggingface_hub import hf_hub_download
 
-            print(f"[VNCCS WorldMirror V2] Downloading {relative}", flush=True)
+            log_event("download_started", component="WorldMirror V2 Model Loader", file=relative, repository=_MODEL_REPO)
             downloaded = hf_hub_download(repo_id=_MODEL_REPO, revision=_MODEL_REVISION,
                                          filename=relative, local_dir=str(directory), token=False)
             if Path(downloaded).resolve() != path or not path.is_file():
@@ -233,7 +242,7 @@ def _normalize_camera_poses_to_first(camera_poses):
         inv_first = torch.linalg.inv(first.float()).to(dtype=work4.dtype, device=work4.device)
         normalized = inv_first.unsqueeze(0) @ work4
     except Exception as exc:
-        print(f"[V2] Official camera-pose normalization skipped: {type(exc).__name__}: {exc}")
+        _reconstruction_log("warning", f"Official camera-pose normalization skipped: {type(exc).__name__}: {exc}")
         return camera_poses
 
     if return_3x4:
@@ -316,8 +325,8 @@ def _voxel_prune_splats_dict(splats, voxel_size):
             colors_for_prune = colors.reshape(colors.shape[0], -1)[:, :3]
         weights = get_item("weights").detach().cpu().reshape(-1) if "weights" in splats else torch.ones_like(opacities)
         if weights.shape[0] != opacities.shape[0]:
-            print(
-                f"[V2] Ignoring stale splat weights during voxel prune: "
+            _reconstruction_log("warning",
+                f"Ignoring stale splat weights during voxel prune: "
                 f"weights={weights.shape[0]}, opacities={opacities.shape[0]}"
             )
             weights = torch.ones_like(opacities)
@@ -704,14 +713,14 @@ def _auto_stabilize_missing_input_cameras(predictions, mode, image_hw):
     pred_intrs = predictions.get("camera_intrs")
     poses = _extract_pose_tensor(pred_poses)
     if poses is None or not isinstance(pred_intrs, torch.Tensor):
-        print("[V2] Missing-camera stabilization skipped: predicted cameras are unavailable.")
+        _reconstruction_log("warning", "Missing-camera stabilization skipped: predicted cameras are unavailable.")
         return None, None, None
 
     intrs = pred_intrs.detach().float()
     if intrs.dim() == 4 and intrs.shape[0] == 1:
         intrs = intrs[0]
     if intrs.dim() != 3 or intrs.shape[-2:] != (3, 3) or intrs.shape[0] != poses.shape[0]:
-        print("[V2] Missing-camera stabilization skipped: predicted intrinsics are invalid.")
+        _reconstruction_log("warning", "Missing-camera stabilization skipped: predicted intrinsics are invalid.")
         return None, None, None
 
     stable_intrs = _stabilize_camera_intrinsics(intrs, "median_focal_center", image_hw=image_hw)
@@ -726,8 +735,8 @@ def _auto_stabilize_missing_input_cameras(predictions, mode, image_hw):
         "fy_max": float(intrs[:, 1, 1].max().item()),
         "fy_stable": float(stable_intrs[:, 1, 1].median().item()),
     }
-    print(
-        "[V2] Missing-camera stabilization: "
+    _reconstruction_log("debug",
+        "Missing-camera stabilization: "
         f"mode={mode}, fx={info['fx_min']:.3f}..{info['fx_max']:.3f}->{info['fx_stable']:.3f}, "
         f"fy={info['fy_min']:.3f}..{info['fy_max']:.3f}->{info['fy_stable']:.3f}"
     )
@@ -801,8 +810,8 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
             if gs_pts is not None:
                 projected["splats"] = _replace_splat_means_from_points(projected["splats"], gs_pts)
                 projected["splats"] = _scale_splat_scales(projected["splats"], size_scale("gs_depth"))
-                print(
-                    "[V2] Input-camera projection: replaced splat means from gs_depth "
+                _reconstruction_log("debug",
+                    "Input-camera projection: replaced splat means from gs_depth "
                     f"({int(gs_pts.reshape(-1, 3).shape[0])} points)."
                 )
     elif isinstance(projected.get("splats"), dict) and isinstance(depth_points, torch.Tensor):
@@ -811,13 +820,13 @@ def _project_predictions_from_input_cameras(predictions, input_camera_poses, inp
         if splat_count == depth_count:
             projected["splats"] = _replace_splat_means_from_points(projected["splats"], depth_points)
             projected["splats"] = _scale_splat_scales(projected["splats"], size_scale("depth"))
-            print(
-                "[V2] Input-camera projection: gs_depth missing; replaced splat means "
+            _reconstruction_log("warning",
+                "Input-camera projection: gs_depth missing; replaced splat means "
                 f"from regular depth grid ({depth_count} points)."
             )
         else:
-            print(
-                "[V2] Input-camera projection: gs_depth missing; kept model splat means "
+            _reconstruction_log("warning",
+                "Input-camera projection: gs_depth missing; kept model splat means "
                 f"because splat_count={splat_count} and depth_count={depth_count} do not match."
             )
 
@@ -878,8 +887,8 @@ def _reproject_predictions_from_input_cameras_with_icp_scale(
     measured_depth=None,
 ):
     if _camera_positions_degenerate(input_camera_poses):
-        print(
-            "[V2] Input-camera projection: input camera positions are co-located, "
+        _reconstruction_log("warning",
+            "Input-camera projection: input camera positions are co-located, "
             "so ICP scale is not observable. Using scale=1.0 and backprojecting depths "
             "through input rotations/intrinsics."
         )
@@ -909,7 +918,7 @@ def _reproject_predictions_from_input_cameras_with_icp_scale(
     )
     transform = _icp_similarity(pred_cloud, input_cloud)
     if transform is None:
-        print("[V2] Input-camera ICP depth-scale projection skipped: insufficient or degenerate camera pose point sets.")
+        _reconstruction_log("warning", "Input-camera ICP depth-scale projection skipped: insufficient or degenerate camera pose point sets.")
         if measured_depth is not None:
             return _project_predictions_from_input_cameras(
                 predictions, input_camera_poses, input_camera_intrinsics, 1.,
@@ -924,8 +933,8 @@ def _reproject_predictions_from_input_cameras_with_icp_scale(
         scale_value=scale_value, capture_pixel_centers=measured_depth is not None, measured_depth=measured_depth,
     )
 
-    print(
-        "[V2] ICP-scaled depths and reprojected from input cameras: "
+    _reconstruction_log("debug",
+        "ICP-scaled depths and reprojected from input cameras: "
         f"scale={scale_value:.6f}, rmse={transform['rmse']:.6f}, "
         f"source_points={pred_cloud.shape[0]}, target_points={input_cloud.shape[0]}"
     )
@@ -949,30 +958,38 @@ def _log_splat_stats(splats):
             print("[V2 DEBUG] splats." + _tensor_stats_line(key, value))
 
 
-def _set_worldmirror_head_frame_chunk_size(model, chunk_size):
+def _temporary_setting(restore, obj, name, value):
+    if hasattr(obj, name):
+        restore.callback(setattr, obj, name, getattr(obj, name))
+    else:
+        restore.callback(delattr, obj, name)
+    setattr(obj, name, value)
+
+
+def _set_worldmirror_head_frame_chunk_size(model, chunk_size, restore):
     chunk_size = max(1, int(chunk_size))
     for name in ("depth_head", "pts_head", "norm_head", "gs_head"):
         head = getattr(model, name, None)
         if head is not None:
-            setattr(head, "frames_chunk_size", chunk_size)
+            _temporary_setting(restore, head, "frames_chunk_size", chunk_size)
 
 
-def _set_worldmirror_gs_param_chunk_size(model, chunk_size):
+def _set_worldmirror_gs_param_chunk_size(model, chunk_size, restore):
     chunk_size = max(1, int(chunk_size))
     gs_renderer = getattr(model, "gs_renderer", None)
     if gs_renderer is not None:
-        setattr(gs_renderer, "gs_param_chunk_size", chunk_size)
+        _temporary_setting(restore, gs_renderer, "gs_param_chunk_size", chunk_size)
 
 
-def _set_worldmirror_transformer_mlp_chunk_size(model, chunk_size):
+def _set_worldmirror_transformer_mlp_chunk_size(model, chunk_size, restore):
     chunk_size = max(0, int(chunk_size))
     updated = 0
     for module in model.modules():
         if hasattr(module, "inference_chunk_size") and hasattr(module, "fc1") and hasattr(module, "fc2"):
-            setattr(module, "inference_chunk_size", chunk_size)
+            _temporary_setting(restore, module, "inference_chunk_size", chunk_size)
             updated += 1
     if chunk_size > 0:
-        print(f"[V2] Transformer MLP chunking enabled: {updated} MLPs, chunk_size={chunk_size}")
+        _reconstruction_log("debug", f"Transformer MLP chunking enabled: {updated} MLPs, chunk_size={chunk_size}")
 
 
 def _apply_worldmirror_head_compute_mode(model, mode, use_gsplat):
@@ -1262,7 +1279,7 @@ def _voxel_prune_gaussians(means, scales, quats, colors, opacities, weights, vox
         m_quats[:, d].scatter_add_(0, inv, quats[:, d] * w)
     m_quats = m_quats / m_quats.norm(dim=1, keepdim=True).clamp(min=1e-8)
 
-    print(f"[Save] Voxel prune: {N} -> {K} gaussians")
+    _reconstruction_log("debug", f"Voxel prune: {N} -> {K} gaussians")
     return _wavg(means), _wavg(scales), m_quats, _wavg(colors), m_opa
 
 
@@ -1305,8 +1322,8 @@ def _rescale_input_pose_translation_to_prediction(input_poses, predicted_poses, 
 
     if changed > 0 and ratios:
         ratios_t = torch.tensor(ratios, dtype=torch.float32)
-        print(
-            "[WorldMirror V2] Calibrated input camera translation scale from predicted motion: "
+        _reconstruction_log("debug",
+            "Calibrated input camera translation scale from predicted motion: "
             f"frames={changed}, median={ratios_t.median().item():.4f}, "
             f"min={ratios_t.min().item():.4f}, max={ratios_t.max().item():.4f}"
         )
@@ -1368,8 +1385,8 @@ def _suppress_generated_surfaces_seen_by_anchors(
         suppressed += int(covered.sum().item())
 
     if suppressed > 0:
-        print(
-            "[WorldMirror V2] Suppressed low-res stereo splats already covered by high-res anchors: "
+        _reconstruction_log("debug",
+            "Suppressed low-res stereo splats already covered by high-res anchors: "
             f"{suppressed}/{total_generated} ({100.0 * suppressed / max(total_generated, 1):.2f}%)"
         )
     return keep
@@ -1515,24 +1532,28 @@ class _WorldMirrorV2Inference:
             views["depthmap"] = depth_tensor
             cond_flags[1] = 1
 
-        _set_worldmirror_head_frame_chunk_size(worldmirror, head_frame_chunk_size)
-        _set_worldmirror_gs_param_chunk_size(worldmirror, gs_param_chunk_size)
-        _set_worldmirror_transformer_mlp_chunk_size(worldmirror, transformer_mlp_chunk_size)
-        original_heads = _apply_worldmirror_head_compute_mode(worldmirror, head_compute_mode, use_gsplat)
         cpu_offload = offload_scheme == "model_cpu_offload" and exec_dev.type == "cuda"
         stream_to_cpu = cpu_offload and low_vram_mode and head_compute_mode == "depth+gs"
         if stream_to_cpu:
             views["stream_to_cpu"] = True
+        restore = ExitStack()
         try:
+            _set_worldmirror_head_frame_chunk_size(worldmirror, head_frame_chunk_size, restore)
+            _set_worldmirror_gs_param_chunk_size(worldmirror, gs_param_chunk_size, restore)
+            _set_worldmirror_transformer_mlp_chunk_size(worldmirror, transformer_mlp_chunk_size, restore)
+            heads = _apply_worldmirror_head_compute_mode(worldmirror, head_compute_mode, use_gsplat)
+            restore.callback(_restore_worldmirror_head_compute_mode, worldmirror, heads)
             model_management.throw_exception_if_processing_interrupted()
             model_management.load_models_gpu(
                 [model], memory_required=imgs_tensor.numel() * 96, force_full_load=not cpu_offload,
             )
-            print(f"[VNCCS WorldMirror V2] Reconstructing {B} images at {target_size}px.")
+            log_event("reconstruction", component="WorldMirror V2 3D Reconstruction", images=B,
+                      target_size=target_size, device=exec_dev, low_vram=low_vram_mode,
+                      cpu_offload=cpu_offload, camera_source=splat_camera_source, sky_mask=apply_sky_mask)
             with torch.no_grad():
                 predictions = worldmirror(views, cond_flags=cond_flags)
         finally:
-            _restore_worldmirror_head_compute_mode(worldmirror, original_heads)
+            restore.close()
             if cpu_offload:
                 model_management.unload_model_and_clones(model, unload_additional_models=False)
 
@@ -1826,6 +1847,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
     FUNCTION      = "run_inference"
     CATEGORY      = "VNCCS/3D"
 
+    @logged_operation("WorldMirror V2 3D Reconstruction", "reconstruct")
     def run_inference(
         self, model, images, target_size=3430, offload_scheme="none", low_vram_mode=False,
         apply_sky_mask=False, debug_log=False, enable_splat_upsample=False,
@@ -1867,7 +1889,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
             indices = self._depth_aware_indices(distances, max_points, far_bias=splat_upsample_cap_far_bias)
             splats = {key: [value[0][indices.to(value[0].device)]] for key, value in splats.items()
                       if isinstance(value, (list, torch.Tensor)) and len(value) and len(value[0]) == count}
-            print(f"[WorldMirror V2] Splat limit: {count} -> {len(indices)} gaussians")
+            _reconstruction_log("info", f"Splat limit: {count} -> {len(indices)} gaussians")
         return ({**ply, "splats": splats}, depth, normals, poses, intrinsics,
                 {**raw, "splats": splats}, mask, gs_mask)
 
@@ -2001,7 +2023,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
         cap_far_bias,
     ):
         if camera_poses is None or camera_intrinsics is None:
-            print("[WorldMirror V2] splat upsample skipped: camera_poses/camera_intrinsics required.")
+            _reconstruction_log("warning", "splat upsample skipped: camera_poses/camera_intrinsics required.")
             return output
 
         raw = output[5]
@@ -2014,7 +2036,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
             depth = raw.get("depth")
             actual_depth_source = "depth"
         if not isinstance(depth, torch.Tensor):
-            print(f"[WorldMirror V2] splat upsample skipped: missing depth source '{requested_depth_source}'.")
+            _reconstruction_log("warning", f"splat upsample skipped: missing depth source '{requested_depth_source}'.")
             return output
 
         if depth.dim() == 5:
@@ -2024,7 +2046,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
         elif depth.dim() == 4:
             depth_low = depth[0]
         else:
-            print(f"[WorldMirror V2] splat upsample skipped: unsupported depth shape {tuple(depth.shape)}.")
+            _reconstruction_log("warning", f"splat upsample skipped: unsupported depth shape {tuple(depth.shape)}.")
             return output
 
         highres_imgs, highres_intrs = self._prepare_highres_views(original_images, camera_intrinsics, upsample_size)
@@ -2042,7 +2064,7 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
         poses = _rescale_input_pose_translation_to_prediction(camera_poses, predicted_poses)
         intrs = highres_intrs.detach().cpu().float()
         if poses is None:
-            print("[WorldMirror V2] splat upsample skipped: invalid input camera_poses.")
+            _reconstruction_log("warning", "splat upsample skipped: invalid input camera_poses.")
             return output
         pts, _, _ = depth_to_world_coords_points(depth_hi, poses, intrs)
         pose_t = poses[:, :3, 3]
@@ -2098,22 +2120,22 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
             scales_depth, multiplier = depth_adaptive_scales()
             scales_footprint = footprint_adaptive_scales(multiplier=1.0)
             scales = torch.maximum(scales_depth, scales_footprint)
-            print(
-                "[WorldMirror V2] Upsample hybrid-adaptive scale: "
+            _reconstruction_log("debug",
+                "Upsample hybrid-adaptive scale: "
                 f"base={float(splat_scale):.5f}, max_multiplier={float(multiplier.max().item()):.2f}, "
                 f"max_scale={float(scales.max().item()):.5f}, mean_scale={float(scales.mean().item()):.5f}"
             )
         elif scale_mode == "footprint_adaptive":
             scales = footprint_adaptive_scales()
-            print(
-                "[WorldMirror V2] Upsample footprint-adaptive scale: "
+            _reconstruction_log("debug",
+                "Upsample footprint-adaptive scale: "
                 f"base={float(splat_scale):.5f}, multiplier={max(1.0, float(depth_scale_strength)):.2f}, "
                 f"max_scale={float(scales.max().item()):.5f}, mean_scale={float(scales.mean().item()):.5f}"
             )
         elif scale_mode == "depth_adaptive":
             scales, multiplier = depth_adaptive_scales()
-            print(
-                "[WorldMirror V2] Upsample depth-adaptive scale: "
+            _reconstruction_log("debug",
+                "Upsample depth-adaptive scale: "
                 f"base={float(splat_scale):.5f}, max_multiplier={float(multiplier.max().item()):.2f}"
             )
         else:
@@ -2130,8 +2152,8 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
                 torch.ones_like(pose_t[:, 0]),
             )
             weights = frame_weights[:, None].expand(S, H * W).reshape(S * H * W)[keep_flat].unsqueeze(0).float()
-            print(
-                "[WorldMirror V2] High-res anchor splat priority enabled: "
+            _reconstruction_log("debug",
+                "High-res anchor splat priority enabled: "
                 f"anchors={int(anchor_frames.sum().item())}/{S}, weight={anchor_weight:g}"
             )
 
@@ -2171,8 +2193,8 @@ class VNCCS_WorldMirrorV2Reconstruction(_WorldMirrorV2Inference):
             "camera_intrs": intrs.unsqueeze(0),
         })
 
-        print(
-            f"[WorldMirror V2] Upsampled splats: {S} views @ {H}x{W}, "
+        _reconstruction_log("info",
+            f"Upsampled splats: {S} views @ {H}x{W}, "
             f"{n_before} raw gaussians from {actual_depth_source}"
         )
         return (

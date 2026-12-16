@@ -160,6 +160,12 @@ function harness(raw = JSON.stringify(state({ background_id: "", selected_image_
             if (path === `${BASE}/backgrounds`) return response({ backgrounds: [...documents.values()] });
             const match = new RegExp(`^${BASE}/backgrounds/([a-f0-9]{32})$`).exec(path);
             if (match && !options.method) return response(documents.get(match[1]));
+            if (match && options.method === "PATCH") {
+                const current = documents.get(match[1]);
+                const saved = { ...current, ...JSON.parse(options.body), revision: current.revision + 1 };
+                documents.set(match[1], saved);
+                return response(saved);
+            }
             throw new Error(`Unexpected request: ${options.method || "GET"} ${path}`);
         },
         async queuePrompt(number, prompt, options) { queued.push({ number, prompt, options }); return { prompt_id: "import-prompt" }; },
@@ -198,6 +204,7 @@ function harness(raw = JSON.stringify(state({ background_id: "", selected_image_
     vm.runInContext(traitSource, context);
     vm.runInContext(resolutionSource, context);
     vm.runInContext(common.slice(common.indexOf('export function setHelpText'), common.indexOf('export function attachHelpTooltips')).replace('export ', ''), context);
+    vm.runInContext(common.slice(common.indexOf("export function installQueuePreparation"), common.indexOf("export function installResolvedSeedTransport")).replace("export ", ""), context);
     vm.runInContext(messageSource + cleanupSource + guardSource + connectionSource, context);
     vm.runInContext(widgetSource.replace(/^import .*\n/gm, "").replaceAll("export ", "").replace("class BackgroundCreatorWidget", "globalThis.BackgroundCreatorWidget = class BackgroundCreatorWidget").replaceAll("import.meta.url", '"https://localhost/widget.mjs"'), context);
     vm.runInContext(entrySource.replace(/^import .*\n/gm, ""), context);
@@ -418,7 +425,7 @@ test("failed or malformed restore preserves original bytes and blocks workflow e
     assert.throws(() => h.data.beforeQueued(), /restoring/i);
 });
 
-test("a missing saved background restores the first available background or an empty selection", async () => {
+test("a missing saved background retains its identity and draft until another is selected", async () => {
     const missing = "f".repeat(32);
     const raw = JSON.stringify(state({ background_id: missing, background_name: "Missing room", revision: 17 }));
     for (const available of [true, false]) {
@@ -427,12 +434,11 @@ test("a missing saved background restores the first available background or an e
         h.api.handle = path => path.endsWith(`/backgrounds/${missing}`) ? response({ error: "Background does not exist" }, 404) : undefined;
         await h.ready();
         const restored = JSON.parse(h.data.value);
-        assert.equal(restored.background_id, available ? A : "");
-        assert.equal(restored.background_name, available ? h.documents.get(A).name : "");
-        assert.equal(restored.selected_image_id, available ? IMAGE : "");
-        assert.equal(restored.revision, available ? h.documents.get(A).revision : undefined);
-        assert.equal(h.widget.restoreFailed, false);
-        assert.doesNotThrow(() => h.data.beforeQueued());
+        assert.equal(restored.background_id, missing);
+        assert.equal(restored.background_name, "Missing room");
+        assert.equal(restored.revision, 17);
+        assert.match(h.widget.status.textContent, /draft is preserved/);
+        assert.throws(() => h.data.beforeQueued(), /available background/);
         assert.equal(h.calls.some(call => call.options.method === "PATCH"), false);
     }
 });
@@ -573,6 +579,11 @@ test("removal preserves unsaved edits and disposes listeners and pending work", 
     const h = harness(JSON.stringify(state())); await h.ready();
     const description = h.control('[data-setting="scene_description"]'); description.value = "Retained on removal"; description.fire("input");
     h.node.onRemoved();
+    await h.widget.saveSerial;
+    const saves = h.calls.filter(call => call.options.method === "PATCH");
+    assert.equal(saves.length, 1);
+    assert.equal(JSON.parse(saves[0].options.body).editor.scene_description, "Retained on removal");
+    assert.equal(saves[0].options.signal?.aborted, undefined);
     assert.equal(h.node.removed, true); assert.equal(h.widget.disposed, true);
     assert.equal(h.widget.observer.disconnected, true);
     assert.equal(h.events.size, 0); assert.equal(h.widget.events.signal.aborted, true);
@@ -996,7 +1007,7 @@ test("old workflows lose only the removed IMAGE socket and retain authored scene
     assert.equal(h.queued.length, 0);
     assert.doesNotMatch(source, /prepareConnected|connectedImagePrompt|importToken|api\.queuePrompt/);
     assert.ok(source.includes('installResolvedSeedTransport(app, ["VNCCS_BackgroundCreator"], "background_data")'));
-    assert.ok(source.includes('node.type !== "VNCCS_BackgroundCreator"'));
+    assert.ok(source.includes('installQueuePreparation(app)'));
 });
 
 test("the middle scene fields retain their order and compose the structured prompt without a bottom panel", async () => {
@@ -1299,7 +1310,11 @@ test('empty and interrupted generations restore the existing preview and keep us
     let cancelled = false;
     h.api.handle = (path, options) => { if (path === `${BASE}/jobs/${B}/cancel`) { assert.equal(options.method, 'POST'); cancelled = true; return response({}); } };
     h.emitEvent('execution_interrupted', {}); await settle();
-    assert.equal(cancelled, true, 'Standard ComfyUI interruption still cancels the owned preview job');
+    assert.equal(cancelled, false);
+    h.emitEvent('execution_interrupted', { node_id: "different" }); await settle();
+    assert.equal(cancelled, false);
+    h.emitEvent('execution_interrupted', { job_id: B }); await settle();
+    assert.equal(cancelled, true, 'An interruption for the owned preview job cancels it');
     assert.equal(h.data.value, exteriorRaw);
 });
 
@@ -1831,7 +1846,7 @@ test('a job remains cancellable while status polling retries', async () => {
         }
     };
     const pending = h.widget.runJob('background'); await settle();
-    h.emitEvent('execution_interrupted', {}); await settle();
+    h.emitEvent('execution_interrupted', { job_id: jobId }); await settle();
     assert.equal(cancelled, true); h.fireTimers(500);
     await assert.rejects(pending, /Generation stopped/);
     assert.equal(h.widget.jobId, ''); assert.equal(h.widget.busy, false);
@@ -2003,12 +2018,12 @@ test('seed dice retains random mode and queue generates one displayed seed per r
     vm.runInContext('globalThis.seedExtension = {' + setup + '};', h.context); h.context.seedExtension.setup();
     await h.control('[data-random]').click();
     assert.equal(h.control('[data-random]').getAttribute('aria-pressed'), 'true');
-    app.queuePrompt(); app.queuePrompt();
+    await app.queuePrompt(); await app.queuePrompt();
     assert.deepEqual(submissions, [22, 23]);
     assert.equal(JSON.parse(h.data.value).editor.generation.seed_mode, 'randomize');
-    await h.control('[data-random]').click(); app.queuePrompt();
+    await h.control('[data-random]').click(); await app.queuePrompt();
     assert.equal(submissions[2], 23); assert.equal(h.widget.state.editor.generation.seed_mode, 'fixed');
-    h.node.mode = 2; app.queuePrompt(); assert.equal(submissions[3], 23);
+    h.node.mode = 2; await app.queuePrompt(); assert.equal(submissions[3], 23);
     h.node.onRemoved();
 });
 

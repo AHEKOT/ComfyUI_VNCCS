@@ -1,5 +1,7 @@
 import { api } from "../../scripts/api.js";
 
+const pendingCatalogs = new Map();
+
 // Keep extension requests on ComfyUI's transport, including launcher sessions.
 export const vnccsApi = new Proxy(api, {
     get(target, property) {
@@ -11,13 +13,22 @@ export const vnccsApi = new Proxy(api, {
                 headers.set("Content-Type", "application/json");
             }
             // Plain records also work with older Comfy clients that spread headers.
-            return target.fetchApi(route, {
+            const share = method === "GET" && Object.keys(options).every(key => key === "cache")
+                && (route === "/vnccs/context_lists" || route.startsWith("/vnccs/manager/status?repo_id="));
+            const key = share && serverScope() + route;
+            const request = () => target.fetchApi(route, {
                 cache: "no-store",
                 // Model loading and queued inference have no fixed response deadline.
                 ...(method === "POST" && route.startsWith("/vnccs/") ? { timeoutMs: null } : {}),
                 ...options,
                 headers: Object.fromEntries(headers.entries()),
             });
+            if (!key) return request();
+            if (!pendingCatalogs.has(key)) {
+                pendingCatalogs.set(key, Promise.resolve(request()).finally(() => pendingCatalogs.delete(key)));
+            }
+            // Even the first subscriber can start consuming the body before the others resume.
+            return pendingCatalogs.get(key).then(response => response.clone?.() ?? response);
         };
         const value = target[property];
         return typeof value === "function" ? (...args) => value.apply(target, args) : value;

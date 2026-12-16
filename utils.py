@@ -14,8 +14,8 @@ import hashlib
 import shutil
 import threading
 import uuid
-from contextlib import contextmanager
-from functools import wraps
+from contextlib import ExitStack, contextmanager
+from functools import lru_cache, wraps
 from urllib.parse import urlparse
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -219,8 +219,22 @@ def safe_join_under(base: str, *parts: str) -> str:
 
 def file_fingerprint(path: str) -> str:
     """Hash disk inputs so unchanged widget values cannot reuse stale files."""
+    path = os.path.abspath(path)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return _hash_file(path)
+    return _cached_fingerprint(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+
+
+@lru_cache(maxsize=1024)
+def _cached_fingerprint(path, identity):
+    return _hash_file(path)
+
+
+def _hash_file(path):
     digest = hashlib.sha256()
-    digest.update(os.path.abspath(path).encode("utf-8"))
+    digest.update(path.encode("utf-8"))
     try:
         with open(path, "rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -249,7 +263,17 @@ def _link_or_copy(source, target):
 
 
 @contextmanager
-def staged_image_batch(target_dir, *, version_existing=True, lock_root=None, commit=None, before_publish=None):
+def image_publication(lock_root):
+    """Keep related replacements reversible until the last write succeeds."""
+    with ExitStack() as publication:
+        if lock_root:
+            publication.enter_context(character_storage_lock(lock_root))
+        yield publication
+
+
+@contextmanager
+def staged_image_batch(target_dir, *, version_existing=True, lock_root=None, commit=None, before_publish=None,
+                       publication=None):
     """Publish a complete image directory and restore the old one on failure."""
     parent = os.path.dirname(os.path.abspath(target_dir))
     os.makedirs(parent, exist_ok=True)
@@ -269,6 +293,7 @@ def staged_image_batch(target_dir, *, version_existing=True, lock_root=None, com
                     number += 1
                 version_dir = os.path.join(stage, f"V{number}")
                 os.makedirs(version_dir)
+            subdirectories = []
             for name in existing:
                 source = os.path.join(target_dir, name)
                 destination = os.path.join(stage, name)
@@ -279,7 +304,11 @@ def staged_image_batch(target_dir, *, version_existing=True, lock_root=None, com
                 if os.path.islink(source):
                     os.symlink(os.readlink(source), destination)
                 elif os.path.isdir(source):
-                    shutil.copytree(source, destination, copy_function=_link_or_copy, symlinks=True)
+                    if before_publish is None:
+                        subdirectories.append(name)
+                    else:
+                        # A journaled publication must keep its backup self-contained.
+                        shutil.copytree(source, destination, copy_function=_link_or_copy, symlinks=True)
                 else:
                     _link_or_copy(source, destination)
             if os.path.exists(target_dir):
@@ -289,34 +318,47 @@ def staged_image_batch(target_dir, *, version_existing=True, lock_root=None, com
                 before_publish(stage, backup)
             if backup:
                 os.replace(target_dir, backup)
+            moved = []
             published = False
-            try:
+
+            def finish(error_type, error, traceback):
+                if error_type is not None:
+                    current = target_dir if published else stage
+                    for name in reversed(moved):
+                        os.replace(os.path.join(current, name), os.path.join(backup, name))
+                    if published:
+                        os.replace(target_dir, stage)
+                    if backup:
+                        os.replace(backup, target_dir)
+                    obsolete = stage
+                else:
+                    obsolete = backup
+                if obsolete:
+                    try:
+                        shutil.rmtree(obsolete)
+                    except OSError as cleanup_error:
+                        log_event("cleanup_warning", component="Storage", level="warning",
+                                  message="Sprites published; could not remove rollback directory" if error_type is None else "Could not remove failed sprite stage",
+                                  path=obsolete, error=str(cleanup_error))
+
+            with ExitStack() as pending:
+                pending.push(finish)
+                for name in subdirectories:
+                    os.replace(os.path.join(backup, name), os.path.join(stage, name))
+                    moved.append(name)
                 os.replace(stage, target_dir)
                 published = True
                 if commit is not None:
                     commit()
-            except BaseException:
-                if published:
-                    shutil.rmtree(target_dir)
-                if backup:
-                    os.replace(backup, target_dir)
-                    backup = None
-                raise
-            if backup:
-                try:
-                    shutil.rmtree(backup)
-                    backup = None
-                except OSError as error:
-                    log_event("cleanup_warning", component="Storage", level="warning",
-                              message="Sprites published; could not remove rollback directory",
-                              path=backup, error=str(error))
+                if publication is not None:
+                    publication.push(pending.pop_all())
         finally:
-            if os.path.exists(stage):
+            if os.path.exists(stage) and not (backup and os.path.exists(backup)):
                 shutil.rmtree(stage)
             # A failed rollback leaves its backup in place for recovery.
 
 
-def archive_current_image_batch(target_dir, *, lock_root=None):
+def archive_current_image_batch(target_dir, *, lock_root=None, publication=None):
     """Move current images into the next V* archive without publishing replacements."""
     image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
     with character_storage_lock(lock_root or target_dir):
@@ -329,7 +371,7 @@ def archive_current_image_batch(target_dir, *, lock_root=None):
         ]
         if not current_images:
             return False
-        with staged_image_batch(target_dir, lock_root=lock_root):
+        with staged_image_batch(target_dir, lock_root=lock_root, publication=publication):
             pass
     return True
 
@@ -483,25 +525,35 @@ def ensure_costume_structure(name: str, costume: str, emotions: List[str] = None
     Note: Emotion folders are NOT created here. They are created on-demand
     when images are actually saved.
     """
-    char_path = character_dir(name)
-    costume = ensure_safe_name(costume, "costume")
-    group_paths = [safe_join_under(char_path, main_dir) for main_dir in MAIN_DIRS]
-    costume_paths = [safe_join_under(char_path, main_dir, costume) for main_dir in MAIN_DIRS]
-    
-    for main_dir_path, costume_path in zip(group_paths, costume_paths):
-        if not os.path.exists(main_dir_path):
-            os.makedirs(main_dir_path)
-        
-        if not os.path.exists(costume_path):
-            os.makedirs(costume_path)
+    with pending_costume_folders(name, ensure_safe_name(costume, "costume")):
+        pass
 
 
-def list_characters() -> List[str]:
+def remove_library_directory(directory):
+    """Detach a complete library entry before attempting recursive cleanup under its owner's lock."""
+    if os.path.islink(directory) or not os.path.isdir(directory):
+        raise ValueError("Expected a saved directory without symbolic links")
+    pending = os.path.join(os.path.dirname(directory), ".vnccs-delete-" + uuid.uuid4().hex)
+    os.replace(directory, pending)
+    try:
+        shutil.rmtree(pending)
+    except OSError as error:
+        warning = f"Deleted successfully. Temporary files remain at {pending}: {error}"
+        log_event("cleanup_warning", component="Storage", level="warning", message=warning)
+        return warning
+
+
+def list_characters(*, strict=False) -> List[str]:
     """Get list of existing characters from the current VNCCS character root."""
     base_path = base_output_dir()
     try:
-        return sorted([d for d in os.listdir(base_path) if os.path.isdir(os.path.join(base_path, d))])
-    except Exception as exc:
+        return sorted(d for d in os.listdir(base_path) if not d.startswith(".vnccs-delete-")
+                      and os.path.isdir(os.path.join(base_path, d)))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if strict:
+            raise
         log_event('warning', component='Storage', level='warning', message=f"list_characters: failed to list new character path '{base_path}': {exc}", error=str(exc))
         return []
 
@@ -842,6 +894,28 @@ def load_costume_snapshot(character_name, costume_name):
         return info, json_revision(info, config.get("costume_ids", {}).get(costume_name, ""))
 
 
+@contextmanager
+def pending_costume_folders(character, costume):
+    """Remove only the empty directories created by a failed save."""
+    root = character_dir(character)
+    folders = [safe_join_under(root, group, costume) for group in MAIN_DIRS]
+    created = []
+    try:
+        for folder in folders:
+            for directory in (root, os.path.dirname(folder), folder):
+                if not os.path.isdir(directory):
+                    os.makedirs(directory, exist_ok=True)
+                    created.append(directory)
+        yield
+    except BaseException:
+        for directory in reversed(created):
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass  # Never remove contents supplied by another operation.
+        raise
+
+
 def save_costume_info(character_name: str, costume_name: str, costume_data: Dict[str, Any]) -> bool:
     """Save character costume info."""
     costume_data = validate_costume_info(costume_data)
@@ -854,8 +928,37 @@ def save_costume_info(character_name: str, costume_name: str, costume_data: Dict
         identities = config.setdefault("costume_ids", {})
         if costume_name not in config["costumes"] or costume_name not in identities:
             identities[costume_name] = uuid.uuid4().hex
-        config["costumes"][costume_name] = costume_data
+        config["costumes"][costume_name] = {**config["costumes"].get(costume_name, {}), **costume_data}
         return save_config(character_name, config) != ""
+
+
+def save_costume_entry(character, costume, info, *, create):
+    """Check ownership and publish metadata and directories under the same character lock."""
+    root = character_dir(character)
+    with character_storage_lock(root):
+        if not os.path.isdir(root):
+            raise FileNotFoundError("The selected character no longer exists. Reload the character list.")
+        saved = (load_config(character, strict=True) or {}).get("costumes", {})
+        if create:
+            key = costume.casefold()
+            names = {"original", "naked", *(name.casefold() for name in saved)}
+            for group in MAIN_DIRS:
+                folder = safe_join_under(root, group)
+                if os.path.isdir(folder):
+                    names.update(name.casefold() for name in os.listdir(folder))
+            if key in names:
+                raise FileExistsError(f"Costume '{costume}' already exists. Choose a new name or edit the existing costume.")
+        elif costume not in saved and not os.path.isdir(safe_join_under(root, "Sprites", costume)):
+            raise FileNotFoundError("This costume no longer exists. Select or create a costume before saving. Your local draft is retained.")
+        with pending_costume_folders(character, costume):
+            if not save_costume_info(character, costume, info):
+                raise OSError(f"Could not save costume '{costume}'. Check storage permissions and free space.")
+        return load_costume_snapshot(character, costume)[1]
+
+
+def costume_cache_name(name):
+    # Legacy names with spaces and literal underscores used the same underscored path.
+    return name.replace(" ", "_") + ("." + hashlib.sha256(name.encode()).hexdigest()[:16] if " " in name else "")
 
 
 def delete_costume(character_name: str, costume_name: str) -> Optional[str]:
@@ -876,6 +979,10 @@ def delete_costume(character_name: str, costume_name: str) -> Optional[str]:
             for name in list_costumes(character_name)
         )
         paths = [safe_join_under(root, group, costume_name) for group in MAIN_DIRS]
+        current_cache = costume_cache_name(costume_name)
+        if current_cache != cache_name:
+            paths.extend([safe_join_under(root, "cache", f"preview_{current_cache}.png"),
+                          safe_join_under(root, "cache", f"preview_info_{current_cache}.json")])
         if not shared_cache:
             paths.extend([
                 safe_join_under(root, "cache", f"preview_{cache_name}.png"),
@@ -946,6 +1053,20 @@ def list_costumes(character_name: str) -> List[str]:
 create_costume_folders = ensure_costume_structure
 
 
+def indexed_pose_paths(paths, *, numbered_only=False):
+    """Keep generated pose IDs stable across gaps. Old unnumbered sprites retain their list positions."""
+    result = {}
+    for position, path in enumerate(paths, 1):
+        match = re.fullmatch(r"sprite_pose_(\d+)\.(png|webp|jpe?g|bmp)", os.path.basename(path), re.IGNORECASE)
+        if not match and numbered_only:
+            continue
+        index = int(match[1]) if match else position
+        if index <= 0 or index in result:
+            raise ValueError(f"Ambiguous or invalid sprite number {index} in {os.path.dirname(path)}")
+        result[index] = path
+    return dict(sorted(result.items()))
+
+
 def list_pose_preview_files(character_name, costume=None):
     try:
         base_char_path = character_dir(character_name)
@@ -954,11 +1075,14 @@ def list_pose_preview_files(character_name, costume=None):
             costume = ensure_safe_name(costume, "costume")
             sprite_roots.extend([
                 os.path.join(base_char_path, "Sprites", costume, "Neutral"),
+                os.path.join(base_char_path, "Sprites", costume, "neutral"),
                 os.path.join(base_char_path, "Sprites", costume),
             ])
         sprite_roots.extend([
             os.path.join(base_char_path, "Sprites", "Naked", "Neutral"),
+            os.path.join(base_char_path, "Sprites", "Naked", "neutral"),
             os.path.join(base_char_path, "Sprites", "Original", "Neutral"),
+            os.path.join(base_char_path, "Sprites", "Original", "neutral"),
             os.path.join(base_char_path, "Sprites", "Naked"),
             os.path.join(base_char_path, "Sprites", "Original"),
         ])

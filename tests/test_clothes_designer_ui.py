@@ -47,7 +47,7 @@ def test_qi2_prompt_enhancement_defaults_on_and_is_saved_in_widget_state():
     assert "qi2_prompt_enhancement: true" in SOURCE
     assert "state.gen_settings.qi2_prompt_enhancement = event.target.checked" in SOURCE
     assert 'input.setAttribute("aria-label", "Prompt Enhancement")' in SOURCE
-    assert 'getConnectedModelKind().trim().toLowerCase() === "qi2"' in SOURCE
+    assert '["qi2", "ideogram4.6"].includes(getConnectedModelKind().trim().toLowerCase())' in SOURCE
     assert 'state.activeTab === "generate"' in SOURCE
 
 

@@ -23,7 +23,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from PIL import Image
@@ -32,7 +31,7 @@ from ..operation_logger import log_event, log_stage, logged_operation
 from ..utils import get_full_path_agnostic, _safe_get_model_folder_paths, validate_privileged_request, is_sprite_archive_dir
 from . import background_creator as background
 from . import background_storage
-from .runtime_cleanup import cleanup_runtime, inference_stage
+from .runtime_cleanup import cleanup_runtime, inference_stage, invoke_node
 
 
 # Saved background records and immutable CG assets.
@@ -119,16 +118,7 @@ def _object(value, label):
 
 def _atomic(path, payload):
     _contained(root(), path.relative_to(root()).as_posix())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with temporary.open("xb") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    background_storage.atomic(path, payload)
 
 
 def _copy_asset(source, target, maximum):
@@ -247,14 +237,20 @@ def _variant_source(document, image_id, value):
     return variant
 
 
-# Copied from the current VNCCS Background Creator metadata validators.
+def _active_cg_count(cgs):
+    return sum(1 for cg in cgs if isinstance(cg, dict) and not cg.get("archived"))
+
+
+def _check_cg_capacity(document):
+    if _active_cg_count(document.get("cgs", [])) >= MAX_CGS:
+        raise ValueError("Background CG limit reached. Archive an existing CG before generating another.")
 
 
 def _validate(document, directory_name):
     background._validate(document, directory_name)
     image_ids = {image["image_id"] for image in document["images"]}
     cgs = document.get("cgs", [])
-    if not isinstance(cgs, list) or len(cgs) > MAX_CGS:
+    if not isinstance(cgs, list) or _active_cg_count(cgs) > MAX_CGS:
         raise ValueError("Invalid CG Creator asset list")
     cg_ids = set()
     models = document.get("models", [])
@@ -298,41 +294,10 @@ def _validate(document, directory_name):
     return document
 
 
-def _read_document(directory):
-    document, payload = background._read_document(directory)
-    _validate(document, directory.name)
-    return document, payload
-
-
-def _directories():
-    base = root()
-    if not base.exists():
-        return []
-    result = []
-    for directory in base.iterdir():
-        if directory.is_symlink():
-            raise BackgroundStorageError("Background library contains a symbolic link")
-        if directory.is_dir():
-            _name(directory.name)
-            if (directory / f"{directory.name}_config.json").exists() or (directory / f"{directory.name}_config.json.backup").exists():
-                result.append(directory)
-    return result
-
-
 def _locate(background_id):
-    _id(background_id)
-    unreadable = []
-    for directory in _directories():
-        try:
-            document, payload = _read_document(directory)
-        except BackgroundStorageError as error:
-            unreadable.append(error)
-            continue
-        if document["background_id"] == background_id:
-            return directory, document, payload
-    if unreadable:
-        raise unreadable[0]
-    raise FileNotFoundError("Background does not exist")
+    directory, document, payload = background._locate(background_id)
+    _validate(document, directory.name)
+    return directory, document, payload
 
 
 def _editable(background_id, expected_revision):
@@ -346,22 +311,13 @@ def _editable(background_id, expected_revision):
     return directory, document, payload
 
 
-def _commit(directory, document, previous):
+def _commit(directory, document):
     _validate(document, directory.name)
-    return background._commit(directory, document, previous)
+    return background._commit(directory, document)
 
 
 def list_backgrounds(errors=None):
-    with background._LOCK:
-        documents = []
-        for directory in _directories():
-            try:
-                documents.append(_read_document(directory)[0])
-            except BackgroundStorageError as error:
-                if errors is None:
-                    raise
-                errors.append({"name": directory.name, "error": str(error)})
-        return sorted((item for item in documents if not item["archived"]), key=lambda item: item["name"].casefold())
+    return background.list_backgrounds(errors, validate=_validate)
 
 
 def load_background(background_id):
@@ -634,7 +590,7 @@ def commit_model(background_id, image_id, scene_directory, scene, settings, expe
                 new.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(old, new)
             _replace_model_records(document, metadata)
-            return _commit(directory, document, _json_bytes(document) if old_models else previous)
+            return _commit(directory, document)
 
 
 def model_scene(background_id, model_id):
@@ -796,8 +752,7 @@ def commit_cg(background_id, name, raw, finished, camera, model_id, expected_rev
     with background._LOCK:
         directory, document, previous = _editable(background_id, expected_revision)
         model = model_scene(background_id, model_id)
-        if len(document.get("cgs", [])) >= MAX_CGS:
-            raise ValueError("Background CG limit reached")
+        _check_cg_capacity(document)
         cg_id = uuid.uuid4().hex
         reserved = [cg[key] for cg in document.get("cgs", []) for key in ("file", "raw_file") if key in cg]
         target = _next_asset_path(directory, "CG", name, extension=".png", reserved=reserved)
@@ -815,7 +770,7 @@ def commit_cg(background_id, name, raw, finished, camera, model_id, expected_rev
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(stage, target)
             document.setdefault("cgs", []).append(metadata)
-            return _commit(directory, document, previous)
+            return _commit(directory, document)
 
 
 def _archive_cg(background_id, cg_id, expected_revision):
@@ -827,7 +782,7 @@ def _archive_cg(background_id, cg_id, expected_revision):
             raise FileNotFoundError("Background CG does not exist")
         # Match Background Creator deletion: retain immutable assets used by saved workflows.
         cg["archived"] = True
-        return _commit(directory, document, previous)
+        return _commit(directory, document)
 
 
 def cg_image_path(background_id, cg_id, kind="image"):
@@ -1021,52 +976,11 @@ def _is_turbo_model(name):
 
 @inference_stage()
 def _call_comfy_node(class_name: str, **kwargs):
-    # Copied from VNCCS CharacterGenerator; resolve classes in this ComfyUI registry.
     import nodes as comfy_nodes
-    vnccs_node_id = kwargs.pop("_vnccs_node_id", None)
-    mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}) if comfy_nodes else {}
-    cls = mappings.get(class_name)
-    if cls is None:
-        raise RuntimeError(f"Required node '{class_name}' is not available")
-    # Native V3 nodes such as GetImageSize require a request-local hidden holder.
-    if hasattr(cls, "PREPARE_CLASS_CLONE"):
-        cls = cls.PREPARE_CLASS_CLONE(None)
-    instance = cls()
-    method_name = getattr(cls, "FUNCTION", None)
-    method = getattr(instance, method_name, None) if method_name else None
-    if method is None:
-        for candidate in ("execute", "process", "process_image", "load_model", "loadmodel", "load", "sample", "decode"):
-            method = getattr(instance, candidate, None)
-            if method is not None:
-                break
-    if method is None:
-        raise RuntimeError(f"Node '{class_name}' has no callable FUNCTION")
-    signature = inspect.signature(method)
-    try:
-        signature.bind(**kwargs)
-    except TypeError as error:
-        raise RuntimeError(f"Required node '{class_name}' has an incompatible interface: {error}") from error
-    try:
-        result = method(**kwargs)
-    except AttributeError as exc:
-        if vnccs_node_id is None or "'NoneType' object has no attribute 'node_id'" not in str(exc):
-            raise
-        module = inspect.getmodule(cls) or inspect.getmodule(method)
-        context_getter = getattr(module, "get_executing_context", None) if module is not None else None
-        if context_getter is None:
-            raise
-        context = SimpleNamespace(node_id=str(vnccs_node_id))
-        setattr(module, "get_executing_context", lambda: context)
-        try:
-            result = method(**kwargs)
-        finally:
-            setattr(module, "get_executing_context", context_getter)
-    if hasattr(result, "result") and type(result).__name__ == "NodeOutput":
-        block_execution = getattr(result, "block_execution", None)
-        if block_execution:
-            raise RuntimeError(str(block_execution))
-        result = result.result
-    return result if isinstance(result, tuple) else (result,)
+
+    node_id = kwargs.pop("_vnccs_node_id", None)
+    cls = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}).get(class_name)
+    return invoke_node(cls, class_name, kwargs, strict=True, node_id=node_id)
 
 
 def _installed(category: str) -> list[str]:
@@ -1154,7 +1068,8 @@ def _load_assets(model_name=ASSETS["diffusion_models"]):
     global _ASSET_CACHE
     key = tuple(_asset_name(category, model_name if category == "diffusion_models" else name) for category, name in ASSETS.items())
     signature = (key, tuple(_model_file_signature(folder_paths.get_full_path(category, name) or "") for category, name in zip(ASSETS, key)))
-    if _ASSET_CACHE is None or _ASSET_CACHE[0] != signature:
+    cached = _ASSET_CACHE is not None and _ASSET_CACHE[0] == signature
+    if not cached:
         model = _call_comfy_node("UNETLoader", unet_name=key[0], weight_dtype="default")[0]
         clip = _load_clip()
         vae = _call_comfy_node("VAELoader", vae_name=key[2])[0]
@@ -1163,6 +1078,9 @@ def _load_assets(model_name=ASSETS["diffusion_models"]):
         _, model, vae = _ASSET_CACHE
         # Qwen3-VL generation mutates shared CLIP internals; clone() cannot isolate them.
         clip = _load_clip()
+    for role, name in zip(("Diffusion model", "Text encoder", "VAE"), key):
+        log_event("model_loaded", component="CGCreator", role=role, model=name,
+                  cache="hit" if cached and role != "Text encoder" else None)
     return model.clone(), clip, vae
 
 
@@ -1197,9 +1115,9 @@ def apply_generation_lora(model, clip, name, strength, clip_strength=None):
         raise FileNotFoundError(f"Selected LoRA is not installed: {name}. Install it or disable it before generating.")
     import comfy.sd
     state, _metadata = _load_lora_file(path)
-    result = comfy.sd.load_lora_for_models(model, clip, state, strength,
-                                         strength if clip_strength is None else float(clip_strength))
-    log_event("lora_applied", component="CGCreator", path=path,
+    clip_strength = strength if clip_strength is None else float(clip_strength)
+    result = comfy.sd.load_lora_for_models(model, clip, state, strength, clip_strength)
+    log_event("lora_applied", component="CGCreator", model=name, strength=strength, clip_strength=clip_strength, path=path,
               strength_model=strength, model_patch_keys=len(result[0].patches))
     return result
 
@@ -1317,9 +1235,12 @@ def _set_progress(draw_id, stage, value, message):
         _PROGRESS[draw_id] = {"stage": stage, "progress": value, "message": message, "started": started}
         while len(_PROGRESS) > 64:
             _PROGRESS.pop(next(iter(_PROGRESS)))
+    # Keep per-step percentages in the widget. Only announce sampling once.
+    if stage == "sampling" and previous.get("stage") == stage:
+        return
     if message != previous.get("message"):
         log_stage(stage, "done" if value == 1 else "running", component="CGCreator",
-                  current=value, total=1, job_id=draw_id, message=message)
+                  job_id=draw_id, message=message)
 
 
 def progress(draw_id: str) -> dict[str, Any]:
@@ -1440,9 +1361,17 @@ def _save_dataset(references, image, prompt):
                 stream.flush()
                 os.fsync(stream.fileno())
     except BaseException:
-        for target in written:
-            target.unlink(missing_ok=True)
+        _remove_dataset_files(written)
         raise
+    return written
+
+
+def _remove_dataset_files(paths):
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            log_event("dataset_cleanup_failed", component="CGCreator", level="warning", path=str(path), error=str(error))
 
 
 def _qi2_capture_size(width, height):
@@ -1457,7 +1386,7 @@ def _qi2_capture_size(width, height):
 
 @logged_operation("CGCreator", "refine")
 def generate_image(settings: dict[str, Any], draw_id: str, cancel_event, reference, background, character_references=(), *,
-                   save_dataset=True, progress_range=(0, 1), preserve_capture_grid=False):
+                   save_dataset=True, progress_range=(0, 1), preserve_capture_grid=False, dataset_files=None):
     from PIL import Image
     settings = normalize_settings(settings)
     if not isinstance(reference, Image.Image):
@@ -1514,7 +1443,9 @@ def generate_image(settings: dict[str, Any], draw_id: str, cancel_event, referen
             model, clip = apply_generation_lora(model, clip, item["name"], item["strength"])
             _check_cancel(cancel_event)
         if generation["turbo"]:
-            model = _call_comfy_node("LoraLoaderModelOnly", model=model, lora_name=_asset_name("loras", TURBO_LORA), strength_model=1.0)[0]
+            turbo_lora = _asset_name("loras", TURBO_LORA)
+            model = _call_comfy_node("LoraLoaderModelOnly", model=model, lora_name=turbo_lora, strength_model=1.0)[0]
+            log_event("lora_applied", model=turbo_lora, strength=1.0, clip_strength=0.0)
         # The cache provider calls its default device selection "auto".
         cache_device = "auto" if generation["cache_device"] == "default" else generation["cache_device"]
         model = _call_comfy_node("QwenImage21Cache", model=model, device=cache_device, dtype=generation["cache_dtype"])[0]
@@ -1522,7 +1453,8 @@ def generate_image(settings: dict[str, Any], draw_id: str, cancel_event, referen
         for slot, source, image in references:
             log_event("reference_image", job_id=draw_id, slot=slot, source=source,
                       width=image.width, height=image.height, rgb_sha256=hashlib.sha256(image.tobytes()).hexdigest())
-        log_event("conditioning", job_id=draw_id, prompt=prompt, negative_prompt="",
+        log_event("conditioning", job_id=draw_id, context="CG frame", prompt=prompt, negative_prompt="",
+                  display_text=f"Positive prompt:\n{prompt}",
                   resolution=resolution, cache_device=cache_device, cache_dtype=generation["cache_dtype"], truncate=False)
         images = {slot: _pil_to_tensor(image) for slot, _source, image in references}
         reference_tensor = images["image_2"]
@@ -1546,27 +1478,35 @@ def generate_image(settings: dict[str, Any], draw_id: str, cancel_event, referen
         log_event("latent", job_id=draw_id, width=latent_width, height=latent_height,
                   source="image_2", resolution_mp=megapixels,
                   upscale_method="lanczos" if preserve_capture_grid else "nearest-exact",
-                  resolution_steps=32 if preserve_capture_grid else 1)
-        stage("sampling", 0.35, "Rendering the CG frame")
+                  resolution_steps=32 if preserve_capture_grid else 1,
+                  message=(f"Using a calibrated {latent_width} × {latent_height} capture." if preserve_capture_grid
+                           else f"Scaled the captured frame to {latent_width} × {latent_height} ({megapixels:g} MP target)."))
         sampler_settings = {
             "seed": generation["seed"], "steps": generation["steps"], "cfg": generation["cfg"],
             "sampler_name": generation["sampler"], "scheduler": generation["scheduler"], "denoise": 1.0,
         }
-        sampler_name = "SamplerCustomAdvanced" if generation["turbo"] else "KSampler"
-        log_event("sampling", job_id=draw_id, sampler=sampler_name,
-                  model=generation["diffusion_model_name"], settings=sampler_settings)
+        log_event("sampling", job_id=draw_id, context="CG generation started",
+                  sampler="euler" if generation["turbo"] else generation["sampler"],
+                  scheduler="Viggle Turbo" if generation["turbo"] else generation["scheduler"],
+                  steps=generation["steps"], cfg=generation["cfg"], seed=generation["seed"], denoise=1.0,
+                  prompt_enhancement=False, cache_device=cache_device, cache_dtype=generation["cache_dtype"],
+                  settings=sampler_settings)
+        stage("sampling", 0.35, "Rendering the CG frame")
         with _report_sampling_progress(draw_id, generation["steps"], start=progress_start + 0.35 * progress_span,
                                        span=0.5 * progress_span):
             samples = _sample_generation_latent(model, positive, negative, latent, sampler_settings,
                                                 turbo=generation["turbo"])
         stage("decoding", 0.9, "Decoding the CG image")
         image = _tensor_to_pil(_call_comfy_node("VAEDecode", vae=vae, samples=samples)[0])
+        log_event("decoded", width=image.width, height=image.height, message=f"Decoded CG frame at {image.width} × {image.height}.")
         if preserve_capture_grid and image.size != capture_size:
             raise RuntimeError(f"QI2 returned a {image.width}x{image.height} frame for the calibrated "
                                f"{latent_width}x{latent_height} capture")
         _check_cancel(cancel_event)
         if save_dataset:
-            _save_dataset(references, image, prompt)
+            written = _save_dataset(references, image, prompt)
+            if dataset_files is not None:
+                dataset_files.extend(written)
         stage("complete" if save_dataset else "refining", 1,
               "CG image ready" if save_dataset else "Refined camera reference ready")
         return image, {"settings": settings, "prompt": prompt, "width": image.width, "height": image.height,
@@ -1625,11 +1565,14 @@ class VNCCS_CGCreator:
             return str(exc)
         return True
 
+    @logged_operation("CGCreator", "workflow")
     def create_cg(self, cg_data=EMPTY_STATE):
         state = parse_state(cg_data)
         if not state.get("background_id") or not state.get("selected_cg_id"):
             raise ValueError("Generate and select a finished CG inside VNCCS CG Creator before running the workflow")
-        return (background._preview_tensor(cg_image_path(state["background_id"], state["selected_cg_id"])),)
+        frame = background._preview_tensor(cg_image_path(state["background_id"], state["selected_cg_id"]))
+        log_event("cg_output", message="Reused the selected CG frame. Generation skipped.")
+        return (frame,)
 
 
 NODE_CLASS_MAPPINGS = {"VNCCS_CGCreator": VNCCS_CGCreator}
@@ -2025,6 +1968,9 @@ def _infer_moge(images, fov_x=0.0):
 
     model_name = _asset_name("geometry_estimation", MOGE_MODEL, install_missing=_install_moge_model)
     model, = _call_comfy_node("LoadMoGeModel", model_name=model_name)
+    log_event("model_loaded", component="CGCreator", role="Depth model", model=model_name, loader="LoadMoGeModel")
+    log_event("generation_settings", component="CGCreator", context="MoGe depth estimation", views=len(images),
+              resolution_level=9, fov_x_degrees=fov_x or "auto", batch_size=min(4, len(images)), refine_steps=3)
     geometry, = _run_preview_job(
         _call_comfy_node, "MoGeInference", moge_model=model, image=images, resolution_level=9, fov_x_degrees=fov_x,
         batch_size=min(4, len(images)), force_projection=True, apply_mask=True, refine_steps=3,
@@ -2038,7 +1984,7 @@ def _select_capture_pose(job, directory, image, depth, calibration, poses, holes
     started = time.perf_counter()
     report = write_camera_preview(directory, image, depth, calibration, poses, holes,
                                   lambda: _check_cancel(job["cancel_event"]))
-    log_event("camera_candidate_preview", component="CGCreator", job_id=job["job_id"], status=report["status"],
+    log_event("camera_candidate_preview", component="CGCreator", level="debug", job_id=job["job_id"], status=report["status"],
               candidates=report["candidates_checked"], elapsed_ms=round(1000 * (time.perf_counter() - started)))
     if report["selected"] is not None:
         return report["selected"]["capture_world_to_camera"]
@@ -2131,7 +2077,7 @@ def _generate_moge_scene(job, images, scene, scene_directory, *, capture_holes, 
                     log_event("moge_view_skipped", component="CGCreator", job_id=job_id, view=name,
                               matches=len(matches), reason="depth_could_not_be_aligned_to_capture")
                     continue
-                log_event("moge_view_aligned", component="CGCreator", job_id=job_id, view=name, matches=len(matches),
+                log_event("moge_view_aligned", component="CGCreator", level="debug", job_id=job_id, view=name, matches=len(matches),
                           depth_scale=scale, depth_offset=offset)
                 retained.append(index)
                 capture_samples[len(retained) - 1] = (raw[0].numpy(), observed)
@@ -2350,6 +2296,8 @@ def start_job(background_id, payload, raw_image=None):
         document = load_background(background_id)
         if document.get("_recovery") or document.get("archived"):
             raise ValueError("This saved background is read-only")
+        if action == "cg":
+            _check_cg_capacity(document)
         if action == "expand":
             directory, _, _ = _locate(background_id)
             model = _model_directory(directory, values["model_id"], document)
@@ -2494,6 +2442,7 @@ def _execute(job, values):
     backend = provider()
     runtime, factory = backend["runtime"], backend["storage"]
     temporary_scene_id = None
+    dataset_files = []
     try:
         with _inference_slot(job):
             if job["action"] == "expand" and "expansion_frame" not in values:
@@ -2503,7 +2452,7 @@ def _execute(job, values):
                     background_image = source.convert("RGB")
                 characters = values.get("characters", [])
                 image, _ = generate_image(values["settings"], job["job_id"], job["cancel_event"], values["raw"], background_image,
-                    character_references=values["character_references"])
+                    character_references=values["character_references"], dataset_files=dataset_files)
                 runtime._check_cancel(job)
                 with _JOBS_LOCK:
                     runtime._check_cancel(job)
@@ -2515,6 +2464,9 @@ def _execute(job, values):
                     job["published"] = True
             else:
                 settings = values["model_settings"]
+                log_event("generation_settings", component="CGCreator", context="Scene reconstruction",
+                          provider=settings["provider"], camera_source=settings["camera_source"],
+                          resolution_mp=settings.get("resolution_mp"))
                 use_colmap = settings["provider"] == "moge" and settings["camera_source"] == "colmap"
                 if use_colmap:
                     from .cg_moge_multiview import register_views, require_colmap
@@ -2596,6 +2548,8 @@ def _execute(job, values):
     except GenerationCancelled as exc:
         raise runtime.JobCancelled(str(exc)) from exc
     finally:
+        if dataset_files and not job.get("published"):
+            _remove_dataset_files(dataset_files)
         if temporary_scene_id:
             job["scene_id"] = ""
             try:

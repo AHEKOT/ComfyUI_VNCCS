@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, storage } from "./vnccs_transport.js";
-import { showModal as showCommonModal, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, createRequestGuard, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, createSpritePreviewNavigator, createControlCenterClient, showModelDownloadDialog, installResolvedSeedTransport } from "./vnccs_common.js";
+import { showModal as showCommonModal, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, createRequestGuard, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createControlCenterClient, showModelDownloadDialog, installResolvedSeedTransport } from "./vnccs_common.js";
 
 // --- CSS STYLES: Sakura Archive Design System ---
 const STYLE = `
@@ -644,7 +644,7 @@ ${SAKURA_THEME_CSS}
 }
 .ems-tab-row {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
 }
 .ems-tab,
@@ -1120,18 +1120,7 @@ app.registerExtension({
 
     async setup() {
         installResolvedSeedTransport(app, ["EmotionGeneratorV2"], "generation_settings");
-        const queuePrompt = app.queuePrompt;
-        const origQueuePrompt = (...args) => queuePrompt.apply(app, args);
-        app.queuePrompt = async function(...args) {
-            const nodes = app.graph?._nodes?.filter(n => n.type === "EmotionGeneratorV2" && n.mode !== 2 && n.mode !== 4) || [];
-            for (const node of nodes) {
-                node._randomizeSeedIfNeeded?.();
-                if (node._validateBeforeQueue && !node._validateBeforeQueue()) {
-                    return; // block queue, modal already shown inside _validateBeforeQueue
-                }
-            }
-            return origQueuePrompt(...args);
-        };
+        installQueuePreparation(app);
     },
 
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
@@ -1231,6 +1220,14 @@ app.registerExtension({
                                 { name: "", strength: 1.0 }
                             ]
                         },
+                        "ideogram4.6": {
+                            diffusion_model_name: "ideogram_4.6_int8_convrot.safetensors",
+                            clip_name: QI2_CLIP_NAME, vae_name: "flux2-klein-rgba-vae.safetensors",
+                            clip_type: "ideogram4", sampler: "euler", scheduler: "ideogram4",
+                            steps: 12, cfg: 1, seed: initialSharedSeed, seed_mode: "fixed",
+                            turbo_enabled: false, dmd_lora_name: "",
+                            lora_stack: Array.from({ length: 5 }, () => ({ name: "", strength: 1.0 })),
+                        },
                         qi2: {
                             diffusion_model_name: QI2_MODEL_NAME,
                             clip_name: QI2_CLIP_NAME,
@@ -1318,6 +1315,8 @@ app.registerExtension({
                     selectedPreviewSprite: null,
                     selectedPoseIndices: null,
                     poseCount: 0,
+                    poseIds: null,
+                    costumePoses: null,
                     gen: parseGenerationSettings()
                 };
                 restorePoseSelectionFromGenerationSettings();
@@ -1389,10 +1388,19 @@ app.registerExtension({
                     });
                     return merged;
                 };
+                const ccBundleParts = (cat, entry) => {
+                    const kind = ccKind(entry);
+                    const parts = [[cat, entry]];
+                    if (cat === "models" && ["anima", "qi2", "ideogram4.6"].includes(kind)) {
+                        parts.push(["clip", ccAuxEntry("clip", kind)], ["vae", ccAuxEntry("vae", kind)]);
+                        if (kind === "ideogram4.6") {
+                            parts.push(["lora", ccFirstEntry("lora", kind, item => item.name === "VNCCS RGBA Ideogram 4.6")]);
+                        }
+                    }
+                    return parts;
+                };
                 const ccResolveStatus = (entry, cat) => {
-                    const files = cat === "models" && ["anima", "qi2"].includes(ccKind(entry))
-                        ? [[cat, entry], ["clip", ccAuxEntry("clip", ccKind(entry))], ["vae", ccAuxEntry("vae", ccKind(entry))]]
-                        : [[cat, entry]];
+                    const files = ccBundleParts(cat, entry);
                     return files.every(([category, file]) => ["installed", "outdated"].includes(file?.status)
                         && !["queued", "downloading", "error", "auth_required"].includes(ccState.downloadStatus[ccStatusKey(category, file)]?.status))
                         ? "installed" : "missing";
@@ -1404,7 +1412,8 @@ app.registerExtension({
                     const selected = String(profile[category === "clip" ? "clip_name" : "vae_name"] || "").replace(/\\/g, "/");
                     if (!selected) return ccFirstEntry(category, kind);
                     const local = localAssets[category === "clip" ? "text_encoders" : "vae_models"] || [];
-                    const entry = (ccState.config?.[category] || []).find(item => ccRelPath(item) === selected);
+                    const entry = ccFirstEntry(category, kind, item => ccRelPath(item) === selected)
+                        || (ccState.config?.[category] || []).find(item => ccRelPath(item) === selected);
                     return { ...entry, name: entry?.name || selected,
                         local_path: entry?.local_path || `models/${category === "clip" ? "text_encoders" : "vae"}/${selected}`,
                         status: localAssetRelSet(local).has(selected) ? "installed" : entry?.status || "missing" };
@@ -1420,7 +1429,8 @@ app.registerExtension({
                     const hasQi2 = models.some(entry => ccKind(entry) === "qi2" && ccType(entry) === "unet")
                         && clips.some(entry => ccKind(entry) === "qi2")
                         && vaes.some(entry => ccKind(entry) === "qi2");
-                    return hasAnima && hasIllustrious && hasQi2;
+                    return hasAnima && hasIllustrious && hasQi2
+                        && [models, clips, vaes].every(entries => entries.some(entry => ccKind(entry) === "ideogram4.6"));
                 };
 
                 function markNodeDirty() {
@@ -1441,7 +1451,7 @@ app.registerExtension({
                     const poseCount = Math.max(0, Number(state.poseCount) || 0);
                     return Array.from(state.selectedPoseIndices)
                         .filter(index => Number.isInteger(index) && index > 0
-                            && (poseCount <= 0 || index <= poseCount))
+                            && (state.poseIds || poseCount <= 0 || index <= poseCount))
                         .sort((a, b) => a - b);
                 }
 
@@ -1468,6 +1478,7 @@ app.registerExtension({
 
                 function selectedPoseCount() {
                     if (state.poseCount <= 0) return 0;
+                    if (state.poseIds) return state.poseIds.filter(isPoseSelected).length;
                     return state.selectedPoseIndices === null
                         ? state.poseCount
                         : selectedPoseIndexList().filter(index => index <= state.poseCount).length;
@@ -1481,8 +1492,9 @@ app.registerExtension({
                         ? `${selectedCount}/${count} selected`
                         : "No poses";
                     poseSelectionGrid.innerHTML = "";
-                    const currentIndex = Number(state.selectedPreviewSprite?.index ?? -1) + 1;
-                    for (let index = 1; index <= count; index++) {
+                    const ids = state.poseIds ?? Array.from({ length: count }, (_, i) => i + 1);
+                    const currentIndex = ids[state.selectedPreviewSprite?.index ?? -1];
+                    for (const [position, index] of ids.entries()) {
                         const chip = document.createElement("button");
                         chip.type = "button";
                         chip.className = "ems-pose-chip";
@@ -1492,13 +1504,11 @@ app.registerExtension({
                         chip.title = `Pose ${index}: click to ${isPoseSelected(index) ? "exclude" : "include"}`;
                         chip.onclick = () => {
                             if (state.selectedPoseIndices === null) {
-                                state.selectedPoseIndices = new Set(
-                                    Array.from({ length: state.poseCount }, (_, itemIndex) => itemIndex + 1)
-                                );
+                                state.selectedPoseIndices = new Set(ids);
                             }
                             if (state.selectedPoseIndices.has(index)) state.selectedPoseIndices.delete(index);
                             else state.selectedPoseIndices.add(index);
-                            spritePreviewNavigator?.show(index - 1);
+                            spritePreviewNavigator?.show(position);
                             saveGenerationSettings();
                             renderPoseSelection();
                         };
@@ -1525,7 +1535,7 @@ app.registerExtension({
                     state.gen.seed_mode = sharedSeedMode;
                     state.gen.mode_settings[mode] = { ...state.gen };
                     delete state.gen.mode_settings[mode].mode_settings;
-                    for (const profileMode of ["illustrious", "anima", "qi2"]) {
+                    for (const profileMode of ["illustrious", "anima", "qi2", "ideogram4.6"]) {
                         const profile = state.gen.mode_settings[profileMode] || { ...GENERATION_DEFAULTS.mode_settings[profileMode] };
                         state.gen.mode_settings[profileMode] = {
                             ...profile,
@@ -1535,13 +1545,13 @@ app.registerExtension({
                     }
 
                     commitWidget(generationSettingsWidget, JSON.stringify(state.gen), callCallback);
-                    commitWidget(modelWidget, mode === "qi2" ? "QI2" : mode === "anima" ? "Anima" : "Illustrious", callCallback);
+                    commitWidget(modelWidget, mode === "ideogram4.6" ? "Ideogram4.6" : mode === "qi2" ? "QI2" : mode === "anima" ? "Anima" : "Illustrious", callCallback);
                     if (styleWidget) commitWidget(styleWidget, promptStyleForMode(mode), callCallback);
                     window.dispatchEvent(new CustomEvent("vnccs-emotion-studio-generation-mode-changed"));
                 }
 
                 function setGenerationMode(mode) {
-                    mode = ["illustrious", "anima", "qi2"].includes(mode) ? mode : "anima";
+                    mode = ["illustrious", "anima", "qi2", "ideogram4.6"].includes(mode) ? mode : "anima";
                     const current = (state.gen.generation_mode || "anima").toLowerCase();
                     const sharedSeed = state.gen.seed ?? initialSharedSeed;
                     const sharedSeedMode = state.gen.seed_mode || "fixed";
@@ -1667,6 +1677,11 @@ app.registerExtension({
 
                 const selectQi2Model = (rel) => {
                     if (!rel) return;
+                    if (state.gen.generation_mode === "ideogram4.6") {
+                        modelPickerOpen["ideogram4.6"] = false;
+                        selectCcAsset("diffusion_model_name", rel);
+                        return;
+                    }
                     const turboModel = isQi2TurboModel(rel);
                     const previousTurboModel = isQi2TurboModel(state.gen.diffusion_model_name);
                     if (rel !== state.gen.diffusion_model_name && (turboModel || previousTurboModel)) {
@@ -1704,13 +1719,16 @@ app.registerExtension({
                     if (vae && ccResolveStatus(vae, "vae") !== "installed") await ccDownloadEntry("vae", vae);
                 };
 
+                const downloadIdeogramBundle = async (cat, entry) => {
+                    for (const [category, file] of ccBundleParts(cat, entry)) {
+                        if (file) await ccDownloadEntry(category, file);
+                    }
+                };
+
                 let ccDownloadDialog = null;
                 const openCcDownload = (cat, entry, download = ccDownloadEntry, start = true) => {
                     ccDownloadDialog?.overlay.remove();
-                    const parts = [[cat, entry]];
-                    if (cat === "models" && ["anima", "qi2"].includes(ccKind(entry))) {
-                        parts.push(["clip", ccAuxEntry("clip", ccKind(entry))], ["vae", ccAuxEntry("vae", ccKind(entry))]);
-                    }
+                    const parts = ccBundleParts(cat, entry);
                     ccDownloadDialog = showModelDownloadDialog(node, (title, content, buttons) => showCommonModal(container, title, content, buttons), () => parts.map(([category, file]) => {
                         const current = (ccState.config?.[category] || []).find(item => item.name === file?.name) || file;
                         const status = ccState.downloadStatus[ccStatusKey(category, file)] || {};
@@ -1989,7 +2007,7 @@ app.registerExtension({
                 const renderModeLoraCards = (containerEl, mode) => {
                     if (!containerEl) return;
                     containerEl.innerHTML = "";
-                    if (mode === "qi2" && isQi2TurboModel(state.gen.diffusion_model_name)) return;
+                    if (mode === "ideogram4.6" || (mode === "qi2" && isQi2TurboModel(state.gen.diffusion_model_name))) return;
                     const kindOk = (entry) => {
                         const kind = ccKind(entry);
                         if (mode === "anima") return kind === "anima";
@@ -2086,6 +2104,7 @@ app.registerExtension({
                     const currentMode = (state.gen.generation_mode || "anima").toLowerCase();
                     const isAnimaMode = currentMode === "anima";
                     const isQi2Mode = currentMode === "qi2";
+                    const isIdeogramMode = currentMode === "ideogram4.6";
 
                     const animaModels = mergeCcAndLocalEntries(
                         ccEntries("models", "Anima", entry => ccType(entry) === "unet"),
@@ -2108,22 +2127,23 @@ app.registerExtension({
                     if (isAnimaMode && !currentAnima && animaModels[0]) selectAnimaModel(ccRelPath(animaModels[0]));
                     if (isAnimaMode) ensureAnimaDefaultAux();
 
+                    const family = isIdeogramMode ? "Ideogram4.6" : "QI2";
                     const qi2Models = mergeCcAndLocalEntries(
-                        ccEntries("models", "QI2", entry => ccType(entry) === "unet"),
+                        ccEntries("models", family, entry => ccType(entry) === "unet"),
                         localAssets.diffusion_models,
                         "diffusion_models",
                         "unet",
-                        "QI2",
+                        family,
                     );
                     renderModelPicker({
                         containerEl: generationEls.qi2ModelCards,
                         entries: qi2Models,
                         cat: "models",
                         key: "diffusion_model_name",
-                        mode: "qi2",
-                        emptyText: "No Qwen Image 2.1 diffusion models found.",
+                        mode: isIdeogramMode ? currentMode : "qi2",
+                        emptyText: isIdeogramMode ? "No Ideogram 4.6 diffusion models found." : "No Qwen Image 2.1 diffusion models found.",
                         onSelect: rel => selectQi2Model(rel),
-                        onDownload: downloadQi2Bundle,
+                        onDownload: isIdeogramMode ? downloadIdeogramBundle : downloadQi2Bundle,
                     });
                     const currentQi2 = String(state.gen.diffusion_model_name || "").replace(/\\/g, "/");
                     if (isQi2Mode && !currentQi2 && qi2Models[0]) selectQi2Model(ccRelPath(qi2Models[0]));
@@ -2153,7 +2173,7 @@ app.registerExtension({
                     if (currentMode === "illustrious" && !currentIllustrious && illustriousCkpts[0]) selectCcAsset("ckpt_name", ccRelPath(illustriousCkpts[0]));
 
                     generationEls.animaModelCards.style.display = isAnimaMode ? "flex" : "none";
-                    generationEls.qi2ModelCards.style.display = isQi2Mode ? "flex" : "none";
+                    generationEls.qi2ModelCards.style.display = isQi2Mode || isIdeogramMode ? "flex" : "none";
                     generationEls.illustriousModelCards.style.display = currentMode === "illustrious" ? "flex" : "none";
                     if (generationEls.animaLoraCards) renderModeLoraCards(generationEls.animaLoraCards, currentMode);
                     ui?.syncSelects();
@@ -2226,15 +2246,26 @@ app.registerExtension({
                     const mode = (state.gen.generation_mode || "anima").toLowerCase();
                     generationEls.tabIllustrious?.classList.toggle("active", mode === "illustrious");
                     generationEls.tabAnima?.classList.toggle("active", mode === "anima");
+                    const isIdeogram = mode === "ideogram4.6";
+                    if (isIdeogram) Object.assign(state.gen, { clip_type: "ideogram4", scheduler: "ideogram4", cfg: 1.0, turbo_enabled: false });
+                    generationEls.tabIdeogram?.classList.toggle("active", isIdeogram);
                     generationEls.tabQi2?.classList.toggle("active", mode === "qi2");
                     ui?.syncSelection(generationEls.tabQi2?.parentElement);
                     if (generationEls.animaModelCards) generationEls.animaModelCards.style.display = mode === "anima" ? "flex" : "none";
-                    if (generationEls.qi2ModelCards) generationEls.qi2ModelCards.style.display = mode === "qi2" ? "flex" : "none";
+                    if (generationEls.qi2ModelCards) generationEls.qi2ModelCards.style.display = mode === "qi2" || isIdeogram ? "flex" : "none";
                     if (generationEls.illustriousModelCards) generationEls.illustriousModelCards.style.display = mode === "illustrious" ? "flex" : "none";
                     if (generationEls.steps) generationEls.steps.value = state.gen.steps ?? "";
                     if (generationEls.cfg) generationEls.cfg.value = state.gen.cfg ?? "";
                     if (generationEls.sampler) generationEls.sampler.value = state.gen.sampler || "euler";
-                    if (generationEls.scheduler) generationEls.scheduler.value = state.gen.scheduler || "normal";
+                    if (generationEls.cfg) generationEls.cfg.disabled = isIdeogram;
+                    if (generationEls.scheduler) {
+                        const scheduler = generationEls.scheduler;
+                        scheduler.disabled = isIdeogram;
+                        const option = scheduler.querySelector('option[value="ideogram4"]');
+                        if (isIdeogram && !option) scheduler.add(new Option("ideogram4", "ideogram4"));
+                        if (!isIdeogram) option?.remove();
+                        scheduler.value = state.gen.scheduler || "normal";
+                    }
                     if (generationEls.seed) generationEls.seed.value = state.gen.seed ?? 0;
                     if (generationEls.seedMode) {
                         const randomize = (state.gen.seed_mode || "fixed") === "randomize";
@@ -2245,7 +2276,7 @@ app.registerExtension({
                     if (generationEls.qi2Cache) generationEls.qi2Cache.style.display = mode === "qi2" ? "grid" : "none";
                     if (generationEls.qi2CacheDevice) generationEls.qi2CacheDevice.value = state.gen.qi2_cache?.device || "gpu";
                     if (generationEls.qi2CacheDtype) generationEls.qi2CacheDtype.value = state.gen.qi2_cache?.dtype || "int8";
-                    if (generationEls.loraHeader) generationEls.loraHeader.innerText = mode === "qi2" ? "Qwen Image 2.1 LoRA Stack" : mode === "anima" ? "Anima LoRA Stack" : "Illustrious LoRA Stack";
+                    if (generationEls.loraHeader) generationEls.loraHeader.innerText = isIdeogram ? "Ideogram 4.6 LoRA Stack" : mode === "qi2" ? "Qwen Image 2.1 LoRA Stack" : mode === "anima" ? "Anima LoRA Stack" : "Illustrious LoRA Stack";
                     if (generationEls.loraSection) generationEls.loraSection.style.display = "flex";
                     if (generationEls.animaLoraCards) renderModeLoraCards(generationEls.animaLoraCards, mode);
                     if (generationEls.loraRows) {
@@ -2394,6 +2425,7 @@ app.registerExtension({
                                 character: previewState.character,
                                 costume: previewState.costume || "",
                                 index: previewState.index,
+                                pose: state.poseIds?.[previewState.index],
                                 count: previewState.count,
                             }
                             : null;
@@ -2402,6 +2434,10 @@ app.registerExtension({
                         renderPoseSelection();
                     },
                     onMissing: () => {
+                        if (state.poseIds) {
+                            renderPoseSelection();
+                            return;
+                        }
                         state.poseCount = 0;
                         state.selectedPreviewSprite = null;
                         delete state.gen.selected_preview_sprite;
@@ -2506,12 +2542,19 @@ app.registerExtension({
                 const tabQi2 = document.createElement("button");
                 tabQi2.type = "button";
                 tabQi2.className = "ems-tab";
-                tabQi2.innerText = "Qwen Image 2.1";
+                tabQi2.innerText = "Qwen Image";
                 tabQi2.onclick = () => setGenerationMode("qi2");
+                const tabIdeogram = document.createElement("button");
+                tabIdeogram.type = "button";
+                tabIdeogram.className = "ems-tab";
+                tabIdeogram.innerText = "Ideogram";
+                tabIdeogram.onclick = () => setGenerationMode("ideogram4.6");
+                generationEls.tabIdeogram = tabIdeogram;
                 generationEls.tabIllustrious = tabIllustrious;
                 generationEls.tabAnima = tabAnima;
                 generationEls.tabQi2 = tabQi2;
                 tabRow.appendChild(tabQi2);
+                tabRow.appendChild(tabIdeogram);
                 tabRow.appendChild(tabAnima);
                 tabRow.appendChild(tabIllustrious);
                 generationSection.appendChild(tabRow);
@@ -2651,6 +2694,7 @@ app.registerExtension({
                     if (!Array.isArray(characters)) throw new Error("Invalid character list.");
                     const previous = preferred || state.character || charWidget?.value || charSelect.value || "";
                     const values = characters.filter(Boolean);
+                    if (previous && previous !== "Character Name" && !values.includes(previous)) values.unshift(previous);
                     charSelect.innerHTML = "";
                     if (charWidget) charWidget.options.values = values;
                     if (!values.length) {
@@ -2676,9 +2720,10 @@ app.registerExtension({
                     if (disposed) return;
                     const token = ++characterListRefreshToken;
                     try {
-                        const response = await api.fetchApi("/vnccs/list_characters", { cache: "no-store" });
+                        const response = await api.fetchApi("/vnccs/context_lists", { cache: "no-store" });
                         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                        const characters = await response.json();
+                        const catalog = await response.json();
+                        const characters = Array.isArray(catalog) ? catalog : catalog?.characters;
                         if (disposed || token !== characterListRefreshToken) return;
                         const before = state.character || charSelect.value || "";
                         const selected = setCharacterOptions(characters, before);
@@ -2738,7 +2783,7 @@ app.registerExtension({
 
 
                 enableMiddleMouseCanvasPan(container);
-                attachHelpTooltips(container);
+                attachHelpTooltips(container, { owner: node });
                 const widget = node.addDOMWidget("emotion_ui_v2", "ui", container, {
                     serialize: false,
                     hideOnZoom: false,
@@ -2976,11 +3021,16 @@ app.registerExtension({
                         showModalText("No costumes selected", "Please enable at least one costume.");
                         return false;
                     }
+                    const missing = state.costumePoses && [...state.selectedCostumes].filter(name => !state.costumes.includes(name));
+                    if (missing?.length) {
+                        showModalText("Missing sprites", `Restore or deselect these costumes before running: ${missing.join(", ")}.`);
+                        return false;
+                    }
                     if (state.selectedEmotions.size === 0) {
                         showModalText("No emotions selected", "Please select at least one emotion.");
                         return false;
                     }
-                    if (state.selectedPoseIndices !== null && selectedPoseIndexList().length === 0) {
+                    if (state.poseIds ? !selectedPoseCount() : state.selectedPoseIndices !== null && selectedPoseIndexList().length === 0) {
                         showModalText("No poses selected", "Select at least one pose in Generate poses.");
                         return false;
                     }
@@ -3110,7 +3160,10 @@ app.registerExtension({
                         const numEmotions = filtered.length;
                         const numCostumes = state.selectedCostumes.size;
                         const numPoses = selectedPoseCount();
-                        const total = numEmotions * numCostumes * numPoses;
+                        const total = numEmotions * (state.costumePoses
+                            ? Array.from(state.selectedCostumes).reduce((n, costume) =>
+                                n + (state.costumePoses[costume] ?? []).filter(isPoseSelected).length, 0)
+                            : numCostumes * numPoses);
                         const isCurrent = beginSelectionRequest();
                         const character = state.character;
 
@@ -3127,6 +3180,7 @@ app.registerExtension({
                 function updateCostumesData() {
                     const list = Array.from(state.selectedCostumes);
                     commitWidget(costumesDataWidget, JSON.stringify(list));
+                    if (state.costumePoses) refreshPosePreviews();
                 }
 
                 function updateEmotionsData() {
@@ -3138,9 +3192,14 @@ app.registerExtension({
                 function resetSelectedEmotionsForCharacterChange() {
                     beginSelectionRequest();
                     state.selectedEmotions = new Set();
+                    state.selectedCostumes = new Set();
+                    state.costumes = [];
                     state.selectedPoseIndices = null;
                     state.poseCount = 0;
+                    state.poseIds = state.costumePoses = null;
                     delete state.gen.selected_pose_indices;
+                    updateCostumesData();
+                    renderCostumes();
                     updateEmotionsData();
                     renderEmotions();
                     saveGenerationSettings(false);
@@ -3216,7 +3275,6 @@ app.registerExtension({
                     const view = ui.captureView();
                     costumesList.innerHTML = "";
                     new Set([...state.costumes, ...state.selectedCostumes]).forEach(c => {
-                        if (c === "Original" && !state.costumes.includes(c)) return;
                         const lbl = document.createElement("label");
                         lbl.className = "ems-checkbox-item";
                         lbl.dataset.focusKey = `costume-toggle-${c}`;
@@ -3283,30 +3341,62 @@ app.registerExtension({
                     ui.restoreView(view);
                 }
 
+                function refreshPosePreviews() {
+                    const costumes = state.selectedCostumes.size ? state.selectedCostumes : state.costumes;
+                    const owners = new Map();
+                    for (const costume of costumes) {
+                        for (const id of state.costumePoses[costume] ?? []) {
+                            if (!owners.has(id)) owners.set(id, costume);
+                        }
+                    }
+                    const ids = [...owners.keys()].sort((a, b) => a - b);
+                    const preview = state.selectedPreviewSprite || state.gen?.selected_preview_sprite;
+                    const previous = preview?.character === state.character ? preview : null;
+                    const position = previous?.pose != null ? ids.indexOf(previous.pose) : previous?.index;
+                    const urls = ids.map(pose => {
+                        const query = new URLSearchParams({ character: state.character, costume: owners.get(pose), pose });
+                        return `/vnccs/get_character_sheet_preview?${query}`;
+                    });
+                    state.poseIds = ids;
+                    state.poseCount = ids.length;
+                    renderPoseSelection();
+                    spritePreviewNavigator.loadList(state.character, urls, position >= 0 && position < ids.length ? position : 0,
+                        "No poses available");
+                }
+
                 async function fetchCharacterData(charName) {
                     if (disposed || !charName || charName === "Character Name") return;
                     const token = ++characterFetchToken;
 
                     const selectedPreview = state.selectedPreviewSprite || state.gen?.selected_preview_sprite;
-                    spritePreviewNavigator?.load(charName, {
-                        index: selectedPreview?.character === charName ? selectedPreview.index : undefined,
-                    });
+                    spritePreviewNavigator?.invalidate?.();
 
                     // Costumes
                     try {
-                        const res = await api.fetchApi(`/vnccs/get_character_costumes?character=${encodeURIComponent(charName)}`);
+                        const res = await api.fetchApi(`/vnccs/get_character_costumes?character=${encodeURIComponent(charName)}&poses=1`);
                         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                        const validCostumes = await res.json();
+                        const catalog = await res.json();
                         if (disposed || token !== characterFetchToken || charName !== state.character) return;
+                        const validCostumes = Array.isArray(catalog) ? catalog : catalog?.costumes;
                         if (!Array.isArray(validCostumes)) throw new Error("Costume list must be an array.");
+                        if (catalog.poses) {
+                            if (!validCostumes.every(name => Array.isArray(catalog.poses[name]) &&
+                                    catalog.poses[name].every(id => Number.isSafeInteger(id) && id > 0))) {
+                                throw new Error("Invalid costume pose list.");
+                            }
+                            state.costumePoses = catalog.poses;
+                        } else {
+                            state.poseIds = state.costumePoses = null;
+                            spritePreviewNavigator?.load(charName, {
+                                index: selectedPreview?.character === charName ? selectedPreview.index : undefined,
+                            });
+                        }
                         state.costumes = validCostumes;
 
                         if (costumesDataWidget && costumesDataWidget.value) {
                             const saved = parseSelection(costumesDataWidget);
                             if (restoreErrors.size) return;
-                            state.selectedCostumes = new Set(
-                                [...saved].filter(costume => state.costumes.includes(costume))
-                            );
+                            state.selectedCostumes = new Set(saved);
                         } else {
                             state.selectedCostumes = new Set(state.costumes);
                         }

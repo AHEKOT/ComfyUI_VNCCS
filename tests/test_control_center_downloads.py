@@ -142,7 +142,7 @@ def test_modern_hub_does_not_require_file_download_tqdm(monkeypatch, hub_progres
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_http_progress_remains_live_and_transport_override_is_scoped(monkeypatch, hub_progress, fail):
+def test_modern_progress_remains_live_without_overriding_hub_transport(monkeypatch, hub_progress, fail):
     original_constants = hub_progress.constants
     original_xet_available = hub_progress.is_xet_available
     other_thread_state = []
@@ -151,11 +151,9 @@ def test_http_progress_remains_live_and_transport_override_is_scoped(monkeypatch
 
     def transfer(*, tqdm_class, token, **kwargs):
         assert token is False
-        assert hub_progress.is_xet_available() is False
-        assert hub_progress.constants.HF_HUB_DISABLE_XET is True
-        assert hub_progress.constants.HF_HUB_ENABLE_HF_TRANSFER is False
+        assert hub_progress.is_xet_available is original_xet_available
+        assert hub_progress.constants is original_constants
         chunk_size = hub_progress.constants.DOWNLOAD_CHUNK_SIZE
-        assert chunk_size == 1024 * 1024
 
         def unrelated_download():
             other_thread_state.append((hub_progress.is_xet_available(),
@@ -231,6 +229,35 @@ def test_worker_installs_only_after_validation(monkeypatch, hub_progress, tmp_pa
     assert target.read_bytes() == (cached.read_bytes() if valid else b"old model")
     assert bool(versions) == valid
     assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_ideogram_download_explains_access_denial(monkeypatch, tmp_path, status):
+    tasks = queue.Queue()
+    entry = {"hf_repo": "ideogram-ai/Ideogram-4.6-dev-Comfy", "hf_path": "loras/writer.safetensors",
+             "local_path": "models/loras/writer.safetensors"}
+    tasks.put(("catalog/test", "writer", entry))
+    tasks.put(None)
+    monkeypatch.setattr(cc, "_DOWNLOAD_QUEUE", tasks)
+    monkeypatch.setattr(cc, "_DOWNLOAD_STATUS", {})
+    monkeypatch.setattr(cc, "_resolve_model_download_path", lambda path: str(tmp_path / "writer.safetensors"))
+
+    def transfer(*args, **kwargs):
+        cause = RuntimeError("Hub failure")
+        cause.response = SimpleNamespace(status_code=status)
+        if status == 404:
+            raise RuntimeError("404 Client Error")
+        raise RuntimeError("No local cache entry") from cause
+
+    monkeypatch.setattr(cc, "_download_with_progress", transfer)
+    cc._download_worker_loop()
+    result = cc._DOWNLOAD_STATUS["writer"]
+    if status == 404:
+        assert result == {"status": "error", "message": "File not found (404)"}
+    else:
+        assert result["code"] == "gated_model"
+        assert "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy" in result["message"]
+        assert "accept the terms" in result["message"] and "Download again" in result["message"]
 
 
 def test_worker_keeps_installed_model_when_tensor_data_is_truncated(monkeypatch, tmp_path):

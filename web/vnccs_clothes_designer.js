@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON, storage, refreshPreviewImage, watchConnection, workflowScope } from "./vnccs_transport.js";
-import { createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, animateWizardRows, resolutionScaleMegapixels, resolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
+import { createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, animateWizardRows, resolutionScaleMegapixels, resolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
 
 const STYLE = `
 @import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
@@ -262,7 +262,8 @@ ${SAKURA_THEME_CSS}
 .vnccs-clothes-setup-grid {
     --setup-control-height: 58px;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     gap: 8px;
     margin-bottom: 8px;
     flex-shrink: 0;
@@ -814,20 +815,7 @@ app.registerExtension({
     name: "VNCCS.ClothesDesigner",
 
     async setup() {
-        if (app._vnccsClothesQueuePatched) return;
-        app._vnccsClothesQueuePatched = true;
-        const queuePrompt = app.queuePrompt;
-        const origQueuePrompt = (...args) => queuePrompt.apply(app, args);
-        app.queuePrompt = async function(...args) {
-            const nodes = app.graph?._nodes?.filter(n => n.type === "ClothesDesigner") || [];
-            for (const node of nodes) {
-                if ([2, 4].includes(node.mode)) continue;
-                if (node._vnccsStateRestoreError) throw new Error(node._vnccsStateRestoreError);
-                if (node._vnccsClothesSelectionPending) throw new Error("Clothes Designer metadata is loading. Wait before running the workflow.");
-                node._randomizeSeedIfNeeded?.();
-            }
-            return origQueuePrompt(...args);
-        };
+        installQueuePreparation(app);
     },
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -886,7 +874,10 @@ app.registerExtension({
                     }
                 };
 
-                // Restore State Logic
+                const draftKey = () => {
+                    const owner = node.id != null && node.id !== -1 && workflowScope(node);
+                    return owner ? "VNCCS_ClothesDesigner_State:" + owner : null;
+                };
                 let saved = {};
                 try {
                     // Priority 1: Widget Data (Graph)
@@ -894,8 +885,13 @@ app.registerExtension({
                         saved = JSON.parse(dataWidget.value);
                     } else {
                         // Priority 2: LocalStorage (Session)
-                        const ls = storage.getItem("VNCCS_ClothesDesigner_State");
-                        if (ls) saved = JSON.parse(ls);
+                        const key = draftKey();
+                        const draft = key && storage.getItem(key);
+                        if (draft) saved = JSON.parse(draft);
+                        else {
+                            const legacy = storage.getItem("VNCCS_ClothesDesigner_State");
+                            if (legacy) saved = { gen_settings: JSON.parse(legacy)?.gen_settings };
+                        }
                     }
                     if (!saved || typeof saved !== "object" || Array.isArray(saved)
                         || ["costume_info", "character_info", "gen_settings"].some(key => saved[key] !== undefined
@@ -933,12 +929,17 @@ app.registerExtension({
                 const beginClothesWizardRequest = createRequestGuard(node);
                 const beginClothesUploadRequest = createRequestGuard(node);
 
+                let draftFailed = false;
                 const saveState = () => {
                     if (node._vnccsStateRestoreError) return;
-                    if (dataWidget) dataWidget.value = JSON.stringify(state);
-                    try {
-                        storage.setItem("VNCCS_ClothesDesigner_State", JSON.stringify(state));
-                    } catch (e) { console.warn("[VNCCS] ClothesDesigner: Error saving to localStorage", e); }
+                    const raw = JSON.stringify(state);
+                    if (dataWidget) dataWidget.value = raw;
+                    if (node.id == null || node.id === -1) return;
+                    const key = draftKey();
+                    if (key && !storage.setItem(key, raw)) {
+                        if (!draftFailed) console.warn("[VNCCS] Clothes Designer browser recovery unavailable. Save the current workflow to keep these changes.");
+                        draftFailed = true;
+                    } else draftFailed = false;
                 };
 
                 node._randomizeSeedIfNeeded = () => {
@@ -1277,6 +1278,7 @@ app.registerExtension({
                 };
 
                 const findConnectedClothesCoreLora = (preferredPath = "") => {
+                    if (getConnectedModelKind().toLowerCase() === "ideogram4.6") return null;
                     const entries = getConnectedControlCenterWidget()?.config?.lora || [];
                     const preferred = normalizeLoraPath(preferredPath).toLowerCase();
                     const compatible = entries.filter(entry =>
@@ -1467,11 +1469,11 @@ app.registerExtension({
                     shoes: "Footwear description used in the clothing prompt.",
                     head: "Headwear and hair accessories, such as hats, ribbons, crowns, or headphones.",
                     face: "Face accessories, such as glasses, mask, piercings, or makeup tied to the outfit.",
-                    background_color: "Sets a solid chroma key background or native transparency for Qwen Image 2.1.",
+                    background_color: "Sets a solid chroma key background or native transparency for Qwen Image 2.1 and Ideogram 4.6.",
                     lora_name: "VNCCS Clothes Core LoRA used to keep outfit generation compatible with this workflow.",
                     seed: "Numeric seed for reproducible clothing previews.",
                     seed_mode: "Toggles fixed seed versus a fresh random seed for each preview.",
-                    qi2_prompt_enhancement: "Rewrites the Generate Clothes prompt with Qwen text generation before QI2 encoding. Disable to send the structured clothes prompt directly."
+                    qi2_prompt_enhancement: "Rewrites the Generate Clothes prompt with Magic Prompt for Ideogram 4.6 or Qwen text generation for QI2. Disable to send the structured clothes prompt directly."
                 };
                 const helpFor = (key, fallback = "") => FIELD_HELP[key] || fallback;
 
@@ -1541,7 +1543,7 @@ app.registerExtension({
                         if (
                             persist
                             && key === "background_color"
-                            && getConnectedModelKind().trim().toLowerCase() === "qi2"
+                            && ["qi2", "ideogram4.6"].includes(getConnectedModelKind().trim().toLowerCase())
                             && normalized !== "Transparent"
                         ) {
                             state.gen_settings.previous_background_color = normalized;
@@ -1574,7 +1576,7 @@ app.registerExtension({
                 const syncResolutionControl = () => {
                     if (!els.target_size) return;
                     const kind = getConnectedModelKind().toLowerCase().replace(/[^a-z0-9]/g, "");
-                    const defaultSize = ["h3", "minimaxh3"].includes(kind) ? 1536 : 1024;
+                    const defaultSize = kind === "ideogram46" ? 3072 : ["h3", "minimaxh3"].includes(kind) ? 1536 : 1024;
                     const size = state.gen_settings.target_size == null ? defaultSize : state.gen_settings.target_size;
                     els.target_size.value = resolutionScaleMegapixels(size).toFixed(1);
                     if (els.target_size_value) {
@@ -1587,7 +1589,7 @@ app.registerExtension({
                     const kind = getConnectedModelKind().trim().toLowerCase();
                     if (!kind || state.gen_settings.background_model_kind === kind) return false;
                     const current = String(state.gen_settings.background_color || "Green");
-                    if (kind === "qi2") {
+                    if (kind === "qi2" || kind === "ideogram4.6") {
                         if (current !== "Transparent") {
                             state.gen_settings.previous_background_color = current;
                         }
@@ -1602,11 +1604,20 @@ app.registerExtension({
 
                 const syncPromptEnhancementControl = () => {
                     if (!els.promptEnhancementRow || !els.promptEnhancement) return;
+                    const kind = getConnectedModelKind().trim().toLowerCase();
                     els.promptEnhancementRow.hidden = !(
-                        getConnectedModelKind().trim().toLowerCase() === "qi2"
+                        ["qi2", "ideogram4.6"].includes(kind)
                         && state.activeTab === "generate"
                     );
-                    els.promptEnhancement.setValue(state.gen_settings.qi2_prompt_enhancement !== false);
+                    const input = els.promptEnhancement;
+                    if (kind === "ideogram4.6") {
+                        els.promptEnhancementLabel.textContent = "Magic Prompt";
+                        input.setAttribute("aria-label", "Magic Prompt");
+                    } else {
+                        els.promptEnhancementLabel.textContent = "Prompt Enhancement";
+                        input.setAttribute("aria-label", "Prompt Enhancement");
+                    }
+                    input.setValue(state.gen_settings.qi2_prompt_enhancement !== false);
                 };
 
                 const syncGenerationControls = () => {
@@ -1628,6 +1639,9 @@ app.registerExtension({
                 const renderClothesCoreLoraCard = (entryOrPath = null) => {
                     const card = els.clothesCoreLoraCard;
                     if (!card) return;
+                    const isIdeogram = getConnectedModelKind().toLowerCase() === "ideogram4.6";
+                    card.parentElement.style.display = isIdeogram ? "none" : "";
+                    if (isIdeogram) return;
                     let rel = normalizeLoraPath(entryOrPath) || state.gen_settings.lora_name || "";
                     let entry = entryOrPath && typeof entryOrPath === "object"
                         ? entryOrPath
@@ -1660,7 +1674,7 @@ app.registerExtension({
                 const createResolutionControl = () => {
                     const resolutionWrap = document.createElement("label");
                     resolutionWrap.className = "vnccs-clothes-field vnccs-clothes-resolution-field";
-                    setHelpText(resolutionWrap, "Sets the generated image area from 1.0 to 4.0 megapixels while preserving aspect ratio. Auto uses 1.5 MP for H3 and 1.0 MP for other models.");
+                    setHelpText(resolutionWrap, "Sets the generated image area from 1.0 to 4.0 megapixels while preserving aspect ratio. Auto uses 3.0 MP for Ideogram 4.6, 1.5 MP for H3 and 1.0 MP for other models.");
                     const resolutionHead = document.createElement("div");
                     resolutionHead.className = "vnccs-clothes-resolution-head";
                     const resolutionLabel = document.createElement("div");
@@ -1697,14 +1711,12 @@ app.registerExtension({
                     badge.className = "vnccs-clothes-prompt-badge";
                     const name = document.createElement("div");
                     name.className = "vnccs-clothes-prompt-name";
-                    name.textContent = "Prompt Enhancement";
                     const status = document.createElement("div");
                     const toggle = document.createElement("label");
                     toggle.className = "vnccs-clothes-prompt-toggle";
                     toggle.onclick = event => event.stopPropagation();
                     const input = document.createElement("input");
                     input.type = "checkbox";
-                    input.setAttribute("aria-label", "Prompt Enhancement");
                     input.setValue = enabled => {
                         input.checked = enabled;
                         row.classList.toggle("is-selected", enabled);
@@ -1733,6 +1745,7 @@ app.registerExtension({
                     toggle.append(input, track, thumb);
                     row.append(badge, name, status, toggle);
                     els.promptEnhancementRow = row;
+                    els.promptEnhancementLabel = name;
                     els.promptEnhancement = input;
                     syncPromptEnhancementControl();
                     return row;
@@ -2419,15 +2432,12 @@ app.registerExtension({
                                 character: previewState.character,
                                 costume: previewState.costume || "",
                                 index: previewState.index,
+                                pose_id: previewState.poseIds?.[previewState.index] ?? null,
                                 count: previewState.count,
                             };
                         } else {
                             state.selected_preview_sprite = null;
                         }
-                        saveState();
-                    },
-                    onMissing: () => {
-                        state.selected_preview_sprite = null;
                         saveState();
                     },
                 });
@@ -2578,7 +2588,6 @@ app.registerExtension({
 
                 // Initial Load
                 const loadCharList = async () => {
-                    const isMounted = createRequestGuard(node)();
                     const currentList = beginCharacterListRequest();
                     const currentSelection = beginSelectionRequest();
                     const currentPreview = beginPreviewRequest();
@@ -2586,17 +2595,17 @@ app.registerExtension({
                     syncCostumeEditControls();
                     try {
                         const d = await checkedJSON("/vnccs/context_lists");
-                        if (!isMounted() || !currentList() || node._vnccsStateRestoreError) return;
+                        if (!currentList() || node._vnccsStateRestoreError) return;
                         if (!Array.isArray(d.characters)) throw new Error("Invalid character list.");
                         setClothesCoreLora();
                         syncGenerationControls();
 
                         const selectedCharacter = currentSelection()
-                            ? (d.characters.includes(state.character) ? state.character : d.characters[0] || "")
+                            ? (state.character || d.characters[0] || "")
                             : els.charSelect.value;
                         els.charSelect.innerHTML = "";
                         d.characters.forEach(c => els.charSelect.add(new Option(c, c)));
-                        if (!currentSelection()) {
+                        if (!currentSelection() || (selectedCharacter && !d.characters.includes(selectedCharacter))) {
                             if (selectedCharacter && !d.characters.includes(selectedCharacter)) {
                                 els.charSelect.add(new Option(selectedCharacter, selectedCharacter));
                             }
@@ -2618,9 +2627,9 @@ app.registerExtension({
                         if (currentPreview()) updatePreviewImage();
                         saveState();
                     } catch (error) {
-                        if (isMounted() && currentSelection()) showInfo("Character List Failed", error.message || String(error));
+                        if (currentSelection()) showInfo("Character List Failed", error.message || String(error));
                     } finally {
-                        if (isMounted() && currentSelection()) {
+                        if (currentSelection()) {
                             node._vnccsClothesSelectionPending = false;
                             syncCostumeEditControls();
                         }
@@ -2797,7 +2806,7 @@ app.registerExtension({
                         && (selectedPreview.costume || "") === previewCostume ? selectedPreview.index : undefined;
                     let url = `/vnccs/get_preview?character=${encodeURIComponent(character)}&costume=${encodeURIComponent(previewCostume)}&ts=${ts}`;
                     if (forceCache) url += "&force_cache=true";
-                    if (!forceCache) {
+                    if (!forceCache && selectedPreviewIndex == null) {
                         state.selected_preview_sprite = null;
                         saveState();
                     }
@@ -2809,6 +2818,7 @@ app.registerExtension({
                         await spritePreviewNavigator?.load(character, {
                             costume: previewCostume,
                             index: selectedPreviewIndex,
+                            poseId: selectedPreviewIndex == null ? null : selectedPreview.pose_id,
                             fallbackUrl: mediaURL(url),
                         });
                     }
@@ -2874,7 +2884,7 @@ app.registerExtension({
                 }, registerCleanup);
 
                 enableMiddleMouseCanvasPan(container);
-                attachHelpTooltips(container);
+                attachHelpTooltips(container, { owner: node });
                 node.addDOMWidget("clothes_designer_ui", "ui", container, {
                     serialize: false,
                     hideOnZoom: false

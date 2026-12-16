@@ -12,7 +12,7 @@ const output = join(tmpdir(), "vnccs-wizard-row-reveal");
 await mkdir(output, { recursive: true });
 
 const appModule = "export const app={graph:{_nodes:[]},registerExtension(){}};";
-const apiModule = "export const api={apiURL:route=>route,fetchApi:()=>Promise.resolve(new Response('{}'))};";
+const apiModule = "export const api=Object.assign(new EventTarget(),{apiURL:route=>route,fetchApi:()=>Promise.resolve(new Response('{}'))});";
 const pageHTML = `<!doctype html><meta charset="utf-8">
 <style>
 body{margin:0;background:#0a0a0f;color:#e8e8f0;font:600 16px Sora,Arial,sans-serif;padding:36px}
