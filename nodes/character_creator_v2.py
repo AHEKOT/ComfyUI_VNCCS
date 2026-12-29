@@ -717,6 +717,103 @@ def normalize_gen_settings(gen_settings):
     return merged
 
 
+# The per-mode keys that decide how a character looks. Mirrors MODE_SETTING_KEYS in
+# web/vnccs_character_creator_v2.js; keep the two in step.
+GENERATION_SETTING_KEYS = {
+    "illustrious": ("target_size", "ckpt_name", "sampler", "scheduler", "steps", "cfg", "seed",
+                    "seed_mode", "dmd_lora_name", "dmd_lora_strength", "age_lora_name", "lora_stack"),
+    "anima": ("target_size", "diffusion_model_name", "clip_name", "vae_name", "sampler", "scheduler",
+              "steps", "cfg", "seed", "seed_mode", "turbo_enabled", "dmd_lora_name", "dmd_lora_strength",
+              "turbo_previous_settings", "lora_stack"),
+    "qi2": ("target_size", "diffusion_model_name", "clip_name", "vae_name", "clip_type", "sampler",
+            "scheduler", "steps", "cfg", "seed", "seed_mode", "turbo_enabled", "dmd_lora_name",
+            "dmd_lora_strength", "turbo_previous_settings", "qi2_cache", "qi2_overhaul_strength",
+            "qi2_prompt_enhancement", "lora_stack"),
+    "ideogram4.6": ("target_size", "diffusion_model_name", "clip_name", "vae_name", "clip_type", "sampler",
+                    "scheduler", "steps", "cfg", "seed", "seed_mode", "turbo_enabled",
+                    "qi2_prompt_enhancement", "lora_stack"),
+}
+
+
+def _stored_lora_stack(stack):
+    """Only the LoRAs that are actually loaded, with their strengths."""
+    if not isinstance(stack, list):
+        return []
+    cleaned = []
+    for item in stack:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "") or "").strip()
+        if not name or name == "None":
+            continue
+        try:
+            strength = float(item.get("strength", 1.0))
+        except (TypeError, ValueError):
+            strength = 1.0
+        cleaned.append({"name": name, "strength": strength})
+    return cleaned
+
+
+def _storable_gen_settings(gen_settings):
+    """The generation profile a character needs in order to be re-rendered.
+
+    The UI keeps these in browser-side node widget data, so a character opened in a
+    fresh session used to fall back to the node's defaults - a different checkpoint,
+    no LoRAs, a different sampler - and every pose rendered afterwards drifted from
+    the original. They belong with the character, beside its prompt. The active mode
+    records the merged values this run actually used, so the seed kept here is the
+    seed that produced the current sprites.
+    """
+    mode = str(gen_settings.get("generation_mode") or "illustrious").lower()
+    stored = {}
+    profiles = gen_settings.get("mode_settings")
+    if isinstance(profiles, dict):
+        for name, profile in profiles.items():
+            normalized = str(name).lower()
+            keys = GENERATION_SETTING_KEYS.get(normalized)
+            if not keys or not isinstance(profile, dict):
+                continue
+            entry = {key: profile[key] for key in keys if key in profile}
+            if "lora_stack" in entry:
+                entry["lora_stack"] = _stored_lora_stack(entry["lora_stack"])
+            stored[normalized] = entry
+    active = {key: gen_settings[key] for key in GENERATION_SETTING_KEYS.get(mode, ()) if key in gen_settings}
+    if "lora_stack" in active:
+        active["lora_stack"] = _stored_lora_stack(active["lora_stack"])
+    stored[mode] = {**stored.get(mode, {}), **active}
+    return {"generation_mode": mode, "mode_settings": stored}
+
+
+def _write_character_config(character_name, info, gen_settings):
+    """Persist a character's authored fields plus the profile that rendered it."""
+    character_path = character_dir(character_name)
+    with character_storage_lock(character_path):
+        config = load_config(character_name, strict=True)
+        ensure_character_structure(character_name)
+        config = config or {
+            "character_info": {},
+            "folder_structure": {
+                "main_directories": MAIN_DIRS,
+                "emotions": EMOTIONS
+            },
+            "character_path": character_path,
+            "config_version": "2.0"
+        }
+        info["name"] = character_name
+        info["seed"] = gen_settings.get("seed", 0)
+        config["character_info"] = {**config.get("character_info", {}), **info}
+        config["gen_settings"] = _storable_gen_settings(gen_settings)
+        config["character_path"] = character_path
+        if "costumes" not in config:
+            config["costumes"] = {}
+        if not save_config(character_name, config):
+            raise OSError(
+                f"Could not save character configuration for '{character_name}'. "
+                "Check storage permissions and free space."
+            )
+    return config
+
+
 def _generation_asset_signatures(settings):
     mode = settings.get("generation_mode", "illustrious")
     if mode in {"anima", "qi2", "ideogram4.6"}:
@@ -2373,28 +2470,7 @@ class CharacterCreatorV2:
         character_path = character_dir(character_name)
         sheets_path = sheets_dir(character_name) # Uses default "Naked", "neutral", "sheet_neutral"
         faces_path = faces_dir(character_name)   # Uses default "Naked", "neutral", "face_neutral"
-
-        with character_storage_lock(character_path):
-            config = load_config(character_name, strict=True)
-            ensure_character_structure(character_name)
-            config = config or {
-                "character_info": {},
-                "folder_structure": {
-                    "main_directories": MAIN_DIRS,
-                    "emotions": EMOTIONS
-                },
-                "character_path": character_path,
-                "config_version": "2.0"
-            }
-
-            info["name"] = character_name
-            info["seed"] = gen_settings.get("seed", 0)
-            config["character_info"] = {**config.get("character_info", {}), **info}
-            config["character_path"] = character_path
-            if "costumes" not in config:
-                config["costumes"] = {}
-            if not save_config(character_name, config):
-                raise OSError(f"Could not save character configuration for '{character_name}'. Check storage permissions and free space.")
+        _write_character_config(character_name, info, gen_settings)
 
 
         generation_mode = str(gen_settings.get("generation_mode", "illustrious")).lower()
