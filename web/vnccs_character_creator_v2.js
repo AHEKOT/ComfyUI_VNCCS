@@ -4766,6 +4766,52 @@ app.registerExtension({
                 };
 
                 const beginCharacterRequest = createRequestGuard(node);
+
+                // Mirrors CHARACTER_INFO_PROFILE_KEY in nodes/character_creator_v2.py: the
+                // profile rides in the metadata response and is stripped before the payload
+                // is treated as character fields.
+                const CHARACTER_INFO_PROFILE_KEY = "_gen_settings";
+
+                // A character carries the generation profile it was made with. Restore it
+                // instead of leaving the node's own defaults in place, otherwise a character
+                // authored on Illustrious opens on whatever mode the node happens to hold and
+                // renders with the wrong checkpoint and no LoRAs.
+                const applyStoredGenerationSettings = (stored) => {
+                    if (!stored || typeof stored !== "object") return false;
+                    const mode = String(stored.generation_mode || "").toLowerCase();
+                    if (!MODE_SETTING_KEYS[mode]) return false;
+                    state.gen_settings.mode_settings = state.gen_settings.mode_settings || {};
+                    state.prompt_modes = state.prompt_modes || {};
+                    const profiles = stored.mode_settings;
+                    if (profiles && typeof profiles === "object") {
+                        Object.entries(profiles).forEach(([name, profile]) => {
+                            const normalized = String(name).toLowerCase();
+                            if (!MODE_SETTING_KEYS[normalized] || !profile || typeof profile !== "object") return;
+                            state.gen_settings.mode_settings[normalized] = {
+                                ...(state.gen_settings.mode_settings[normalized] || {}),
+                                ...cloneSettingsValue(profile),
+                            };
+                        });
+                    }
+                    state.gen_settings.generation_mode = mode;
+                    applyGenerationProfile(mode);
+                    // Carry the character's authored prompt fields (aesthetics, negative, style)
+                    // into the mode we just switched to, otherwise applying the profile would
+                    // overwrite them with that mode's stock defaults.
+                    const promptSeed = { ...(state.prompt_modes[mode] || MODE_PROMPT_DEFAULTS[mode]) };
+                    promptSeed.aesthetics = state.character_info.aesthetics || MODE_PROMPT_DEFAULTS[mode].aesthetics;
+                    promptSeed.negative_prompt = state.character_info.negative_prompt || MODE_PROMPT_DEFAULTS[mode].negative_prompt;
+                    for (const key of STYLE_PROMPT_KEYS) {
+                        promptSeed[key] = state.character_info[key] ?? (key === "secondary_style" ? null : "");
+                    }
+                    state.prompt_modes[mode] = promptSeed;
+                    applyPromptModeToFields(mode);
+                    syncGenerationControls();
+                    refreshGenerationModeUI();
+                    syncBackgroundForGenerationMode();
+                    return true;
+                };
+
                 let currentInitializationSelection = beginCharacterRequest();
                 const beginCharacterWizardRequest = createRequestGuard(node);
                 const loadChar = async (n, skipInfoLoad = false, transition = "switch") => {
@@ -4791,6 +4837,8 @@ app.registerExtension({
                             }
                             state.character = n;
                             restoredWidgetInfoCharacter = null;
+                            const storedGeneration = i[CHARACTER_INFO_PROFILE_KEY] || null;
+                            if (storedGeneration) delete i[CHARACTER_INFO_PROFILE_KEY];
                             for (const key of Object.keys(state.character_info)) delete state.character_info[key];
                             Object.assign(state.character_info, getDefaultCharacterInfo(), { name: n }, i);
                             syncBackgroundForGenerationMode(true);
@@ -4816,6 +4864,12 @@ app.registerExtension({
                             for (const key of STYLE_PROMPT_KEYS) state.prompt_modes[promptMode][key] = state.character_info[key] ?? (key === "secondary_style" ? null : "");
                             state.prompt_defaults_version = PROMPT_DEFAULTS_VERSION;
                             applyPromptModeToFields((state.gen_settings.generation_mode || "illustrious").toLowerCase());
+
+                            // The stored profile is authoritative: it says which model, LoRAs
+                            // and sampler produced this character's sprites. It rides along
+                            // with the metadata (one atomic snapshot) and must not be kept in
+                            // character_info, which is what gets written back to the config.
+                            applyStoredGenerationSettings(storedGeneration);
                         }
 
                         // Commit selection only after metadata has been read successfully.
