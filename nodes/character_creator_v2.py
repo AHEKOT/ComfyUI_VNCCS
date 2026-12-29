@@ -784,6 +784,20 @@ def _storable_gen_settings(gen_settings):
     return {"generation_mode": mode, "mode_settings": stored}
 
 
+# Carried alongside character_info by /vnccs/character_info so the UI receives the
+# character and the profile that rendered it in one atomic snapshot. The front end
+# strips this key before treating the payload as character fields.
+CHARACTER_INFO_PROFILE_KEY = "_gen_settings"
+
+
+def _character_info_payload(config):
+    info = dict(config.get("character_info") or {})
+    stored = config.get("gen_settings")
+    if isinstance(stored, dict):
+        info[CHARACTER_INFO_PROFILE_KEY] = stored
+    return info
+
+
 def _write_character_config(character_name, info, gen_settings):
     """Persist a character's authored fields plus the profile that rendered it."""
     character_path = character_dir(character_name)
@@ -1777,7 +1791,7 @@ if server:
                     config = load_config(name, strict=True)
                     if config is None:
                         return None
-                    return config.get("character_info", {})
+                    return _character_info_payload(config)
             snapshot = await asyncio.to_thread(read_profile)
             if snapshot is None:
                 return web.json_response({"error": "Character not found"}, status=404)
