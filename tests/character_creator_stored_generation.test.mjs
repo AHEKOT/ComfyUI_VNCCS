@@ -53,7 +53,7 @@ const setup = () => {
         syncBackgroundForGenerationMode() {},
     });
     vm.runInContext(`${guards}\n${restoreBlock}\nglobalThis.applyStored = applyStoredGenerationSettings;`, context);
-    return { state, applied, apply: stored => context.applyStored(stored) };
+    return { state, applied, apply: (stored, prompts) => context.applyStored(stored, prompts) };
 };
 
 const storedProfile = () => ({
@@ -100,4 +100,57 @@ test("characters without a profile are left alone", () => {
         assert.equal(h.state.gen_settings.generation_mode, "qi2");
         assert.deepEqual(h.applied, []);
     }
+});
+
+const storedPrompts = () => ({
+    illustrious: {
+        aesthetics: "masterpiece, best quality, score_7",
+        negative_prompt: "authored negative",
+        style: "anima_artist_87540",
+        style_prompt: "flat shading, thick outlines",
+        style_label: "Anima Artist",
+    },
+    qi2: { aesthetics: "", negative_prompt: "blurry", style: "none" },
+});
+
+test("a stored prompt profile supplies the restored mode's style", () => {
+    const h = setup();
+    assert.equal(h.apply(storedProfile(), storedPrompts()), true);
+    const prompts = h.state.prompt_modes.illustrious;
+    assert.equal(prompts.style, "anima_artist_87540");
+    assert.equal(prompts.style_prompt, "flat shading, thick outlines");
+    assert.equal(prompts.style_label, "Anima Artist");
+    assert.equal(prompts.aesthetics, "masterpiece, best quality, score_7");
+    assert.equal(prompts.negative_prompt, "authored negative");
+});
+
+test("every stored prompt mode is kept, not just the active one", () => {
+    const h = setup();
+    h.apply(storedProfile(), storedPrompts());
+    assert.equal(h.state.prompt_modes.qi2.negative_prompt, "blurry");
+});
+
+test("a stored prompt profile is not overwritten by character_info", () => {
+    const h = setup();
+    h.state.character_info.style = "none";
+    h.state.character_info.aesthetics = "stale aesthetics";
+    h.apply(storedProfile(), storedPrompts());
+    assert.equal(h.state.prompt_modes.illustrious.style, "anima_artist_87540");
+    assert.equal(h.state.prompt_modes.illustrious.aesthetics, "masterpiece, best quality, score_7");
+});
+
+test("characters without stored prompts still seed from character_info", () => {
+    const h = setup();
+    h.state.character_info.style = "custom_style_id";
+    h.state.character_info.style_prompt = "from character info";
+    assert.equal(h.apply(storedProfile()), true);
+    assert.equal(h.state.prompt_modes.illustrious.style, "custom_style_id");
+    assert.equal(h.state.prompt_modes.illustrious.style_prompt, "from character info");
+    assert.equal(h.state.prompt_modes.illustrious.aesthetics, "masterpiece");
+});
+
+test("a mode with junk in the prompt block is ignored", () => {
+    const h = setup();
+    assert.equal(h.apply(storedProfile(), { "not-a-mode": { style: "x" } }), true);
+    assert.equal(h.state.prompt_modes["not-a-mode"], undefined);
 });

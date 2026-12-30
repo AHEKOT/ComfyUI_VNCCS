@@ -1438,9 +1438,10 @@ app.registerExtension({
                             throw new Error(`Invalid character metadata for '${character}'`);
                         }
                         const changed = character !== originalCharacter;
-                        // The Character Creator rides its generation profile along in this
-                        // response; it is not a character field, so never merge it here.
+                        // The Character Creator rides its generation and prompt profiles along
+                        // in this response; they are not character fields, never merge them.
                         delete info._gen_settings;
+                        delete info._prompt_modes;
                         state.character_info = {
                             ...(changed ? defaultState.character_info : state.character_info),
                             ...info,
