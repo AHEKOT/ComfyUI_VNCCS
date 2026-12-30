@@ -785,9 +785,33 @@ def _storable_gen_settings(gen_settings):
 
 
 # Carried alongside character_info by /vnccs/character_info so the UI receives the
-# character and the profile that rendered it in one atomic snapshot. The front end
-# strips this key before treating the payload as character fields.
+# character and the profiles that authored it in one atomic snapshot. The front end
+# strips these keys before treating the payload as character fields.
 CHARACTER_INFO_PROFILE_KEY = "_gen_settings"
+CHARACTER_INFO_PROMPT_KEY = "_prompt_modes"
+
+# Style and prompt fields a mode owns. Mirrors STYLE_PROMPT_KEYS plus the aesthetics
+# and negative prompt in web/vnccs_character_creator_v2.js; keep them in step.
+PROMPT_MODE_KEYS = ("aesthetics", "negative_prompt", "style", "custom_style", "style_prompt",
+                    "style_label", "style_description", "style_reference", "secondary_style")
+
+
+def _storable_prompt_modes(prompt_modes):
+    """The per-mode style and prompt fields, without anything the UI derives.
+
+    character_info only records the fields of whichever mode happened to be active,
+    so a character authored with a particular style lost it on the next load. These
+    are settings the UI already tracks per mode; they belong in the config.
+    """
+    stored = {}
+    if not isinstance(prompt_modes, dict):
+        return stored
+    for name, profile in prompt_modes.items():
+        normalized = str(name).lower()
+        if normalized not in GENERATION_SETTING_KEYS or not isinstance(profile, dict):
+            continue
+        stored[normalized] = {key: profile[key] for key in PROMPT_MODE_KEYS if key in profile}
+    return stored
 
 
 def _character_info_payload(config):
@@ -795,11 +819,14 @@ def _character_info_payload(config):
     stored = config.get("gen_settings")
     if isinstance(stored, dict):
         info[CHARACTER_INFO_PROFILE_KEY] = stored
+    prompts = config.get("prompt_modes")
+    if isinstance(prompts, dict) and prompts:
+        info[CHARACTER_INFO_PROMPT_KEY] = prompts
     return info
 
 
-def _write_character_config(character_name, info, gen_settings):
-    """Persist a character's authored fields plus the profile that rendered it."""
+def _write_character_config(character_name, info, gen_settings, prompt_modes=None):
+    """Persist a character's authored fields plus the profiles that rendered it."""
     character_path = character_dir(character_name)
     with character_storage_lock(character_path):
         config = load_config(character_name, strict=True)
@@ -817,6 +844,10 @@ def _write_character_config(character_name, info, gen_settings):
         info["seed"] = gen_settings.get("seed", 0)
         config["character_info"] = {**config.get("character_info", {}), **info}
         config["gen_settings"] = _storable_gen_settings(gen_settings)
+        # Only rewrite the prompt profiles when the caller supplied them, so a caller
+        # that does not carry them cannot wipe what is already stored.
+        if prompt_modes is not None:
+            config["prompt_modes"] = _storable_prompt_modes(prompt_modes)
         config["character_path"] = character_path
         if "costumes" not in config:
             config["costumes"] = {}
@@ -2484,7 +2515,7 @@ class CharacterCreatorV2:
         character_path = character_dir(character_name)
         sheets_path = sheets_dir(character_name) # Uses default "Naked", "neutral", "sheet_neutral"
         faces_path = faces_dir(character_name)   # Uses default "Naked", "neutral", "face_neutral"
-        _write_character_config(character_name, info, gen_settings)
+        _write_character_config(character_name, info, gen_settings, data.get("prompt_modes"))
 
 
         generation_mode = str(gen_settings.get("generation_mode", "illustrious")).lower()
