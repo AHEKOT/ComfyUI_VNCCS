@@ -17,6 +17,8 @@
 
 ## Characters and Clothes
 
+- **Character Creator** now saves the generation profile with the character: mode, checkpoint, text encoder, VAE, LoRA stack and strengths, sampler, scheduler, steps, CFG and the seed that was used. Opening a character switches the UI back to that profile, so a character authored on Illustrious no longer reopens on Qwen with default sampling and no LoRAs. Characters saved before this change keep their current behaviour until they are generated again.
+- **Character Creator** now also saves the per-mode style and prompt settings (aesthetics, negative prompt, style selection and its custom fields) instead of only the mode that was active. Selecting a character brings back the style it was authored with, per mode, rather than that mode's stock defaults.
 - **Character Creator** and **Clothes Designer** now remember the pose number from the sprite filename. Removing an earlier pose no longer shifts the saved reference to a different image. Older drafts that store only a list position still load.
 - **Character Cloner** now distinguishes a missing upload, a deleted file, an unreadable image, and a reference belonging to another character.
 - **Clothes Designer** keeps browser drafts separate by workflow. Costumes such as `Red Dress` and `Red_Dress` now have distinct preview caches.
