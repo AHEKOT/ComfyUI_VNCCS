@@ -375,7 +375,7 @@ test("restored sampling controls display backend values without rewriting author
         ["QI2", "", 0, 25, 0],
         ["QI2", 2.9, " +.5 ", 2, 0.5],
         ["Klein9b", null, null, 4, 1],
-        ["MiniMaxH3", null, null, 8, 1],
+        ["MiniMaxH3", null, null, 6, 1],
     ]) {
         const { widget, context, serialized } = setup({ active_kind: kind, model_params: { steps, cfg } });
         const original = serialized.value;
@@ -427,8 +427,7 @@ test("restored empty sampler settings show the effective family defaults", () =>
             widget._schedulers = ["normal", "simple"];
             const elements = installNumericDom(context);
             widget._renderModelSamplerParams();
-            assert.equal(elements.find(element => element.id === "vnccs-cc-sampler").value,
-                kind === "MiniMaxH3" ? "res_multistep" : "euler");
+            assert.equal(elements.find(element => element.id === "vnccs-cc-sampler").value, "euler");
             assert.equal(elements.find(element => element.id === "vnccs-cc-scheduler").value, "simple");
             assert.equal(serialized.value, original);
             widget._modelParamsSave({ cfg: 2 });
@@ -551,12 +550,12 @@ test("H3 restoration keeps backend sampling defaults and authored step counts", 
         const original = serialized.value;
         widget.restoreState();
         assert.equal(serialized.value, original);
-        assert.equal(widget._currentModelParams().steps, steps ?? 8);
-        assert.equal(widget._currentModelParams().sampler, "res_multistep");
+        assert.equal(widget._currentModelParams().steps, steps ?? 6);
+        assert.equal(widget._currentModelParams().sampler, "euler");
         widget._modelParamsSave({ cfg: 2 });
         const saved = JSON.parse(serialized.value);
-        assert.equal(saved.model_params.steps, steps ?? 8);
-        assert.equal(saved.model_params_by_kind.MiniMaxH3.steps, steps ?? 8);
+        assert.equal(saved.model_params.steps, steps ?? 6);
+        assert.equal(saved.model_params_by_kind.MiniMaxH3.steps, steps ?? 6);
         assert.equal(saved.model_params.cfg, 2);
     }
 });
@@ -569,8 +568,8 @@ test("switching to H3 serializes the same defaults shown after restoration", () 
     widget._setActiveKind("MiniMaxH3");
     const saved = JSON.parse(serialized.value);
     assert.equal(saved.selected_models["MiniMaxH3:unet"], "H3");
-    assert.equal(saved.model_params.steps, 8);
-    assert.equal(saved.model_params.sampler, "res_multistep");
+    assert.equal(saved.model_params.steps, 6);
+    assert.equal(saved.model_params.sampler, "euler");
 });
 
 for (const value of ["{}", ""]) {

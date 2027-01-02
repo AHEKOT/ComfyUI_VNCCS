@@ -30,7 +30,7 @@ def test_pose_references_use_white_for_qi2_and_selected_background_for_other_mod
         pose = character.clone()
     pipe = SimpleNamespace(lora_entries=[], lora_states=[])
     values = {
-        "model": "model", "clip": "clip", "vae": "vae", "audio_vae": "audio",
+        "model": "model", "clip": "clip", "vae": "vae",
         "model_kind": kind, "seed": 1, "steps": 4, "cfg": 1.0,
         "sampler": "euler", "scheduler": "simple",
     }
@@ -53,8 +53,8 @@ def test_pose_references_use_white_for_qi2_and_selected_background_for_other_mod
             references.append(kwargs["images"]["image_2"])
         elif name == "VNCCS_Flux_Klein_Encoder":
             references.append(kwargs["image2"])
-        elif name == "MiniMaxH3ReferenceToVideo":
-            references.append(kwargs["ref_images"]["ref_image_2"])
+        elif name == "MiniMaxH3ImageConditioning":
+            references.append(kwargs["images"]["image_2"])
         else:
             raise AssertionError(name)
         raise EncodingReached()
@@ -110,54 +110,43 @@ def test_remove_clothes_prepares_white_reference_only_for_qi2(monkeypatch, kind,
     assert torch.equal(image, original)
 
 
-def test_h3_body_preparation_uses_clothes_lora_and_returns_one_frame(monkeypatch):
+def test_h3_image_body_preparation_uses_base_model_and_image_vae(monkeypatch):
     node = cg.VNCCS_CharacterGenerator()
     image = torch.zeros(1, 96, 64, 3)
-    decoded = torch.rand(5, 96, 64, 3)
+    decoded = torch.rand(1, 96, 64, 3)
     pipe = SimpleNamespace(
-        model="model", clip="clip", vae="vae", audio_vae="audio",
-        model_entry={"kind": "MiniMaxH3"}, seed_int=17, sample_steps=8,
-        cfg=1.0, denoise=1.0, sampler_name="res_multistep", scheduler="simple",
+        model="model", clip="clip", vae="vae",
+        model_entry={"kind": "MiniMaxH3"}, seed_int=17, sample_steps=6,
+        cfg=1.0, denoise=1.0, sampler_name="euler", scheduler="simple",
     )
     calls = []
-    applied = []
     events = []
-    released = []
-    clothes_model = SimpleNamespace(
-        detach=lambda: released.append("detach"),
-        cleanup=lambda: released.append("cleanup"),
-    )
     monkeypatch.setattr(node, "_emit", lambda *args, **kwargs: events.append((args, kwargs)))
-    monkeypatch.setattr(node, "_apply_lora_to_model", lambda model, clip, pipe, lora, stage:
-                        applied.append((lora, stage)) or clothes_model)
+    monkeypatch.setattr(node, "_apply_lora_to_model", lambda *args: pytest.fail("Unexpected Clothes Core LoRA"))
     monkeypatch.setattr(cg, "VNCCS_MaskExtractor", type("MaskExtractor", (), {"fill_alpha_with_color": staticmethod(lambda x, background_color="Green": (x,))}))
 
     def call(name, **kwargs):
         calls.append((name, kwargs))
-        if name == "MiniMaxH3ReferenceToVideo":
+        if name == "MiniMaxH3ImageConditioning":
             return "conditioning", "latent"
         if name == "VAEDecode":
             assert kwargs["samples"]["samples"].shape == (1, 24, 1, 4, 4)
             return (decoded,)
-        if name == "SamplerCustomAdvanced":
-            return ({"samples": torch.rand(1, 24, 2, 4, 4)},)
-        assert name != "KSampler"
-        return (name,)
+        if name == "KSampler":
+            return ({"samples": torch.rand(1, 24, 1, 4, 4)},)
+        raise AssertionError(name)
 
     monkeypatch.setattr(cg, "_call_comfy_node", call)
-    lora = {"name": "VNCCS Clothes Core MiniMaxH3", "exists": True}
     prompt = "Keep the original character.\nUse the requested outfit."
-    result = node._run_remove_clothes(image, pipe, {"target_size": 1536, "prompt": prompt}, lora)
-    encoding = dict(calls)["MiniMaxH3ReferenceToVideo"]
+    result = node._run_remove_clothes(image, pipe, {"target_size": 1536, "prompt": prompt})
+    encoding = dict(calls)["MiniMaxH3ImageConditioning"]
     assert encoding["prompt"] == prompt
-    assert encoding["audio_vae"] == "audio"
-    assert encoding["ref_images"]["ref_image_1"] is image
+    assert encoding["vae"] == "vae"
+    assert encoding["images"]["image_1"] is image
     assert encoding["width"] * encoding["height"] == pytest.approx(1536 * 1024, rel=0.05)
-    assert applied == [(lora, "Remove Clothes")]
-    assert dict(calls)["BasicScheduler"]["model"] is clothes_model
-    assert released == ["detach", "cleanup"]
-    assert dict(calls)["RandomNoise"]["noise_seed"] == 17
-    assert torch.equal(result, decoded[:1])
+    assert dict(calls)["KSampler"]["model"] is pipe.model
+    assert dict(calls)["KSampler"]["seed"] == 17
+    assert torch.equal(result, decoded)
     assert result.untyped_storage().nbytes() == result.numel() * result.element_size()
     assert [kwargs["current"] for _, kwargs in events] == [0, 1, 0, 1, 0, 1]
 
@@ -308,10 +297,10 @@ def test_preview_cache_reuses_only_unchanged_model_assets(designer_run, change):
         assert len(seeds) == 3
 
 
-def test_h3_clothes_catalog_entry_is_resolved():
+def test_h3_image_ignores_legacy_clothes_adapter():
     pipe = SimpleNamespace(model_entry={"kind": "minimaxh3"}, lora_entries=[{
         "name": "VNCCS Clothes Core MiniMaxH3", "kind": "MiniMaxH3",
         "local_path": "models/loras/MiniMax/ClothesCore.safetensors",
     }])
-    assert cd._resolve_pipe_clothes_core_lora(pipe) == "MiniMax/ClothesCore.safetensors"
-    assert cg.VNCCS_CharacterGenerator()._find_clothes_lora(pipe)["name"] == "VNCCS Clothes Core MiniMaxH3"
+    assert cd._resolve_pipe_clothes_core_lora(pipe) == ""
+    assert cg.VNCCS_CharacterGenerator()._find_clothes_lora(pipe) is None

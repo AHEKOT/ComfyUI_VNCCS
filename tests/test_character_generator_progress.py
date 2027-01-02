@@ -14,7 +14,7 @@ from nodes import character_generator as cg
 def generator(monkeypatch):
     node = cg.VNCCS_CharacterGenerator()
     values = {
-        "clip": "clip", "vae": "vae", "audio_vae": "audio_vae", "model": "model",
+        "clip": "clip", "vae": "vae", "model": "model",
         "seed": 42, "steps": 4, "cfg": 1.0, "sampler": "euler", "scheduler": "simple",
         "model_kind": "qi2",
     }
@@ -41,9 +41,8 @@ def test_pose_progress_tracks_each_phase_and_item(generator, monkeypatch, kind, 
     calls = []
     phases = {
                 "VNCCS_Flux_Klein_Encoder": "Encoding poses",
-        "MiniMaxH3ReferenceToVideo": "Encoding poses",
+        "MiniMaxH3ImageConditioning": "Encoding poses",
         "KSampler": "Sampling poses",
-        "SamplerCustomAdvanced": "Sampling poses",
         "VAEDecodeTiled": "Decoding poses",
         "VAEDecode": "Decoding poses",
         "ProbeEncode": "Encoding poses",
@@ -69,10 +68,10 @@ def test_pose_progress_tracks_each_phase_and_item(generator, monkeypatch, kind, 
             calls.append(class_name)
         if class_name in {"VNCCS_Flux_Klein_Encoder", "ProbeEncode"}:
             return "positive", "negative", "latent"
-        if class_name == "MiniMaxH3ReferenceToVideo":
-            return "positive", {"samples": torch.zeros(1, 24, 2, 4, 4)}
-        if class_name == "SamplerCustomAdvanced":
-            return ({"samples": torch.zeros(1, 24, 2, 4, 4)},)
+        if class_name == "MiniMaxH3ImageConditioning":
+            return "positive", {"samples": torch.zeros(1, 24, 1, 4, 4)}
+        if class_name == "KSampler" and kind == "minimaxh3":
+            return ({"samples": torch.zeros(1, 24, 1, 4, 4)},)
         if class_name in {"VAEDecodeTiled", "VAEDecode", "ProbeDecode"}:
             if kind == "minimaxh3":
                 assert kwargs["samples"]["samples"].shape == (1, 24, 1, 4, 4)

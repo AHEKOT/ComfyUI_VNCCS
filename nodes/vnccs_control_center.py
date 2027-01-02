@@ -2,7 +2,6 @@ from ..operation_logger import log_event, log_stage, logged_operation, record_pi
 
 from .preview_runtime import run_preview_job
 from .runtime_cleanup import inference_stage
-from .h3_still import h3_runtime_status, require_h3_still_support
 from .progress_state import _valid_scope
 import json
 import math
@@ -91,8 +90,6 @@ _PIPELINE_LOCAL_LORAS = {
     "qwen image 2.1 viggle turbo",
     "vnccs clothes core klein9b",
     "vnccs pose studio klein9b",
-    "h3_posestudio",
-    "minimax h3 pose studio",
 }
 _FOLDER_MAP = {
     "unet": ["unet", "diffusion_models"],
@@ -833,20 +830,6 @@ def _without_gan_upscalers(config):
     return result
 
 
-def _active_h3_catalog(config):
-    """Expose H3 Image under the existing MiniMaxH3 tab, without mixing in Ref2VA weights."""
-    if not any(_entry_kind(e) == "minimaxh3image" for e in config.get("models", [])):
-        return config
-    result = dict(config)
-    for category in ("models", "clip", "vae", "lora"):
-        result[category] = [
-            {**entry, "kind": "minimaxh3", "h3_image": True} if _entry_kind(entry) == "minimaxh3image" else entry
-            for entry in config.get(category, [])
-            if _entry_kind(entry) != "minimaxh3" or category == "clip" or entry.get("custom")
-        ]
-    return result
-
-
 def _get_cc_config(repo_id, prefer_remote=False):
     cached = _CC_CONFIG_CACHE.get(repo_id)
     now = time.time()
@@ -882,25 +865,24 @@ def _get_cc_config(repo_id, prefer_remote=False):
                 packaged = json.load(handle)
             data = dict(data)
             for category in ("models", "clip", "vae", "lora"):
-                remote_entries = [e for e in data.get(category, []) if _entry_kind(e) != "qie2511"]
-                if category == "models" and any(_entry_kind(e) == "minimaxh3image" for e in packaged.get("models", [])):
-                    remote_entries = [e for e in remote_entries if _entry_kind(e) != "minimaxh3image"]
-                if category == "clip" and any(e.get("hf_repo") == "Comfy-Org/MiniMax-H3-Image" for e in packaged.get("clip", [])):
-                    remote_entries = [e for e in remote_entries if _entry_kind(e) != "minimaxh3"]
+                # Keep the pinned H3 Image bundle together when refreshing older catalogs.
+                remote_entries = [
+                    e for e in data.get(category, [])
+                    if _entry_kind(e) not in {"qie2511", "minimaxh3", "minimaxh3image"}
+                ]
                 names = {e.get("name") for e in remote_entries}
                 additions = [
                     e for e in packaged.get(category, [])
-                    if _entry_kind(e) in {"qi2", "ideogram4.6", "minimaxh3", "minimaxh3image"} and e.get("name") not in names
+                    if _entry_kind(e) in {"qi2", "ideogram4.6", "minimaxh3"} and e.get("name") not in names
                 ]
                 data[category] = remote_entries + additions if category == "models" else additions + remote_entries
-    active = _active_h3_catalog(data)
     # An older remote response must not undo a newer refresh on disk or in memory.
     with _CC_CONFIG_SYNC_LOCK:
         if _CC_CONFIG_REQUESTS.get(repo_id) is request_id:
             if source == "huggingface":
                 _sync_packaged_cc_config(repo_id, data)
-            _CC_CONFIG_CACHE[repo_id] = {"ts": now, "data": active, "source": source}
-    return _dedupe_config_by_name(_merge_custom_loras(active))
+            _CC_CONFIG_CACHE[repo_id] = {"ts": now, "data": data, "source": source}
+    return _dedupe_config_by_name(_merge_custom_loras(data))
 
 
 def _get_cc_config_source(repo_id):
@@ -1278,17 +1260,6 @@ def _filter_entries_by_kind(entries, kind):
     )
 
 
-def _is_audio_vae_entry(entry):
-    entry = entry or {}
-    role = _normalize_meta_value(entry.get("vae_role") or entry.get("role"))
-    entry_type = _entry_type(entry).replace("_", "").replace("-", "")
-    identity = " ".join([
-        str(entry.get("name", "")),
-        str(entry.get("local_path", "")),
-    ]).lower()
-    return role == "audio" or entry_type == "audiovae" or "audio_vae" in identity or "audio vae" in identity
-
-
 def _model_file_signature(full_path):
     try:
         stat = os.stat(full_path)
@@ -1479,9 +1450,7 @@ def _load_vae(vae_entries, selected_name):
             return load_flux2_klein_rgba_vae(full_path)
         sd, metadata = comfy.utils.load_torch_file(full_path, return_metadata=True)
         return comfy.sd.VAE(sd=sd, metadata=metadata)
-    slot = "audio_vae" if _is_audio_vae_entry(entry) else "vae"
-    return _cached_model_asset(slot, (full_path,), (rgba,), load,
-                               role="Audio VAE" if slot == "audio_vae" else "VAE",
+    return _cached_model_asset("vae", (full_path,), (rgba,), load, role="VAE",
                                loader="VNCCS Load VAE (RGBA)" if rgba else "ComfyUI VAE")
 
 
@@ -1923,11 +1892,10 @@ threading.Thread(target=_download_worker_loop, daemon=True).start()
 
 
 class VNCCSPipeProxy:
-    def __init__(self, model, clip, vae, audio_vae=None):
+    def __init__(self, model, clip, vae):
         self.model = model
         self.clip = clip
         self.vae = vae
-        self.audio_vae = audio_vae
         self.pos = None
         self.neg = None
         self.seed_int = 0
@@ -2018,7 +1986,6 @@ class VNCCS_ControlCenter:
                 "model": ("MODEL",),
                 "clip": ("CLIP",),
                 "vae": ("VAE",),
-                "audio_vae": ("VAE",),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -2033,14 +2000,13 @@ class VNCCS_ControlCenter:
     CATEGORY = "VNCCS/manager"
 
     @logged_operation("ControlCenter", "load_pipeline")
-    def execute(self, repo_id, node_state="{}", model=None, clip=None, vae=None, audio_vae=None, unique_id=None):
+    def execute(self, repo_id, node_state="{}", model=None, clip=None, vae=None, unique_id=None):
         pipe = _build_control_center_pipe(
             repo_id,
             node_state,
             custom_model=model,
             custom_clip=clip,
             custom_vae=vae,
-            custom_audio_vae=audio_vae,
         )
         if unique_id is not None:
             scope = _parse_control_center_state(node_state).get("preview_scope")
@@ -2060,7 +2026,7 @@ def _control_center_selection(repo_id, node_state):
         raise RuntimeError("[VNCCS Control Center] Invalid node_state; repair the saved workflow before running.") from exc
 
     active_kind = str(state.get("active_kind", "") or "").strip()
-    if not active_kind and str(state.get("selected_model", "")).startswith(("MiniMax H3 Ref2VA ", "MiniMax H3 Image ")):
+    if not active_kind and str(state.get("selected_model", "")).startswith("MiniMax H3 "):
         active_kind = "MiniMaxH3"
         state = {**state, "active_kind": active_kind}
     if active_kind.lower() == "qie2511" or state.get("unsupported_model_kind") == "QIE2511":
@@ -2093,16 +2059,13 @@ def _control_center_selection(repo_id, node_state):
         selection_kind = _normalize_model_kind(active_kind) or _entry_kind(model_entry)
         if not selection_kind and model_entry is None:
             selection_kind = "qi2"
-        if selection_kind == "minimaxh3" and selected_type in {"", "unet"}:
-            image_model = next((entry for entry in config.get("models", []) if entry.get("h3_image")), None)
-            if image_model and not (model_entry or {}).get("h3_image"):
-                model_entry = image_model
-        if selection_kind == "ideogram4.6" and selected_type in {"", "unet"}:
+        if selection_kind in {"minimaxh3", "ideogram4.6"} and selected_type in {"", "unet"}:
             if not model_entry or _entry_kind(model_entry) != selection_kind:
                 model_entry = next((entry for entry in config.get("models", [])
                                     if _entry_kind(entry) == selection_kind and _entry_type(entry) == "unet"), None)
             if not model_entry:
-                raise RuntimeError("[VNCCS Control Center] No Ideogram 4.6 UNet in the catalog.")
+                family = "MiniMax H3 Image" if selection_kind == "minimaxh3" else "Ideogram 4.6"
+                raise RuntimeError(f"[VNCCS Control Center] No {family} UNet in the catalog.")
         if selection_kind == "qi2" and selected_type in {"", "gguf", "unet"}:
             selected_type = "unet"
             if not model_entry or _entry_type(model_entry) != "unet" or _entry_kind(model_entry) != "qi2":
@@ -2131,7 +2094,6 @@ def _control_center_selection(repo_id, node_state):
     model_kind = _entry_kind(model_entry) or _normalize_model_kind(active_kind)
     if model_kind == "qie2511":
         raise RuntimeError("[VNCCS Control Center] QIE2511 is no longer supported. Select a QI2 model.")
-    selected_audio_vae_name = ""
     if selected_type in {"custom", "checkpoint"}:
         all_clip_names = []
         first_vae_name = ""
@@ -2139,18 +2101,7 @@ def _control_center_selection(repo_id, node_state):
         compatible_clips = _filter_entries_by_kind(config.get("clip", []), model_kind)
         compatible_vaes = _filter_entries_by_kind(config.get("vae", []), model_kind)
         all_clip_names = [entry["name"] for entry in compatible_clips]
-        if model_kind == "minimaxh3" and not (model_entry or {}).get("h3_image"):
-            video_vaes = [entry for entry in compatible_vaes if not _is_audio_vae_entry(entry)]
-            audio_vaes = [entry for entry in compatible_vaes if _is_audio_vae_entry(entry)]
-            if not video_vaes or not audio_vaes:
-                raise RuntimeError(
-                    "[VNCCS Control Center] MiniMax H3 requires both video and audio VAE entries. "
-                    "Mark the audio entry with vae_role='audio', role='audio', or type='AudioVAE'."
-                )
-            first_vae_name = video_vaes[0]["name"]
-            selected_audio_vae_name = audio_vaes[0]["name"]
-        else:
-            first_vae_name = compatible_vaes[0]["name"] if compatible_vaes else ""
+        first_vae_name = compatible_vaes[0]["name"] if compatible_vaes else ""
     active = {item.get("name") for item in loras if item.get("auto_apply")}
     adapters = []
     for entry in config.get("lora", []):
@@ -2163,7 +2114,7 @@ def _control_center_selection(repo_id, node_state):
             adapters.append(entry)
     adapter_names = {entry.get("name") for entry in adapters}
     clips = [entry for entry in config.get("clip", []) if entry.get("name") in all_clip_names]
-    vaes = [entry for entry in config.get("vae", []) if entry.get("name") in {first_vae_name, selected_audio_vae_name}]
+    vaes = [entry for entry in config.get("vae", []) if entry.get("name") == first_vae_name]
     cache_key = {
         "model": model_entry, "clips": clips, "vaes": vaes, "type_settings": type_settings,
         "lora_entries": adapters, "lora_states": [item for item in loras if item.get("name") in adapter_names],
@@ -2172,7 +2123,7 @@ def _control_center_selection(repo_id, node_state):
     }
     return {"state": state, "config": config, "params": model_params, "kind": model_kind,
             "type": selected_type, "clip_names": all_clip_names, "vae_name": first_vae_name,
-            "audio_name": selected_audio_vae_name, "loras": loras, "cache_key": cache_key}
+            "loras": loras, "cache_key": cache_key}
 
 
 @inference_stage()
@@ -2183,7 +2134,6 @@ def _build_control_center_pipe(
     custom_model=None,
     custom_clip=None,
     custom_vae=None,
-    custom_audio_vae=None,
 ):
     selection = _control_center_selection(repo_id, node_state)
     state, config = selection["state"], selection["config"]
@@ -2191,12 +2141,7 @@ def _build_control_center_pipe(
     cache_key = selection["cache_key"]
     model_entry, type_settings = cache_key["model"], cache_key["type_settings"]
     all_clip_names, first_vae_name = selection["clip_names"], selection["vae_name"]
-    selected_audio_vae_name, loras = selection["audio_name"], selection["loras"]
-    h3_image = model_kind == "minimaxh3" and (model_entry or {}).get("h3_image")
-    if model_kind == "minimaxh3" and not h3_image:
-        require_h3_still_support()
-        if selected_type == "custom" and custom_audio_vae is None:
-            raise RuntimeError("[VNCCS Control Center] Custom MiniMax H3 audio VAE input is not connected.")
+    loras = selection["loras"]
     model, clip, vae = _load_model_block(
         model_entry,
         selected_type,
@@ -2208,9 +2153,6 @@ def _build_control_center_pipe(
         custom_clip=custom_clip,
         custom_vae=custom_vae,
     )
-    audio_vae = custom_audio_vae if selected_type == "custom" and not h3_image else None
-    if selected_audio_vae_name:
-        audio_vae = _load_vae(config.get("vae", []), selected_audio_vae_name)
     if selected_type != "custom":
         # Clone request-owned patches and CLIP options while sharing native weights.
         model = model.clone() if hasattr(model, "clone") else model
@@ -2225,7 +2167,7 @@ def _build_control_center_pipe(
         model_entry=model_entry,
     )
 
-    pipe = VNCCSPipeProxy(model, clip, vae, audio_vae=audio_vae)
+    pipe = VNCCSPipeProxy(model, clip, vae)
     pipe.repo_id = repo_id
     pipe.lora_entries = list(config.get("lora", []) or [])
     pipe.lora_states = list(loras or [])
@@ -2248,12 +2190,12 @@ def _build_control_center_pipe(
         "dtype": cache_settings.get("dtype") if cache_settings.get("dtype") in {"default", "int8", "int4"} else QI2_CACHE_DEFAULTS["dtype"],
     }
 
-    default_steps = 8 if model_kind == "minimaxh3" else 25 if model_kind == "qi2" else DEFAULT_MODEL_STEPS
+    default_steps = 25 if model_kind == "qi2" else DEFAULT_MODEL_STEPS
     default_cfg = 3.0 if model_kind == "qi2" else DEFAULT_MODEL_CFG
     if model_kind == "qi2" and is_qi2_turbo_model(model_entry.get("local_path")):
         default_steps, default_cfg = 8, 1.0
-    default_sampler = "res_multistep" if model_kind == "minimaxh3" else None
-    if h3_image:
+    default_sampler = None
+    if model_kind == "minimaxh3":
         default_steps, default_sampler = 6, "euler"
     if model_kind == "ideogram4.6":
         default_steps, default_sampler = 12, "euler"
@@ -2778,7 +2720,6 @@ async def vnccs_module_status(request):
         key: dependency_status(spec)
         for key, spec in dependency_modules.items()
     }
-    result["comfyui"] = h3_runtime_status()
 
     return web.json_response(result)
 

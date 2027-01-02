@@ -55,7 +55,6 @@ except Exception:  # pragma: no cover
 from .runtime_cleanup import inference_stage, invoke_node
 from .runtime_model_download import ensure_runtime_model
 from . import h3_image
-from .h3_still import h3_still_samples, require_h3_still_support
 from .vnccs_pipe import VNCCS_Pipe
 from .vnccs_flux_klein_encoder import VNCCS_Flux_Klein_Encoder, _image_dimensions
 from .vnccs_control_center import (
@@ -293,7 +292,7 @@ def _call_comfy_node(class_name, **kwargs):
     if cls is None:
         cls = {"VNCCS_Flux_Klein_Encoder": VNCCS_Flux_Klein_Encoder}.get(class_name)
     if vnccs_node_id != "background_creator":
-        if class_name in {"TextEncodeQwenImage21", "MiniMaxH3ReferenceToVideo", "MiniMaxH3ImageConditioning"}:
+        if class_name in {"TextEncodeQwenImage21", "MiniMaxH3ImageConditioning"}:
             log_prompts(class_name, positive=kwargs.get("prompt"), negative=kwargs.get("negative_prompt"))
         elif class_name == "TextGenerate":
             options = kwargs.get("sampling_mode")
@@ -1055,11 +1054,7 @@ IDEOGRAM_POSE_GENERATION_LORA_NAME = "VNCCS Pose Studio Ideogram 4.6"
 CLOTHES_CORE_LORA_NAME = "VNCCS Clothes Core"
 KLEIN_POSE_GENERATION_LORA_NAME = "VNCCS Pose Studio Klein9b"
 KLEIN_CLOTHES_CORE_LORA_NAME = "VNCCS Clothes Core Klein9b"
-H3_POSE_GENERATION_LORA_NAME = "PoseStudio"
 NATIVE_BACKGROUND_PROMPT = "Transparent background with alpha channel."
-# The generator keeps only the first decoded frame. The reference workflow's
-# zero-second duration expression resolves to H3's minimum valid clip: 5 frames.
-H3_FRAME_COUNT = 5
 
 
 def _resolution_scale_value(value, default=1024, *, h3_image_mode=False):
@@ -1123,7 +1118,7 @@ class VNCCS_CharacterGenerator:
         if kind == "ideogram4.6":
             merged["pose_generation"]["target_size"] = merged["common"]["target_size"] = 3072
             merged["bg_remove"]["preset"] = "Native"
-        elif kind == "minimaxh3" and getattr(pipe, "audio_vae", None) is None:
+        elif kind == "minimaxh3":
             for section in ("common", "pose_generation", "remove_clothes"):
                 merged[section]["target_size"] = h3_image.DEFAULT_TARGET_SIZE
         for section, values in (data or {}).items():
@@ -1417,7 +1412,6 @@ class VNCCS_CharacterGenerator:
             "model": out[0],
             "clip": out[1],
             "vae": out[2],
-            "audio_vae": getattr(pipe, "audio_vae", None),
             "seed": int(out[5] or 0),
             "steps": int(out[6] or 1),
             "cfg": float(out[7] if out[7] is not None else 1.0),
@@ -1971,10 +1965,7 @@ class VNCCS_CharacterGenerator:
         elif model_kind == "ideogram4.6":
             name = IDEOGRAM_POSE_GENERATION_LORA_NAME
         elif model_kind == "minimaxh3":
-            image_mode = (getattr(pipe, "model_entry", None) or {}).get("h3_image")
-            name = H3_LUCID_DREAMS if image_mode or any(
-                entry.get("name") == H3_LUCID_DREAMS for entry in getattr(pipe, "lora_entries", []) or []
-            ) else H3_POSE_GENERATION_LORA_NAME
+            name = H3_LUCID_DREAMS
         elif model_kind == "klein9b":
             name = KLEIN_POSE_GENERATION_LORA_NAME
         else:
@@ -1990,7 +1981,7 @@ class VNCCS_CharacterGenerator:
     def _find_clothes_lora(self, pipe):
         entry = getattr(pipe, "model_entry", None) or {}
         kind = _entry_kind(entry) or str(getattr(pipe, "model_kind", "")).lower()
-        if kind == "ideogram4.6" or (kind == "minimaxh3" and entry.get("h3_image")):
+        if kind in {"ideogram4.6", "minimaxh3"}:
             return None
         info = self._find_lora(pipe, "ClothesCore")
         if info.get("custom") and not info.get("enabled"):
@@ -2146,18 +2137,6 @@ class VNCCS_CharacterGenerator:
         target_height = max(int(multiple), round(height * scale / multiple) * multiple)
         return int(target_width), int(target_height)
 
-    def _h3_first_frame_to_cpu(self, decoded):
-        decoded_items = self._image_list(decoded)
-        if not decoded_items:
-            raise RuntimeError("MiniMax H3 VAE decode returned no video frames.")
-        # A slice is a view and would keep the complete decoded video storage alive.
-        # Clone on CPU so only the required first frame survives this list item.
-        return decoded_items[0].detach().to(device="cpu").clone()
-
-    def _h3_decode(self, samples, vae):
-        decoded = _call_comfy_node("VAEDecode", samples=h3_still_samples(samples), vae=vae)[0]
-        return self._h3_first_frame_to_cpu(decoded)
-
     def _run_h3_pose_generation(
         self,
         pose_parts,
@@ -2175,21 +2154,13 @@ class VNCCS_CharacterGenerator:
         progress_total=None,
         align_image1=False,
     ):
-        audio_vae = pipe_values.get("audio_vae")
         if not pose_parts:
             raise RuntimeError("MiniMax H3 generation requires at least one pose image.")
 
         sampler_model = self._apply_pose_lora_to_model(
             pipe_values["model"], pipe_values["clip"], pipe, lora_info
         )
-        if audio_vae is not None:
-            require_h3_still_support()
-            sampler_object = _call_comfy_node("KSamplerSelect", sampler_name=sampler["sampler_name"])[0]
-            sigmas = _call_comfy_node(
-                "BasicScheduler", model=sampler_model, scheduler=sampler["scheduler"],
-                steps=sampler["steps"], denoise=sampler["denoise"],
-            )[0]
-        target_size = _resolution_scale_value(settings.get("target_size"), h3_image_mode=audio_vae is None)
+        target_size = _resolution_scale_value(settings.get("target_size"), h3_image_mode=True)
         character_parts = self._image_list(character_rgb)
         if not character_parts:
             raise RuntimeError("MiniMax H3 generation requires a character reference image.")
@@ -2218,20 +2189,12 @@ class VNCCS_CharacterGenerator:
             for pose_index, pose in enumerate(pose_parts):
                 pose_reference = self._image_list(pose)[0]
                 width, height = self._resolution_scale_dimensions(
-                    pose_reference, target_size, multiple=32, round_down=align_image1, h3_image_mode=audio_vae is None,
+                    pose_reference, target_size, multiple=32, round_down=align_image1, h3_image_mode=True,
                 )
-                if audio_vae is None:
-                    positive, latent = h3_image.encode(
-                        pipe_values["clip"], pipe_values["vae"], prompts[pose_index], width, height,
-                        (pose_reference, character_reference),
-                    )
-                else:
-                    positive, latent = _call_comfy_node(
-                        "MiniMaxH3ReferenceToVideo", clip=pipe_values["clip"], vae=pipe_values["vae"],
-                        audio_vae=audio_vae, prompt=prompts[pose_index], width=width, height=height,
-                        length=H3_FRAME_COUNT, ref_image_size="max",
-                        ref_images={"ref_image_1": pose_reference, "ref_image_2": character_reference},
-                    )
+                positive, latent = h3_image.encode(
+                    pipe_values["clip"], pipe_values["vae"], prompts[pose_index], width, height,
+                    (pose_reference, character_reference),
+                )
                 encoded_items.append((positive, latent))
                 del positive, latent
                 encoding_progress(len(encoded_items), total)
@@ -2239,7 +2202,7 @@ class VNCCS_CharacterGenerator:
             sampling_progress(0, total)
             for index, (positive, latent) in enumerate(encoded_items):
                 width, height = self._resolution_scale_dimensions(
-                    pose_parts[index], target_size, multiple=32, round_down=align_image1, h3_image_mode=audio_vae is None,
+                    pose_parts[index], target_size, multiple=32, round_down=align_image1, h3_image_mode=True,
                 )
                 self._log_stage(
                     unique_id, stage,
@@ -2249,18 +2212,7 @@ class VNCCS_CharacterGenerator:
                     processing_indices=[progress_start + index],
                 )
                 started_at = time.perf_counter()
-                if audio_vae is None:
-                    sampled = h3_image.sample(sampler_model, positive, latent, sampler)
-                else:
-                    guider = _call_comfy_node("BasicGuider", model=sampler_model, conditioning=positive)[0]
-                    noise = _call_comfy_node("RandomNoise", noise_seed=sampler["seed"])[0]
-                    log_stage("sampling", width=width, height=height, megapixels=target_size / 1024.0,
-                              **{**sampler, "cfg": None})
-                    sampled = _call_comfy_node(
-                        "SamplerCustomAdvanced", noise=noise, guider=guider, sampler=sampler_object,
-                        sigmas=sigmas, latent_image=latent,
-                    )[0]
-                    del guider, noise
+                sampled = h3_image.sample(sampler_model, positive, latent, sampler)
                 sampled_items.append(sampled)
                 encoded_items[index] = None
                 del positive, latent, sampled
@@ -2275,10 +2227,7 @@ class VNCCS_CharacterGenerator:
 
             decoding_progress(0, total)
             for index, sampled in enumerate(sampled_items):
-                if audio_vae is None:
-                    decoded_images.append(h3_image.decode(pipe_values["vae"], sampled))
-                else:
-                    decoded_images.append(self._h3_decode(sampled, pipe_values["vae"]))
+                decoded_images.append(h3_image.decode(pipe_values["vae"], sampled))
                 sampled_items[index] = None
                 del sampled
                 decoding_progress(index + 1, total)
@@ -2525,23 +2474,12 @@ class VNCCS_CharacterGenerator:
         encoding_progress(0, 1)
         prompt = settings.get("prompt", DEFAULT_WIDGET_DATA["remove_clothes"]["prompt"])
         is_h3 = self._is_h3_pipe(pipe_values)
-        image_mode = is_h3 and pipe_values.get("audio_vae") is None
-        if image_mode:
+        if is_h3:
             width, height = self._resolution_scale_dimensions(character_rgb, settings.get("target_size"), h3_image_mode=True)
             positive, latent = h3_image.encode(
                 pipe_values["clip"], pipe_values["vae"], prompt, width, height, (character_rgb,),
             )
             negative = positive
-        elif is_h3:
-            require_h3_still_support()
-            width, height = self._resolution_scale_dimensions(character_rgb, qwen_settings["target_size"])
-            positive, latent = _call_comfy_node(
-                "MiniMaxH3ReferenceToVideo",
-                clip=pipe_values["clip"], vae=pipe_values["vae"], audio_vae=pipe_values["audio_vae"],
-                prompt=prompt, width=width, height=height, length=H3_FRAME_COUNT,
-                ref_image_size="max", ref_images={"ref_image_1": character_rgb},
-            )
-            negative = None
         else:
             positive, negative, latent = self._encoder_call(
                 pipe_values, prompt, image1=character_rgb, qwen_settings=qwen_settings,
@@ -2549,7 +2487,7 @@ class VNCCS_CharacterGenerator:
         encoding_progress(1, 1)
 
         sampler_model = pipe_values["model"]
-        if not image_mode:
+        if not is_h3:
             sampler_model = self._apply_lora_to_model(
                 sampler_model, pipe_values["clip"], pipe, lora_info, "Remove Clothes",
             )
@@ -2559,23 +2497,8 @@ class VNCCS_CharacterGenerator:
                 sampler_model, turbo = self._qi2_prepare_model(sampler_model, pipe, pipe_values)
             self._validate_conditioning_for_model(pipe_values, positive, negative, "Remove Clothes")
             sampling_progress(0, 1)
-            if image_mode:
+            if is_h3:
                 sampled = h3_image.sample(sampler_model, positive, latent, sampler)
-            elif is_h3:
-                sampler_node = _call_comfy_node("KSamplerSelect", sampler_name=sampler["sampler_name"])[0]
-                sigmas = _call_comfy_node(
-                    "BasicScheduler", model=sampler_model, scheduler=sampler["scheduler"],
-                    steps=sampler["steps"], denoise=sampler["denoise"],
-                )[0]
-                guider = _call_comfy_node("BasicGuider", model=sampler_model, conditioning=positive)[0]
-                noise = _call_comfy_node("RandomNoise", noise_seed=sampler["seed"])[0]
-                log_stage("sampling", width=width, height=height,
-                          megapixels=_resolution_scale_megapixels(qwen_settings["target_size"]),
-                          **{**sampler, "cfg": None})
-                sampled = _call_comfy_node(
-                    "SamplerCustomAdvanced", noise=noise, guider=guider, sampler=sampler_node,
-                    sigmas=sigmas, latent_image=latent,
-                )[0]
             elif self._is_qi2_pipe(pipe_values):
                 sampled = self._qi2_sample(
                     sampler_model, positive, negative, latent, sampler, turbo=turbo,
@@ -2589,10 +2512,8 @@ class VNCCS_CharacterGenerator:
             sampling_progress(1, 1)
 
             decoding_progress(0, 1)
-            if image_mode:
+            if is_h3:
                 decoded = h3_image.decode(pipe_values["vae"], sampled)
-            elif is_h3:
-                decoded = self._h3_decode(sampled, pipe_values["vae"])
             elif self._is_qi2_pipe(pipe_values):
                 decoded = self._qi2_decode(sampled, pipe_values["vae"])
             else:
@@ -3208,28 +3129,9 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
         if values.get("model_kind") == "ideogram4.6":
             return self._ideogram_edit(values, model, prompt, (source,), target, sampler)
         if self._is_h3_pipe(values):
-            width, height = self._resolution_scale_dimensions(
-                source, target, multiple=32, h3_image_mode=values.get("audio_vae") is None,
-            )
-            if values.get("audio_vae") is None:
-                positive, latent = h3_image.encode(values["clip"], values["vae"], prompt, width, height, (source,))
-                return h3_image.decode(values["vae"], h3_image.sample(model, positive, latent, sampler))
-            require_h3_still_support()
-            positive, latent = _call_comfy_node(
-                "MiniMaxH3ReferenceToVideo", clip=values["clip"], vae=values["vae"], audio_vae=values["audio_vae"],
-                prompt=prompt, width=width, height=height, length=H3_FRAME_COUNT,
-                ref_image_size="max", ref_images={"ref_image_1": source}, _vnccs_node_id=unique_id,
-            )
-            noise = _call_comfy_node("RandomNoise", noise_seed=sampler["seed"])[0]
-            guider = _call_comfy_node("BasicGuider", model=model, conditioning=positive)[0]
-            algorithm = _call_comfy_node("KSamplerSelect", sampler_name=sampler["sampler_name"])[0]
-            sigmas = _call_comfy_node("BasicScheduler", model=model, scheduler=sampler["scheduler"],
-                                      steps=sampler["steps"], denoise=sampler["denoise"])[0]
-            log_stage("sampling", width=width, height=height, megapixels=_resolution_scale_megapixels(target),
-                      **{**sampler, "cfg": None})
-            samples = _call_comfy_node("SamplerCustomAdvanced", noise=noise, guider=guider,
-                                       sampler=algorithm, sigmas=sigmas, latent_image=latent)[0]
-            return self._h3_decode(samples, values["vae"]).detach().cpu()
+            width, height = self._resolution_scale_dimensions(source, target, multiple=32, h3_image_mode=True)
+            positive, latent = h3_image.encode(values["clip"], values["vae"], prompt, width, height, (source,))
+            return h3_image.decode(values["vae"], h3_image.sample(model, positive, latent, sampler))
         positive, negative, latent = self._encoder_call(values, prompt, image1=source, qwen_settings={"target_size": target})
         self._validate_conditioning_for_model(values, positive, negative, "Background generation")
         if self._is_qi2_pipe(values):
@@ -3277,7 +3179,7 @@ class VNCCS_BackgroundGenerator(VNCCS_CharacterGenerator):
                 raise ValueError("Select a QI2, Ideogram 4.6, Klein9b or MiniMax H3 editing model in Control Center")
             if values.get("model_kind") == "ideogram4.6" and "target_size" not in payload.get("pose_generation", {}):
                 settings["pose_generation"]["target_size"] = 3072
-            if self._is_h3_pipe(values) and values.get("audio_vae") is None and "target_size" not in payload.get("pose_generation", {}):
+            if self._is_h3_pipe(values) and "target_size" not in payload.get("pose_generation", {}):
                 settings["pose_generation"]["target_size"] = h3_image.DEFAULT_TARGET_SIZE
             cache_dir = scoped_cache_dir(str(backgrounds._path(document["name"], "cache", "generator", _safe_cache_part(unique_id))), self._progress_scope)
             _remember_generator_context(unique_id, "VNCCS_BackgroundGenerator", cache_dir, pipe, self._progress_scope)

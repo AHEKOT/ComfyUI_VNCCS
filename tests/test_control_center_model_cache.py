@@ -36,9 +36,6 @@ def setup(monkeypatch, tmp_path, kind="QI2", model_type="unet"):
         "vae": [{"name": "vae", "kind": kind, "local_path": "models/vae/vae.safetensors"}],
         "lora": [],
     }
-    if kind == "MiniMaxH3":
-        config["vae"].append({"name": "audio", "kind": kind, "type": "AudioVAE",
-                              "local_path": "models/vae/audio.safetensors"})
     paths = {}
     for entries in config.values():
         for entry in entries:
@@ -137,7 +134,7 @@ def test_file_dtype_and_model_changes_reload_only_affected_assets(monkeypatch, t
 
 
 @pytest.mark.parametrize("kind,model_type", [("MiniMaxH3", "unet"), ("Klein9b", "checkpoint"), ("Klein9b", "gguf")])
-def test_supported_loaders_and_both_h3_vaes_are_reused(monkeypatch, tmp_path, kind, model_type):
+def test_supported_loaders_and_h3_image_vae_are_reused(monkeypatch, tmp_path, kind, model_type):
     _config, _paths, state, calls = setup(monkeypatch, tmp_path, kind, model_type)
     loader = type("GGUF", (), {"load_unet": lambda self, name: calls.append("gguf") or (Asset(),)})
     monkeypatch.setattr(cc, "_get_gguf_loader_class", lambda: loader)
@@ -147,8 +144,7 @@ def test_supported_loaders_and_both_h3_vaes_are_reused(monkeypatch, tmp_path, ki
     assert first.model.weights is second.model.weights
     assert first.clip.weights is second.clip.weights and first.vae is second.vae
     if kind == "MiniMaxH3":
-        assert first.audio_vae is second.audio_vae and first.audio_vae is not first.vae
-        assert calls.count("model") == calls.count("clip") == 1 and calls.count("vae") == 2
+        assert calls.count("model") == calls.count("clip") == calls.count("vae") == 1
     else:
         assert calls.count(model_type) == 1
 

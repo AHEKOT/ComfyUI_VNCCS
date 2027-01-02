@@ -99,10 +99,16 @@ test('resolution follows the model in Auto and preserves restored manual sizes',
     assert.equal(label.textContent, '1.0 MP · Auto');
     kind = 'MiniMaxH3';
     sync();
-    assert.equal(slider.value, '1.5');
-    assert.equal(label.textContent, '1.5 MP · Auto');
+    assert.equal(slider.value, '16.0');
+    assert.equal(slider.max, '32');
+    assert.equal(label.textContent, '16.0 MP · Auto');
     assert.equal(state.gen_settings.target_size, null);
     state.gen_settings.target_size = 1408;
+    state.gen_settings.h3_image_target_size = 24576;
+    sync();
+    assert.equal(slider.value, '24.0');
+    assert.equal(label.textContent, '24.0 MP');
+    state.gen_settings.h3_image_target_size = 1408;
     sync();
     assert.equal(slider.value, '1.4');
     assert.equal(label.textContent, '1.4 MP');

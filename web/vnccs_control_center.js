@@ -31,7 +31,7 @@ const QI2_TURBO_MODEL_NAME = "qwen_image_2.1_turbo_int8_convrot.safetensors";
 const MODEL_FAMILIES = [
     { kind: "QI2", label: "Qwen Image 2.1", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 25, cfg: 3, sampler: "euler" },
     { kind: "Klein9b", label: "Flux Klein9b", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 4, sampler: "euler" },
-    { kind: "MiniMaxH3", label: "MiniMax H3", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 8, sampler: "res_multistep" },
+    { kind: "MiniMaxH3", label: "MiniMax H3 Image", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 6, sampler: "euler" },
     { kind: "Ideogram4.6", label: "Ideogram 4.6", defaultType: "unet", preferredTypes: ["unet", "custom"], steps: 12, cfg: 1, sampler: "euler", scheduler: "ideogram4" },
 ];
 
@@ -1611,10 +1611,6 @@ class VNCCSControlCenterWidget {
         return (this.node.inputs ?? []).findIndex(input => input?.name === "vae");
     }
 
-    _getCustomAudioVaeInputIndex() {
-        return (this.node.inputs ?? []).findIndex(input => input?.name === "audio_vae");
-    }
-
     _getStoredSelectedType() {
         const kind = this._activeKind();
         const selectedForKind = this.state.selected_types_by_kind?.[kind];
@@ -1649,7 +1645,6 @@ class VNCCSControlCenterWidget {
         sync("model", "MODEL", this._getCustomModelInputIndex, isCustom);
         sync("clip", "CLIP", this._getCustomClipInputIndex, isCustom);
         sync("vae", "VAE", this._getCustomVaeInputIndex, isCustom);
-        sync("audio_vae", "VAE", this._getCustomAudioVaeInputIndex, isCustom && this._activeKind() === "MiniMaxH3" && !this._hasH3Image());
     }
 
     _setSelectedType(nextType) {
@@ -1697,14 +1692,8 @@ class VNCCSControlCenterWidget {
         return MODEL_FAMILIES.some(entry => entry.kind === kind) ? kind : "QI2";
     }
 
-    _hasH3Image() {
-        return this.config?.models?.some(entry => entry.h3_image);
-    }
-
     _familyDefinition(kind = this._activeKind()) {
-        const family = MODEL_FAMILIES.find(entry => entry.kind === kind) || MODEL_FAMILIES[0];
-        return kind === "MiniMaxH3" && this._hasH3Image()
-            ? { ...family, label: "MiniMax H3 Image", steps: 6, sampler: "euler" } : family;
+        return MODEL_FAMILIES.find(entry => entry.kind === kind) || MODEL_FAMILIES[0];
     }
 
     _getSelectedType(){
@@ -1726,7 +1715,7 @@ class VNCCSControlCenterWidget {
         const selected = findVariant(savedName) || (!selectedByType[familyKey] && !isCustom && this._activeKind() === "QI2"
             ? findVariant(selectedByType[type]) : null);
         if (selected) return selected.name;
-        if (this._activeKind() === "MiniMaxH3" && this._hasH3Image() && type === "unet") return variants[0]?.name || "";
+        if (this._activeKind() === "MiniMaxH3" && type === "unet") return variants[0]?.name || "";
         if (selectedByType[familyKey]) return selectedByType[familyKey];
         if (this._activeKind() === "QI2") {
             return type === "unet" ? (variants[0]?.name || DEFAULT_QI2_MODEL) : "";
@@ -1869,7 +1858,6 @@ class VNCCSControlCenterWidget {
         this._saveState();
         this._renderAll({ preserveDraft: false });
         this.scrollArea?.querySelector(`.vnccs-cc-family-tab[data-kind="${kind}"]`)?.focus({ preventScroll: true });
-        this._checkH3Compatibility();
     }
 
     _isTurboLora(entry) {
@@ -2003,7 +1991,7 @@ class VNCCSControlCenterWidget {
             const selectedType = this.state.selected_type;
             this.state.selected_models = selectedType ? { [selectedType]: this.state.selected_model } : {};
         }
-        if (!this.state.active_kind && /^MiniMax H3 (Ref2VA|Image) /.test(this.state.selected_model)) {
+        if (!this.state.active_kind && String(this.state.selected_model || "").startsWith("MiniMax H3 ")) {
             this.state.active_kind = "MiniMaxH3";
         }
         if (this.state.active_kind === "QIE2511" ||
@@ -2030,7 +2018,6 @@ class VNCCSControlCenterWidget {
         this.state.output_slot_names = [];
         this._syncOutputSlots();
         this._syncCustomModelInput();
-        this._checkH3Compatibility();
         const repo = this._getRepoId();
         if (repo) this.fetchConfig(repo);
     }
@@ -2617,47 +2604,6 @@ class VNCCSControlCenterWidget {
         }
     }
 
-    _checkH3Compatibility() {
-        if (this._removed || !this._h3Runtime) return;
-        if (this._activeKind() !== "MiniMaxH3" || this._hasH3Image() || this._h3Runtime?.h3_still_supported === true) {
-            this._h3UpdateOverlay?.remove();
-            this._h3WarningShown = false;
-            return;
-        }
-        if (this._h3Runtime.h3_still_supported !== false || this._h3WarningShown) return;
-        this._h3WarningShown = true;
-        this._showH3UpdateModal();
-    }
-
-    _showH3UpdateModal() {
-        const ov = document.createElement("div");
-        ov.className = "vnccs-cc-settings-overlay";
-        this._h3UpdateOverlay = ov;
-        const panel = document.createElement("div");
-        panel.className = "vnccs-cc-settings-panel";
-        panel.style.maxWidth = "460px";
-        const title = document.createElement("div");
-        title.className = "vnccs-cc-deps-modal-title";
-        title.textContent = "ComfyUI update required for MiniMax H3";
-        const text = document.createElement("div");
-        text.className = "vnccs-cc-deps-modal-text";
-        text.textContent = `${this._h3Runtime.h3_update_message} Detected ComfyUI version: ${this._h3Runtime.version || "unknown"}.`;
-        const buttons = document.createElement("div");
-        buttons.className = "vnccs-cc-settings-btns";
-        const details = document.createElement("a");
-        details.className = "vnccs-cc-btn";
-        details.textContent = "View required ComfyUI fix";
-        details.href = "https://github.com/Comfy-Org/ComfyUI/pull/16881";
-        details.target = "_blank";
-        details.rel = "noopener noreferrer";
-        const close = this._btn("Close", () => ov.remove());
-        buttons.append(details, close);
-        panel.append(title, text, buttons);
-        ov.appendChild(panel);
-        ov.onclick = event => { if (event.target === ov) ov.remove(); };
-        this._mountOverlay(ov, panel, title.textContent);
-    }
-
     _showRestartRequiredModal() {
         if (this._restartRequiredOverlay?.isConnected) return;
         const ov = document.createElement("div");
@@ -2870,8 +2816,6 @@ class VNCCSControlCenterWidget {
             if (r.ok) local = await r.json();
         } catch { /* server may not be ready yet */ }
         if (!isCurrent()) return;
-        this._h3Runtime = local.comfyui;
-        this._checkH3Compatibility();
 
         const managerIds = { main: "vnccs", utils: "vnccs-utils" };
         const latestVersions = Object.fromEntries(await Promise.all(
@@ -3213,7 +3157,6 @@ class VNCCSControlCenterWidget {
             }
             if (!isCurrent() || serverRegistry("VNCCS_CC_REGISTRY")[repoId] !== data) return;
             this.config = data;
-            this._checkH3Compatibility();
             this.statusText.textContent = data.name || "Control Center";
             storage.setItem(cacheKey, JSON.stringify(data));
             this._syncCnetSlots(data);
@@ -4069,9 +4012,7 @@ class VNCCSControlCenterWidget {
 
         const text = document.createElement("div");
         text.className = "vnccs-cc-model-card-placeholder-text";
-        text.textContent = this._activeKind() === "MiniMaxH3" && !this._hasH3Image()
-            ? "Pass-through mode is enabled. Connect MODEL, CLIP, video VAE, and audio VAE to the node inputs."
-            : "Pass-through mode is enabled. Connect MODEL, CLIP, and VAE to the node inputs.";
+        text.textContent = "Pass-through mode is enabled. Connect MODEL, CLIP, and VAE to the node inputs.";
         card.appendChild(text);
 
         return card;

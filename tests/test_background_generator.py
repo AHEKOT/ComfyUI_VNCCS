@@ -3,6 +3,7 @@ import ast
 import copy
 import json
 import logging
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,12 +42,12 @@ def pipeline(tmp_path, monkeypatch):
             item.decorator_list = [decorator for decorator in item.decorator_list if isinstance(decorator, ast.Name) and decorator.id == "classmethod"]
     cache, events, upscales, encodes, comfy_calls, inputs = {}, [], [], [], [], {}
     settings = {"upscaler": {"mode": "off"}, "pose_generation": {"target_size": 1024}, "pose_sampler": {}, "vae_decode": {}}
-    values = {"model": "selected-model", "clip": "selected-clip", "vae": "selected-vae", "audio_vae": "audio-vae",
+    values = {"model": "selected-model", "clip": "selected-clip", "vae": "selected-vae",
               "model_kind": "qi2", "seed": 42, "steps": 25, "cfg": 1, "sampler": "euler", "scheduler": "simple"}
     def call(name, **kwargs):
         comfy_calls.append((name, kwargs))
-        if name in {"VNCCS_Flux_Klein_Encoder", "MiniMaxH3ReferenceToVideo"}:
-            return "positive", "negative", "latent" if name.startswith("VNCCS") else "unused"
+        if name == "VNCCS_Flux_Klein_Encoder":
+            return "positive", "negative", "latent"
         return (tensor(.4),)
     namespace = {"__name__": "_vnccs.nodes.background_generator_contract", "__package__": "_vnccs.nodes",
         "log_pipe_assets": log_pipe_assets, "log_stage": log_stage,
@@ -59,7 +60,7 @@ def pipeline(tmp_path, monkeypatch):
         "_load_run_inputs": lambda path, keys=None: inputs, "_forget_generator_context": lambda *args: None,
         "_save_cached_images": lambda path, key, value: cache.__setitem__(key, value),
         "_load_cached_images": lambda path, key: cache.get(key), "_upscaler_mode": lambda value: value.get("mode", "seedvr"),
-        "require_h3_still_support": lambda: None, "H3_FRAME_COUNT": 5}
+        "h3_image": _preload_node("h3_image")}
     module = ast.fix_missing_locations(ast.Module(body=[base, node_class], type_ignores=[]))
     exec(compile(module, "background_generator_contract", "exec"), namespace)
     node = namespace["VNCCS_BackgroundGenerator"]()
@@ -262,23 +263,26 @@ def test_klein_receives_only_first_image_and_actual_pipe_assets(pipeline):
     assert all(kwargs["model"] == "selected-model" for name, kwargs in p.calls if name == "KSampler")
 
 
-def test_h3_receives_background_as_its_only_reference(pipeline):
-    p = pipeline; p.values["model_kind"] = "minimaxh3"
-    previous = p.node._background_variant.__globals__["_call_comfy_node"]
+def test_h3_receives_background_as_its_only_reference(pipeline, monkeypatch):
+    p = pipeline
+    p.values["model_kind"] = "minimaxh3"
     def call(name, **kwargs):
-        if name == 'MiniMaxH3ReferenceToVideo':
-            p.calls.append((name, kwargs))
-            return 'positive', 'latent'
-        return previous(name, **kwargs)
-    p.node._background_variant.__globals__["_call_comfy_node"] = call
+        p.calls.append((name, kwargs))
+        if name == "MiniMaxH3ImageConditioning":
+            return "positive", "latent"
+        if name == "KSampler":
+            return ("samples",)
+        if name == "VAEDecode":
+            return (tensor(.5),)
+        raise AssertionError(name)
+    monkeypatch.setitem(sys.modules, "_vnccs.nodes.character_generator", SimpleNamespace(_call_comfy_node=call))
     p.node._resolution_scale_dimensions = lambda *args, **kwargs: (1024, 576)
-    p.node._h3_decode = lambda samples, vae: tensor(.5)
-    p.node.process(object(), tensor(), p.prompts, unique_id='node-7')
-    references = [kwargs for name, kwargs in p.calls if name == 'MiniMaxH3ReferenceToVideo']
+    p.node.process(object(), tensor(), p.prompts, unique_id="node-7")
+    references = [kwargs for name, kwargs in p.calls if name == "MiniMaxH3ImageConditioning"]
     assert len(references) == 3
-    assert all(set(kwargs['ref_images']) == {'ref_image_1'} for kwargs in references)
-    assert all(kwargs['ref_images']['ref_image_1'] is p.cache['source_upscaler'] for kwargs in references)
-    assert all(kwargs['audio_vae'] == 'audio-vae' for kwargs in references)
+    assert all(set(kwargs["images"]) == {"image_1"} for kwargs in references)
+    assert all(kwargs["images"]["image_1"] is p.cache["source_upscaler"] for kwargs in references)
+    assert all(kwargs["vae"] == "selected-vae" for kwargs in references)
 
 
 def test_regeneration_rejects_edited_card_parameters_without_touching_saved_sets(pipeline):

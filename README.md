@@ -63,7 +63,7 @@ Inside it, you will find the models that turn your character into different pose
 
 - **Qwen Image 2.1** works from your character image to change poses and clothes. It can even give you a transparent background. Less green-screen trouble, yay!
 - **Flux Klein9b** makes your sprites in just 4 steps. Want less waiting while trying poses and outfits? Give it a try!
-- **MiniMax H3** is a video model, but here it helps you make character sprites! Try it for poses and clothes too, and see which result you like more.
+- **MiniMax H3 Image** generates character sprites directly from images and prompts. Try it for poses and clothes too, and see which result you like more.
 
 Choose wisely, but in the end nobody is stopping you from trying them all and deciding later.
 

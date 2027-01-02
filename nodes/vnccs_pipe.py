@@ -185,7 +185,6 @@ class VNCCS_Pipe:
             self.model_cache_key = None
         self.model_kind = getattr(pipe, "model_kind", "")
         self.qi2_cache = dict(getattr(pipe, "qi2_cache", {"device": "gpu", "dtype": "int8"}) or {})
-        self.audio_vae = getattr(pipe, "audio_vae", None)
         self.repo_id = getattr(pipe, "repo_id", None)
         self.lora_entries = getattr(pipe, "lora_entries", [])
         self.lora_states = getattr(pipe, "lora_states", [])

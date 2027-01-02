@@ -31,11 +31,9 @@ from .character_generator import (
     _resolution_scale_megapixels,
     _resolution_scale_value,
     VNCCS_CharacterGenerator,
-    H3_FRAME_COUNT,
     NATIVE_BACKGROUND_PROMPT,
 )
 from .vnccs_control_center import _entry_kind, _find_model_on_disk, _apply_lora_standard
-from .h3_still import require_h3_still_support
 from . import h3_image
 from .qwen_vl import QWEN_VL_MODEL_FILENAME, _local_wizard_model, generate_wizard_text, parse_wizard_json
 
@@ -154,13 +152,12 @@ def _rewrite_qi2_clothes_prompt(clip, prompt, reference, background_color, syste
     return f"{rewritten}\n{constraints}"
 
 
-def _clothes_target_size(settings, model_kind, *, is_h3_image=False):
-    default = {"minimaxh3": 1536, "ideogram4.6": 3072}.get(model_kind, 1024)
-    if is_h3_image:
-        default = h3_image.DEFAULT_TARGET_SIZE
-    maximum = h3_image.MAX_TARGET_SIZE if is_h3_image else 4096
+def _clothes_target_size(settings, model_kind):
+    is_h3 = model_kind == "minimaxh3"
+    default = h3_image.DEFAULT_TARGET_SIZE if is_h3 else 3072 if model_kind == "ideogram4.6" else 1024
+    maximum = h3_image.MAX_TARGET_SIZE if is_h3 else 4096
     value = settings.get("target_size")
-    if is_h3_image:
+    if is_h3:
         value = settings.get("h3_image_target_size", value)
     if value is None or value == "":
         return default
@@ -170,7 +167,7 @@ def _clothes_target_size(settings, model_kind, *, is_h3_image=False):
         raise ValueError(f"Resolution scale must be an integer between 512 and {maximum}.") from None
     if isinstance(value, bool) or size != float(value) or not 512 <= size <= maximum:
         raise ValueError(f"Resolution scale must be an integer between 512 and {maximum}.")
-    return _resolution_scale_value(size, default=default, h3_image_mode=is_h3_image)
+    return _resolution_scale_value(size, default=default, h3_image_mode=is_h3)
 
 
 def _latest_image_file(files, root):
@@ -296,7 +293,7 @@ def _normalize_lora_rel_path(value):
 def _resolve_pipe_clothes_core_lora(pipe):
     model_entry = getattr(pipe, "model_entry", None) or {}
     model_kind = _entry_kind(model_entry) or str(getattr(pipe, "model_kind", "")).lower()
-    if model_kind == "ideogram4.6" or (model_kind == "minimaxh3" and model_entry.get("h3_image")):
+    if model_kind in {"ideogram4.6", "minimaxh3"}:
         return ""
     for entry in getattr(pipe, "lora_entries", []) or []:
         if not isinstance(entry, dict):
@@ -308,7 +305,7 @@ def _resolve_pipe_clothes_core_lora(pipe):
         rel_path = _normalize_lora_rel_path(entry.get("local_path") or entry.get("path"))
         if _is_clothes_core_lora_name(name) or _is_clothes_core_lora_name(rel_path):
             return rel_path
-    if model_kind in {"qi2", "minimaxh3"}:
+    if model_kind == "qi2":
         return ""
     raise ValueError("VNCCS Clothes Designer requires VNCCS Clothes Core LoRA from Control Center pipe.")
 
@@ -536,9 +533,6 @@ class ClothesDesigner:
             model_kind = _entry_kind(getattr(pipe, "model_entry", None)) or str(getattr(pipe, "model_kind", "")).lower()
             is_ideogram = model_kind == "ideogram4.6"
             is_h3 = model_kind == "minimaxh3"
-            is_h3_image = is_h3 and getattr(pipe, "audio_vae", None) is None
-            if is_h3 and not is_h3_image:
-                require_h3_still_support()
             is_qi2 = model_kind == "qi2"
             background_color = self._effective_background_color(
                 gen_settings.get("background_color"), model_kind,
@@ -562,8 +556,8 @@ class ClothesDesigner:
             denoise = float(getattr(pipe, "denoise", 0.0) or WORKFLOW_SAMPLER_DEFAULTS["denoise"])
             sampler_name = getattr(pipe, "sampler_name", None) or WORKFLOW_SAMPLER_DEFAULTS["sampler_name"]
             scheduler = getattr(pipe, "scheduler", None) or WORKFLOW_SAMPLER_DEFAULTS["scheduler"]
-            clothes_core_lora = "" if is_h3_image else _resolve_pipe_clothes_core_lora(pipe)
-            target_size = _clothes_target_size(gen_settings, model_kind, is_h3_image=is_h3_image)
+            clothes_core_lora = _resolve_pipe_clothes_core_lora(pipe)
+            target_size = _clothes_target_size(gen_settings, model_kind)
             clone_image_path = resolve_comfy_image_path(data["clone_image"]) if active_tab == "clone" else None
             clone_reference_hash = _clone_reference_digest(clone_image_path) if clone_image_path else None
             # Resolve the actual selected image before consulting the persistent cache.
@@ -624,10 +618,8 @@ class ClothesDesigner:
                         item.get("name", "") for item in (getattr(pipe, "lora_states", []) or [])
                         if item.get("auto_apply") and "viggle" in str(item.get("name", "")).lower()
                     )
-                if is_h3_image:
+                if is_h3:
                     cache_payload["h3_image"] = True
-                elif is_h3:
-                    cache_payload["h3_still_decode"] = 16881
                 canonical_str = json.dumps(cache_payload, sort_keys=True, separators=(',', ':'))
                 input_hash = hashlib.sha256(canonical_str.encode('utf-8')).hexdigest()
                 # Custom or externally modified pipes cannot provide a stable asset identity.
@@ -723,7 +715,7 @@ class ClothesDesigner:
                     resolution_steps=1,
                     align_image1=True,
                 )
-            if is_h3_image:
+            if is_h3:
                 width, height = VNCCS_CharacterGenerator()._resolution_scale_dimensions(
                     ref_image, target_size, round_down=True, h3_image_mode=True,
                 )
@@ -731,20 +723,6 @@ class ClothesDesigner:
                     clip, vae, positive_prompt, width, height, (ref_image, image2),
                 )
                 neg_cond = pos_cond
-            elif is_h3:
-                audio_vae = getattr(pipe, "audio_vae", None)
-                width, height = VNCCS_CharacterGenerator()._resolution_scale_dimensions(
-                    ref_image, target_size, round_down=True,
-                )
-                references = {"ref_image_1": ref_image}
-                if image2 is not None:
-                    references["ref_image_2"] = image2
-                pos_cond, sampling_latent = _call_comfy_node(
-                    "MiniMaxH3ReferenceToVideo", clip=clip, vae=vae, audio_vae=audio_vae,
-                    prompt=positive_prompt, width=width, height=height, length=H3_FRAME_COUNT,
-                    ref_image_size="max", ref_images=references,
-                )
-                neg_cond = None
             elif is_qi2:
                 pos_cond, neg_cond, sampling_latent = VNCCS_CharacterGenerator()._qi2_encode(
                     {"clip": clip, "vae": vae}, positive_prompt,
@@ -766,18 +744,7 @@ class ClothesDesigner:
                 )
 
             # 4. Sampling using the incoming Control Center pipe configuration
-            if is_h3 and not is_h3_image:
-                sampler = _call_comfy_node("KSamplerSelect", sampler_name=sampler_name)[0]
-                sigmas = _call_comfy_node("BasicScheduler", model=sampler_model, scheduler=scheduler, steps=sample_steps, denoise=denoise)[0]
-                guider = _call_comfy_node("BasicGuider", model=sampler_model, conditioning=pos_cond)[0]
-                noise = _call_comfy_node("RandomNoise", noise_seed=seed_int)[0]
-                log_stage("sampling", width=width, height=height, seed=seed_int, steps=sample_steps,
-                          sampler_name=sampler_name, scheduler=scheduler, denoise=denoise)
-                latent_result = _call_comfy_node(
-                    "SamplerCustomAdvanced", noise=noise, guider=guider, sampler=sampler,
-                    sigmas=sigmas, latent_image=sampling_latent,
-                )[0]
-            elif is_qi2:
+            if is_qi2:
                 latent_result = qi2_generator._qi2_sample(
                     sampler_model, pos_cond, neg_cond, sampling_latent,
                     {"seed": seed_int, "steps": sample_steps,
@@ -810,11 +777,8 @@ class ClothesDesigner:
 
             # 5. Decode
             log_stage("decoding", component="ClothesDesigner")
-            if is_h3_image:
+            if is_h3:
                 image = h3_image.decode(vae, latent_for_decode)
-            elif is_h3:
-                with torch.inference_mode():
-                    image = VNCCS_CharacterGenerator()._h3_decode(latent_for_decode, vae)
             elif is_qi2:
                 with torch.inference_mode():
                     image, = _call_comfy_node("VAEDecode", vae=vae, samples=latent_for_decode)

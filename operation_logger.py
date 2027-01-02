@@ -35,7 +35,7 @@ _LABELS = {
     "free_vram_gib": "Free VRAM (GiB)", "gpu_limit": "GPU limit", "ram_limit": "RAM limit",
     "dtype": "Precision", "low_vram": "Low VRAM mode", "cpu_offload": "CPU offload",
     "TextEncodeQwenImage21": "Qwen Image 2.1 final prompt",
-    "MiniMaxH3ReferenceToVideo": "MiniMax H3 final prompt",
+    "MiniMaxH3ImageConditioning": "MiniMax H3 Image final prompt",
 }
 _DIAGNOSTICS = {"component", "operation", "action", "node_id", "event", "context", "status",
                 "stage", "current", "total", "message", "error", "error_type", "http_status",

@@ -322,14 +322,14 @@ def test_decimal_strings_and_boolean_parameters_remain_valid_without_mutating_st
     ("QI2", "", 0, 25, 0),
     ("QI2", 2.9, " +.5 ", 2, 0.5),
     ("Klein9b", None, None, 4, 1),
-    ("MiniMaxH3", None, None, 8, 1),
+    ("MiniMaxH3", None, None, 6, 1),
 ])
 def test_legacy_sampling_display_contract_matches_custom_pipe(monkeypatch, kind, steps, cfg, expected_steps, expected_cfg):
     monkeypatch.setattr(cc, "_get_cc_config", lambda repo: {"models": [], "lora": []})
     monkeypatch.setattr(cc, "_apply_active_installed_paths", lambda config: config)
     state = {"active_kind": kind, "selected_type": "custom", "model_params": {"steps": steps, "cfg": cfg}}
     original = json.dumps(state)
-    pipe = cc._build_control_center_pipe("test/repo", state, object(), object(), object(), object())
+    pipe = cc._build_control_center_pipe("test/repo", state, object(), object(), object())
     assert (pipe.sample_steps, pipe.cfg) == (expected_steps, expected_cfg)
     assert json.dumps(state) == original
 
@@ -341,8 +341,8 @@ def test_legacy_empty_sampler_settings_keep_backend_defaults(monkeypatch, kind, 
     monkeypatch.setattr(cc, "_apply_active_installed_paths", lambda config: config)
     state = {"active_kind": kind, "selected_type": "custom", "model_params": {"sampler": empty, "scheduler": empty}}
     original = json.dumps(state)
-    pipe = cc._build_control_center_pipe("test/repo", state, object(), object(), object(), object())
-    assert pipe.sampler_name == ("res_multistep" if kind == "MiniMaxH3" else None)
+    pipe = cc._build_control_center_pipe("test/repo", state, object(), object(), object())
+    assert pipe.sampler_name == ("euler" if kind == "MiniMaxH3" else None)
     assert pipe.scheduler == "simple"
     assert json.dumps(state) == original
 
@@ -440,7 +440,7 @@ def test_legacy_per_type_model_selection_keeps_the_backend_model_context(monkeyp
     monkeypatch.setattr(cc, "_find_model_on_disk", lambda path: (path, False))
     state = {"active_kind": kind, "selected_type": selected_type, "selected_models": {"unet": " qi2 alternative " }}
     original = json.dumps(state)
-    assert cc._build_control_center_pipe("test/repo", state, custom_audio_vae=object()).model_entry["name"] == "QI2 Alternative"
+    assert cc._build_control_center_pipe("test/repo", state).model_entry["name"] == "QI2 Alternative"
     assert json.dumps(state) == original
 
 

@@ -193,7 +193,7 @@ def test_emotion_regeneration_preserves_supplied_shifted_seed(runtime, monkeypat
 def test_each_pose_encoder_receives_its_own_prompt(runtime, monkeypatch, kind, align_image1):
     cg = runtime.generator
     node = cg.VNCCS_CharacterGenerator()
-    values = {'model': object(), 'clip': object(), 'vae': object(), 'audio_vae': object(),
+    values = {'model': object(), 'clip': object(), 'vae': object(),
               'model_kind': kind, 'seed': 1, 'steps': 4, 'cfg': 1, 'sampler': 'euler', 'scheduler': 'simple'}
     monkeypatch.setattr(node, '_extract_pipe', lambda *a: values)
     monkeypatch.setattr(node, '_apply_pose_lora_to_model', lambda model, *a: model)
@@ -203,17 +203,18 @@ def test_each_pose_encoder_receives_its_own_prompt(runtime, monkeypatch, kind, a
     class EncodingVerified(Exception):
         pass
     def capture(name, **kwargs):
-        if name in {'TextEncodeQwenImage21', "VNCCS_Flux_Klein_Encoder", 'MiniMaxH3ReferenceToVideo'}:
+        if name in {'TextEncodeQwenImage21', "VNCCS_Flux_Klein_Encoder", 'MiniMaxH3ImageConditioning'}:
             if kind == 'klein9b':
                 assert kwargs['align_image1'] is align_image1
             elif kind == 'qi2':
                 assert kwargs['resolution'] == 1024
-            elif align_image1:
-                assert kwargs['ref_images']['ref_image_1'].shape[1:3] == (kwargs['height'], kwargs['width'])
+            else:
+                assert kwargs['images']['image_1'].shape[1:3] == (32, 32)
+                assert (kwargs['height'], kwargs['width']) == (4096, 4096)
             seen.append(kwargs['prompt'])
             if len(seen) == 2:
                 raise EncodingVerified()
-            if name == 'MiniMaxH3ReferenceToVideo':
+            if name == 'MiniMaxH3ImageConditioning':
                 return 'positive', 'latent'
             return 'positive', 'negative', 'latent'
         if name == 'ImageScaleToTotalPixels':

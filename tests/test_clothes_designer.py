@@ -228,7 +228,7 @@ class TestClothesCoreLoraResolution:
         "local_path": "models/loras/MiniMax/ClothesCore.safetensors",
     }]])
     def test_h3_image_skips_legacy_clothes_lora(self, entries):
-        pipe = types.SimpleNamespace(model_entry={"kind": "MiniMaxH3", "h3_image": True}, lora_entries=entries)
+        pipe = types.SimpleNamespace(model_entry={"kind": "MiniMaxH3"}, lora_entries=entries)
         assert _resolve_pipe_clothes_core_lora(pipe) == ""
 
     def test_qi2_does_not_reuse_legacy_clothes_lora(self):
@@ -276,7 +276,7 @@ class TestEditableCostumeValidation:
 
 
 @pytest.mark.parametrize("kind,size,expected", [
-    ("MiniMaxH3", None, 1536), ("MiniMaxH3", 1024, 1024),
+    ("MiniMaxH3", None, 16384), ("MiniMaxH3", 1024, 1024),
     ("QI2", None, 1024), ("QI2", 1536, 1536), ("QI2", 2560, 2560), ("QI2", 4096, 4096),
     ("Klein9b", None, 1024), ("Klein9b", 2048, 2048),
 ])
@@ -309,7 +309,8 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
     Image.new("RGB", (64, 96), "blue").save(reference_path)
     monkeypatch.setattr(cd, "get_latest_sprite_path", lambda *args: str(reference_path))
     monkeypatch.setattr(cd, "sheets_dir", lambda *args: str(tmp_path))
-    monkeypatch.setattr(cd, "_resolve_pipe_clothes_core_lora", lambda pipe: "clothes.safetensors")
+    if kind != "MiniMaxH3":
+        monkeypatch.setattr(cd, "_resolve_pipe_clothes_core_lora", lambda pipe: "clothes.safetensors")
     monkeypatch.setattr(cd, "resolve_comfy_image_path", lambda info: str(clone_path))
     monkeypatch.setattr(cd.server.PromptServer.instance, "send_sync", lambda *args: None, raising=False)
     node = cd.ClothesDesigner()
@@ -349,10 +350,10 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
             return "positive", "negative", encoder_latent
         if name == "EmptyLatentImage":
             return (sampling_latent,)
-        if name == "MiniMaxH3ReferenceToVideo":
+        if name == "MiniMaxH3ImageConditioning":
             return "positive", {"samples": torch.zeros(1)}
-        if name in ("KSampler", "SamplerCustomAdvanced"):
-            return ({"samples": torch.zeros(1, 24, 2, 4, 4) if kind == "MiniMaxH3" else torch.zeros(1)},)
+        if name == "KSampler":
+            return ({"samples": torch.zeros(1, 24, 1, 4, 4) if kind == "MiniMaxH3" else torch.zeros(1)},)
         if name in ("VAEDecodeTiled", "VAEDecode"):
             return (torch.zeros((1, 96, 64, 3)),)
         return (object(),)
@@ -361,9 +362,9 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
 
     mappings = {name: node_class(name) for name in (
         "TextGenerate", "VNCCS_Flux_Klein_Encoder", "ImageScale", "ImageScaleToTotalPixels",
-        "TextEncodeQwenImage21", "EmptyLatentImage", "MiniMaxH3ReferenceToVideo",
-        "KSampler", "SamplerCustomAdvanced", "VAEDecodeTiled", "VAEDecode", "QwenImage21Cache",
-        "BasicScheduler", "BasicGuider", "RandomNoise", "KSamplerSelect", "LoraLoaderModelOnly",
+        "TextEncodeQwenImage21", "EmptyLatentImage", "MiniMaxH3ImageConditioning",
+        "KSampler", "VAEDecodeTiled", "VAEDecode", "QwenImage21Cache",
+        "LoraLoaderModelOnly",
     )}
     monkeypatch.setattr(cg, "comfy_nodes", types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings))
     monkeypatch.setattr(cd, "_call_comfy_node", cg._call_comfy_node)
@@ -372,7 +373,7 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
         call("LoraLoaderModelOnly", model=model, lora_name=path, strength_model=strength)[0], clip,
     ))
     pipe = types.SimpleNamespace(
-        model=object(), clip=object(), vae=object(), audio_vae=object(), model_entry={"kind": kind},
+        model=object(), clip=object(), vae=object(), model_entry={"kind": kind},
         model_cache_key={"model": {"kind": kind, "name": "Test catalog model"}},
         cfg=cfg,
     )
@@ -388,19 +389,18 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
     image, _, background = node.process(pipe=pipe, widget_data=json.dumps(data), unique_id="123")
     assert image.shape == (1, 96, 64, 3)
     if kind == "MiniMaxH3":
-        encoder = calls["MiniMaxH3ReferenceToVideo"]
+        encoder = calls["MiniMaxH3ImageConditioning"]
         width, height = encoder["width"], encoder["height"]
         scale = (expected * 1024 / (64 * 96)) ** 0.5
         assert (width, height) == (round(64 * scale) // 32 * 32, round(96 * scale) // 32 * 32)
-        assert encoder["ref_images"]["ref_image_1"].shape[1:3] == (96, 64)
-        assert encoder["ref_image_size"] == "max"
+        assert encoder["images"]["image_1"].shape[1:3] == (96, 64)
+        assert encoder["vae"] is pipe.vae
         assert "ImageScale" not in calls
         assert width % 32 == height % 32 == 0
         assert width * height == pytest.approx(expected * 1024, rel=0.04)
         assert width / height == pytest.approx(64 / 96, rel=0.04)
-        assert encoder["length"] == 5
-        assert len(encoder["ref_images"]) == (2 if clone else 1)
-        assert "SamplerCustomAdvanced" in calls and "KSampler" not in calls
+        assert len(encoder["images"]) == (2 if clone else 1)
+        assert calls["KSampler"]["model"] is pipe.model
         assert "VAEDecode" in calls
         assert "VAEDecodeTiled" not in calls
         assert set(calls["VAEDecode"]) == {"samples", "vae"}
@@ -452,22 +452,20 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
         assert "VAEDecodeTiled" not in calls
     if kind != "QI2":
         assert "TextGenerate" not in calls
-        encoder_name = "MiniMaxH3ReferenceToVideo" if kind == "MiniMaxH3" else "VNCCS_Flux_Klein_Encoder"
+        encoder_name = "MiniMaxH3ImageConditioning" if kind == "MiniMaxH3" else "VNCCS_Flux_Klein_Encoder"
         assert "#00FF00" in calls[encoder_name]["prompt"]
     else:
         encoder_name = "TextEncodeQwenImage21"
 
     def encoder_references():
         encoder = calls[encoder_name]
-        if kind == "QI2":
+        if kind in {"QI2", "MiniMaxH3"}:
             return encoder["images"]
-        if kind == "MiniMaxH3":
-            return encoder["ref_images"]
         return {key: encoder[key] for key in ("image1", "image2", "image3") if encoder[key] is not None}
 
     target_key, donor_key = {
         "QI2": ("image_1", "image_2"),
-        "MiniMaxH3": ("ref_image_1", "ref_image_2"),
+        "MiniMaxH3": ("image_1", "image_2"),
         "Klein9b": ("image1", "image2"),
     }[kind]
     references = encoder_references()
@@ -482,15 +480,14 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
         assert calls[encoder_name]["prompt"].startswith("Dress character to clothes from image 2\n")
 
     assert "restore, upscale and refine character's hairs" not in calls[encoder_name]["prompt"]
-    assert calls["LoraLoaderModelOnly"]["strength_model"] == 1
-
-    sampler_name = "SamplerCustomAdvanced" if kind == "MiniMaxH3" else "KSampler"
     if kind == "MiniMaxH3":
-        assert calls["BasicGuider"]["conditioning"] == "positive"
+        assert "LoraLoaderModelOnly" not in calls
     else:
-        assert calls[sampler_name]["positive"] == "positive"
-        assert calls[sampler_name]["negative"] == "negative"
-        assert calls[sampler_name]["cfg"] == (cfg if cfg is not None else 3.0 if kind == "QI2" else 1.0)
+        assert calls["LoraLoaderModelOnly"]["strength_model"] == 1
+
+    assert calls["KSampler"]["positive"] == "positive"
+    assert calls["KSampler"]["negative"] == ("positive" if kind == "MiniMaxH3" else "negative")
+    assert calls["KSampler"]["cfg"] == (cfg if cfg is not None else 3.0 if kind == "QI2" else 1.0)
 
     node.process(pipe=pipe, widget_data=json.dumps(data), unique_id="123")
     assert call_names.count(encoder_name) == 1
@@ -638,7 +635,7 @@ class TestQI2EditRewriter:
         assert "<image2>" not in result
 
 
-@pytest.mark.parametrize("size", [True, "bad", -1, 0, 511, 4097, 1024.5, float("inf"), float("nan")])
+@pytest.mark.parametrize("size", [True, "bad", -1, 0, 511, 32769, 1024.5, float("inf"), float("nan")])
 def test_resolution_rejects_invalid_values(size):
     from _vnccs.nodes.clothes_designer import _clothes_target_size
     with pytest.raises(ValueError, match="Resolution scale"):

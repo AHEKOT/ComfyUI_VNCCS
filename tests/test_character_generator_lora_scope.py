@@ -23,9 +23,8 @@ def generator(monkeypatch):
     node._is_qi2_pipe = lambda values: values["model_kind"] == "qi2"
     node._is_h3_pipe = lambda values: values["model_kind"] == "minimaxh3"
     node._encoder_call = lambda *args, **kwargs: ("positive", "negative", "latent")
-    node._resolution_scale_dimensions = lambda *args: (64, 64)
+    node._resolution_scale_dimensions = lambda *args, **kwargs: (64, 64)
     node._validate_conditioning_for_model = lambda *args: None
-    node._h3_first_frame_to_cpu = lambda image: image
     return node, cg
 
 
@@ -80,20 +79,24 @@ def test_remove_clothes_uses_only_selected_lora_and_releases_it(generator, monke
     ])
     info = node._find_clothes_lora(pipe)
     selected = next(entry for entry in loras if entry["kind"] == kind)
-    assert info["name"] == selected["name"]
-    expected_strength = (loras.index(selected) + 1) / 10
-    assert info["strength"] == expected_strength
-    node._extract_pipe = lambda pipe: {"model": base, "clip": object(), "vae": object(), "audio_vae": object(), "model_kind": kind.lower()}
+    if kind == "MiniMaxH3":
+        assert info is None
+    else:
+        assert info["name"] == selected["name"]
+        expected_strength = (loras.index(selected) + 1) / 10
+        assert info["strength"] == expected_strength
+    node._extract_pipe = lambda pipe: {"model": base, "clip": object(), "vae": object(), "model_kind": kind.lower()}
 
     def sample(model):
-        assert model is not base
-        assert model.patches == ["style", info["rel_path"]]
-        physical["patches"] = model.patches.copy()
+        if kind == "MiniMaxH3":
+            assert model is base
+            assert model.patches == ["style"]
+        else:
+            assert model is not base
+            assert model.patches == ["style", info["rel_path"]]
+            physical["patches"] = model.patches.copy()
         if failure == "sample":
             raise RuntimeError("sample failed")
-        if kind == "MiniMaxH3":
-            torch = pytest.importorskip("torch")
-            return {"samples": torch.zeros(1, 24, 2, 4, 4)}
         return "samples"
 
     def decode():
@@ -108,12 +111,10 @@ def test_remove_clothes_uses_only_selected_lora_and_releases_it(generator, monke
             model = base.clone()
             model.patches.append(kwargs["lora_name"])
             return (model,)
-        if name == "MiniMaxH3ReferenceToVideo":
+        if name == "MiniMaxH3ImageConditioning":
             return "positive", "latent"
-        if name == "BasicGuider":
-            return (SimpleNamespace(model=kwargs["model"]),)
-        if name in {"KSampler", "SamplerCustomAdvanced"}:
-            return (sample(kwargs.get("model") or kwargs["guider"].model),)
+        if name == "KSampler":
+            return (sample(kwargs["model"]),)
         if name in {"VAEDecode", "VAEDecodeTiled"}:
             return (decode(),)
         return (object(),)
@@ -124,6 +125,7 @@ def test_remove_clothes_uses_only_selected_lora_and_releases_it(generator, monke
         return model.clone(), False
 
     monkeypatch.setattr(cg, "_call_comfy_node", call)
+    monkeypatch.setattr(cg.h3_image, "decode", lambda *args: decode())
     node._qi2_prepare_model = prepare
     node._qi2_sample = lambda model, *args, **kwargs: sample(model)
     node._qi2_decode = lambda *args: decode()
@@ -132,8 +134,11 @@ def test_remove_clothes_uses_only_selected_lora_and_releases_it(generator, monke
             node._run_remove_clothes("character", pipe, {}, lora_info=info)
     else:
         assert node._run_remove_clothes("character", pipe, {}, lora_info=info) == "image"
-    assert loaded == [(info["rel_path"], expected_strength)]
-    assert released == ["detach", "cleanup"]
+    if kind == "MiniMaxH3":
+        assert loaded == released == []
+    else:
+        assert loaded == [(info["rel_path"], expected_strength)]
+        assert released == ["detach", "cleanup"]
     assert base.patches == ["style"]
     assert physical["patches"] == []
     assert all(ref() is None for ref in refs)

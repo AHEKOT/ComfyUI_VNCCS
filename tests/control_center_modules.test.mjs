@@ -6,14 +6,14 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/vnccs_control_center.js', import.meta.url), 'utf8');
 
-function setup(version = '3.2.0', versions = [{ version: '3.2.3' }], info = {}, utils = { error: 'not_found' }, runtime, dependencies = {}) {
+function setup(version = '3.2.0', versions = [{ version: '3.2.3' }], info = {}, utils = { error: 'not_found' }, dependencies = {}) {
     const requests = [];
     const context = createWidgetContext({
         AbortSignal,
         api: { async fetchApi(route) {
             requests.push(route);
             if (route === '/vnccs/module_status') return { ok: true, json: async () => ({
-                main: { version, ...info }, utils, dependencies, comfyui: runtime,
+                main: { version, ...info }, utils, dependencies,
             }) };
             if (versions instanceof Error) throw versions;
             return { ok: versions !== null, json: async () => versions };
@@ -34,27 +34,6 @@ function setup(version = '3.2.0', versions = [{ version: '3.2.3' }], info = {}, 
     });
     return { widget, requests, api: context.api };
 }
-
-test('runtime response warns for selected H3 and ignores stale or unrelated selections', async () => {
-    for (const [supported, selected, stale, expected] of [
-        [false, 'MiniMaxH3', false, 1], [true, 'MiniMaxH3', false, 0],
-        [false, 'QI2', false, 0], [false, 'MiniMaxH3', true, 0],
-    ]) {
-        const { widget } = setup('3.2.3', [], {}, {}, { h3_still_supported: supported });
-        widget.state.active_kind = selected;
-        let warnings = 0;
-        widget._showH3UpdateModal = () => warnings++;
-        if (stale) widget._beginModuleStatusRequest = () => () => false;
-        await widget._fetchModuleStatus();
-        assert.equal(warnings, expected);
-    }
-    const { widget } = setup('3.2.3', [], {}, {}, { h3_still_supported: false });
-    widget.state.active_kind = 'MiniMaxH3';
-    widget._showH3UpdateModal = () => assert.fail('A late response must use the current family');
-    const pending = widget._fetchModuleStatus();
-    widget.state.active_kind = 'QI2';
-    await pending;
-});
 
 test('an older installed module shows the newer Registry release only in its pill', async () => {
     const { widget, requests } = setup('3.2.0', [
@@ -113,7 +92,7 @@ test('Utils is compared with its own Manager package ID', async () => {
 });
 
 test('dependency warnings leave the current module pill green', async () => {
-    const { widget } = setup('3.3.1', [{ version: '3.3.1' }], {}, undefined, undefined, {
+    const { widget } = setup('3.3.1', [{ version: '3.3.1' }], {}, undefined, {
         pack: { status: 'warning' }, other: { status: 'unsupported' },
     });
     widget._ensureDependencyPill = () => ({});

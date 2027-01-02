@@ -464,7 +464,7 @@ for (const mode of [{}, { clone: true }, { clothes: true }]) {
     test(`family changes update visible and serialized resolution (${JSON.stringify(mode)})`, () => {
         const { widget, switchTo, serialized } = setup(mode);
         const section = mode.clone ? "common" : "pose_generation";
-        for (const [kind, size] of [["QI2", 1024], ["MiniMaxH3", 1536], ["Klein9b", 1024], ["MiniMaxH3", 1536], ["QI2", 1024]]) {
+        for (const [kind, size] of [["QI2", 1024], ["MiniMaxH3", 16384], ["Klein9b", 1024], ["MiniMaxH3", 16384], ["QI2", 1024]]) {
             switchTo(kind);
             assert.equal(widget.data[section].target_size, size);
             assert.equal(JSON.parse(serialized.value)[section].target_size, size);
@@ -494,7 +494,7 @@ test("manual choice survives polling, workflow reload, and switching back to a f
 test("legacy defaults adapt on load while a saved custom size is preserved", () => {
     const defaults = setup({ kind: "MiniMaxH3" });
     defaults.timers.get(1)();
-    assert.equal(defaults.widget.data.pose_generation.target_size, 1536);
+    assert.equal(defaults.widget.data.pose_generation.target_size, 16384);
     const custom = setup({ kind: "MiniMaxH3", saved: { pose_generation: { target_size: 2048 } } });
     custom.timers.get(1)();
     assert.equal(custom.widget.data.pose_generation.target_size, 2048);
@@ -509,7 +509,7 @@ test("events are scoped to the upstream widget and reconnection is detected", ()
     assert.equal(widget.data.pose_generation.target_size, 1024);
     graph.links[0].origin_id = 3;
     timers.get(1)();
-    assert.equal(widget.data.pose_generation.target_size, 1536);
+    assert.equal(widget.data.pose_generation.target_size, 16384);
 });
 
 test("reroutes work and disconnected or cyclic graphs do not select an unrelated widget", () => {
@@ -518,7 +518,7 @@ test("reroutes work and disconnected or cyclic graphs do not select an unrelated
     graph.links[0].origin_id = 4;
     graph.links[1] = { origin_id: 1 };
     timers.get(1)();
-    assert.equal(widget.data.pose_generation.target_size, 1536);
+    assert.equal(widget.data.pose_generation.target_size, 16384);
     graph.links[1].origin_id = 4;
     assert.equal(widget.syncModelResolution(), false);
     widget.node.inputs[0].link = null;
@@ -553,7 +553,7 @@ test("serialization synchronizes resolution even before the next UI poll", async
     const serialized = { widgets_values: ["{}"] };
     node.onSerialize(serialized);
     assert.equal(serialized.originalHookCalled, true);
-    assert.equal(JSON.parse(serialized.widgets_values[0]).pose_generation.target_size, 1536);
+    assert.equal(JSON.parse(serialized.widgets_values[0]).pose_generation.target_size, 16384);
 });
 
 for (const mode of [{}, { clone: true }, { clothes: true }]) {
@@ -593,7 +593,7 @@ test("unscoped browser backup cannot replace a new workflow's model defaults", (
     fresh.switchTo("QI2", 1, "Model A");
     assert.equal(fresh.widget.data.pose_generation.target_size, 1024);
     fresh.switchTo("MiniMaxH3", 1, "Model B");
-    assert.equal(fresh.widget.data.pose_generation.target_size, 1536);
+    assert.equal(fresh.widget.data.pose_generation.target_size, 16384);
 });
 
 test("explicit workflow model preferences win over an older browser backup", () => {

@@ -1280,8 +1280,7 @@ app.registerExtension({
 
                 const usesClothesCore = () => {
                     const kind = getConnectedModelKind().toLowerCase();
-                    return kind !== "ideogram4.6" && !(["h3", "minimaxh3"].includes(kind)
-                        && getConnectedControlCenterWidget()?._hasH3Image?.() !== false);
+                    return !["ideogram4.6", "h3", "minimaxh3"].includes(kind);
                 };
 
                 const findConnectedClothesCoreLora = (preferredPath = "") => {
@@ -1588,18 +1587,17 @@ app.registerExtension({
                     if (!els.target_size) return;
                     const kind = getConnectedModelKind().toLowerCase().replace(/[^a-z0-9]/g, "");
                     const isH3 = ["h3", "minimaxh3"].includes(kind);
-                    const imageMode = isH3 && getConnectedControlCenterWidget()?._hasH3Image?.() !== false;
-                    const scale = imageMode ? H3_IMAGE_SCALE : STANDARD_SCALE;
-                    const defaultSize = imageMode ? scale.defaultSize : kind === "ideogram46" ? 3072 : isH3 ? 1536 : scale.defaultSize;
-                    if (imageMode) state.gen_settings.h3_image_target_size ??= null;
-                    const selected = imageMode ? state.gen_settings.h3_image_target_size : state.gen_settings.target_size;
+                    const scale = isH3 ? H3_IMAGE_SCALE : STANDARD_SCALE;
+                    const defaultSize = kind === "ideogram46" ? 3072 : scale.defaultSize;
+                    if (isH3) state.gen_settings.h3_image_target_size ??= null;
+                    const selected = isH3 ? state.gen_settings.h3_image_target_size : state.gen_settings.target_size;
                     const size = selected ?? defaultSize;
                     els.target_size.max = String(scale.maxMP);
                     els.target_size.value = scale.resolutionScaleMegapixels(size).toFixed(1);
                     els.target_size.oninput = () => {
                         const { resolutionScaleValue, resolutionScaleText } = scale;
                         const resolutionSlider = els.target_size;
-                        const key = imageMode ? "h3_image_target_size" : "target_size";
+                        const key = isH3 ? "h3_image_target_size" : "target_size";
                         state.gen_settings[key] = resolutionScaleValue(resolutionSlider.value);
                         els.target_size_value.textContent = resolutionScaleText(state.gen_settings[key]);
                         saveState();

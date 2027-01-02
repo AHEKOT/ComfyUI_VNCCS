@@ -1,3 +1,24 @@
+# VNCCS 3.4.7 Changelog
+
+## MiniMax H3 Image
+
+- **Character Creator** now opens on **MiniMax** by default. The MiniMax tab replaces Illustrious and shares the style library and character presets with Qwen Image 2.1 and Ideogram 4.6.
+- **Control Center** now uses MiniMax H3 Image to generate still images directly, without a video or audio VAE. Saved Ref2VA selections switch to H3 Image when it is available in the catalog.
+- The MiniMax download includes the INT8 ConvRot model, Qwen3-VL 32B NVFP4 text encoder, FP16 image VAE, and **VNCCS Lucid Dreams H3** LoRA. VNCCS downloads missing files on demand and verifies their checksums.
+- MiniMax H3 Image defaults to **16 MP** and six Euler steps. The resolution slider covers **1–32 MP**. **Clothes Designer** remembers the MiniMax resolution separately from other models.
+- **Character Creator** and the pose generators apply Lucid Dreams H3 automatically. **Clothes Designer**, **Clothes Generator**, and the **Remove Clothes** stage of **Character Clone Generator** can use H3 Image without the Clothes Core LoRA.
+- **Background Generator** can now use H3 Image to create variants of a source background.
+
+## Reference Images and Output Resolution
+
+- **VNCCS Flux Klein Encoder**, **Ideogram 4.6**, and **MiniMax H3 Image** keep reference images at their original dimensions when encoding them. The resolution setting controls the generated image size. Ideogram resizes the first reference for **Snapback** only when its dimensions differ from the decoded image.
+- **CG Creator** now captures the camera reference using the source background's pixel count and the selected aspect ratio. Changing the final CG resolution leaves the reference size unchanged.
+- Fixed a **Character Cloner** error when creating thumbnails for extremely wide or tall reference images.
+
+## Background Removal
+
+- Removed **SAM3 Details Recovery** from **BG Remove** and **VNCCS Chroma Key**. **Control Center** no longer checks for Easy SAM3. The generators ignore saved SAM3 options and keep existing chroma key settings.
+
 # VNCCS 3.4.6 Changelog
 
 ## Ideogram 4.6

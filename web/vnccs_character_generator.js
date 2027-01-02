@@ -2511,7 +2511,6 @@ class CharacterGeneratorWidget {
         const source = this.controlCenterWidgetNode();
         let kind = "";
         let modelKey = "";
-        let h3Image = false;
         if (source) {
             if (sourceId != null && String(source.id) !== String(sourceId)) return false;
             const stateWidget = source.widgets?.find(widget => widget.name === "node_state");
@@ -2520,12 +2519,7 @@ class CharacterGeneratorWidget {
             kind = String(state.active_kind || "QI2").trim().toLowerCase();
             const family = state.active_kind || "QI2";
             const type = state.selected_types_by_kind?.[family] || (kind === "qi2" && state.selected_type) || "unet";
-            let model = state.selected_models?.[`${family}:${type}`] || state.selected_model || "";
-            if (kind === "minimaxh3") {
-                const imageModel = source._cc_widget?.config?.models?.find(entry => entry.h3_image);
-                h3Image = Boolean(imageModel || model.startsWith("MiniMax H3 Image"));
-                if (imageModel) model = imageModel.name;
-            }
+            const model = state.selected_models?.[`${family}:${type}`] || state.selected_model || "";
             modelKey = JSON.stringify([kind, type, model]);
         } else if (this.isEmotions && sourceId == null) {
             kind = this.connectedEmotionStudioMode();
@@ -2533,6 +2527,7 @@ class CharacterGeneratorWidget {
             return false;
         }
         if (![...NATIVE_ALPHA_MODELS, "klein9b", "minimaxh3", "anima", "illustrious"].includes(kind)) return false;
+        const h3Image = kind === "minimaxh3";
         const previousKind = this.data.ui?.resolution_model_kind;
         const previousBgKind = this.data.ui?.bg_remove_model_kind;
         let changed = false;
@@ -2557,10 +2552,12 @@ class CharacterGeneratorWidget {
             if (Number.isFinite(savedSize) && !imageDefault) {
                 const { finiteResolutionScaleValue, resolutionScaleMegapixels } = h3Image ? H3_IMAGE_SCALE : STANDARD_SCALE;
                 settings.target_size = finiteResolutionScaleValue(resolutionScaleMegapixels(savedSize));
-            } else if (h3Image || previousKey || (previousKind && previousKind !== kind) || (!previousKind && Number(settings.target_size) === 1024)) {
+            } else if (previousKey || (previousKind && previousKind !== kind)
+                    || (!previousKind && Number(settings.target_size) === 1024)
+                    || (h3Image && Number(settings.target_size) === 1536)) {
                 // Use family defaults only for a model without a saved choice.
                 settings.target_size = h3Image ? H3_IMAGE_SCALE.defaultSize
-                    : kind === "ideogram4.6" ? 3072 : kind === "minimaxh3" ? 1536 : 1024;
+                    : kind === "ideogram4.6" ? 3072 : 1024;
             }
             this.data.ui = { ...this.data.ui, resolution_model_key: modelKey };
             if (h3Image) this.data.ui.resolution_h3_image = true;

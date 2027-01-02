@@ -403,11 +403,13 @@ def generator_module(monkeypatch):
     prefix = package + '.nodes.'
     from nodes import runtime_cleanup
     from nodes.vnccs_control_center import (
+        H3_LUCID_DREAMS, _model_file_for_load,
         _model_file_signature, _resolve_model_download_path, _validate_downloaded_model_file,
         _create_download_staging_file, _download_with_progress,
     )
     monkeypatch.setitem(sys.modules, prefix + 'runtime_cleanup', runtime_cleanup)
     module(prefix + 'vnccs_control_center', _apply_lora_standard=lambda *a: None,
+           H3_LUCID_DREAMS=H3_LUCID_DREAMS, _model_file_for_load=_model_file_for_load,
            _find_model_on_disk=lambda *a: None, _rel_within_folder=lambda *a: None,
            _entry_kind=lambda entry: '', _model_file_signature=_model_file_signature,
            _resolve_model_download_path=_resolve_model_download_path,

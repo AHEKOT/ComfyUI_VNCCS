@@ -1005,10 +1005,10 @@ def test_h3_image_scale_changes_only_latent_dimensions(monkeypatch, align):
         assert width % 32 == height % 32 == 0
 
 
-def test_h3_pose_generation_follows_reference_workflow_and_returns_first_frame(monkeypatch):
+def test_h3_image_generates_one_image_per_pose(monkeypatch):
     torch = pytest.importorskip("torch")
     calls = []
-    decoded = torch.rand(5, 8, 8, 3)
+    decoded = torch.rand(1, 8, 8, 3)
     pose = torch.rand(2, 64, 64, 3)
     character = torch.rand(2, 64, 64, 3)
 
@@ -1020,15 +1020,14 @@ def test_h3_pose_generation_follows_reference_workflow_and_returns_first_frame(m
         def _extract_pipe(self, pipe):
             return {
                 "clip": "clip",
-                "vae": "video_vae",
-                "audio_vae": "audio_vae",
+                "vae": "image_vae",
                 "model": "model",
                 "model_kind": "minimaxh3",
                 "model_entry": {"kind": "MiniMaxH3"},
                 "seed": 77,
-                "steps": 8,
+                "steps": 6,
                 "cfg": 1.0,
-                "sampler": "res_multistep",
+                "sampler": "euler",
                 "scheduler": "simple",
             }
 
@@ -1038,12 +1037,8 @@ def test_h3_pose_generation_follows_reference_workflow_and_returns_first_frame(m
     def fake_call(class_name, **kwargs):
         calls.append((class_name, kwargs))
         outputs = {
-            "KSamplerSelect": ("sampler",),
-            "BasicScheduler": ("sigmas",),
-            "MiniMaxH3ReferenceToVideo": ("positive", "latent"),
-            "BasicGuider": ("guider",),
-            "RandomNoise": ("noise",),
-            "SamplerCustomAdvanced": ({"samples": torch.rand(1, 24, 2, 4, 4)}, "denoised"),
+            "MiniMaxH3ImageConditioning": ("positive", "latent"),
+            "KSampler": ({"samples": torch.rand(1, 24, 1, 4, 4)},),
             "VAEDecode": (decoded,),
         }
         return outputs[class_name]
@@ -1057,29 +1052,20 @@ def test_h3_pose_generation_follows_reference_workflow_and_returns_first_frame(m
         object(),
         "Draw character from image2\n<lighting>",
         {"target_size": 2048},
-        lora_info={"exists": True, "enabled": True, "path": "/models/loras/H3_PoseStudioV1.safetensors"},
+        lora_info={"exists": True, "enabled": True, "path": "/models/loras/VNCCS_H3_LucidDreamsV1.safetensors"},
         sampler_settings={"inherit_pipe": True, "denoise": 1.0},
         vae_decode_settings={"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8},
     )
 
     names = [name for name, _ in calls]
-    assert names == [
-        "KSamplerSelect",
-        "BasicScheduler",
-        "MiniMaxH3ReferenceToVideo",
-        "MiniMaxH3ReferenceToVideo",
-        "BasicGuider",
-        "RandomNoise",
-        "SamplerCustomAdvanced",
-        "BasicGuider",
-        "RandomNoise",
-        "SamplerCustomAdvanced",
-        "VAEDecode",
-        "VAEDecode",
-    ]
-    scheduler_call = next(kwargs for name, kwargs in calls if name == "BasicScheduler")
-    assert scheduler_call["model"] == "pose_model"
-    h3_calls = [kwargs for name, kwargs in calls if name == "MiniMaxH3ReferenceToVideo"]
+    assert names == ["MiniMaxH3ImageConditioning"] * 2 + ["KSampler"] * 2 + ["VAEDecode"] * 2
+    for name, kwargs in calls:
+        if name == "KSampler":
+            assert kwargs["model"] == "pose_model"
+            assert kwargs["positive"] == kwargs["negative"] == "positive"
+            assert kwargs["latent_image"] == "latent"
+            assert (kwargs["steps"], kwargs["sampler_name"], kwargs["seed"]) == (6, "euler", 77)
+    h3_calls = [kwargs for name, kwargs in calls if name == "MiniMaxH3ImageConditioning"]
     for name, kwargs in calls:
         if name == "VAEDecode":
             assert kwargs["samples"]["samples"].shape == (1, 24, 1, 4, 4)
@@ -1088,33 +1074,16 @@ def test_h3_pose_generation_follows_reference_workflow_and_returns_first_frame(m
         assert h3_kwargs["prompt"] == "Draw character from image2\n<lighting>"
         assert h3_kwargs["width"] == h3_kwargs["height"]
         assert h3_kwargs["width"] * h3_kwargs["height"] == pytest.approx(2048 * 1024, rel=0.025)
-        assert h3_kwargs["length"] == 5
-        assert h3_kwargs["ref_image_size"] == "max"
-        assert list(h3_kwargs["ref_images"]) == ["ref_image_1", "ref_image_2"]
-        assert h3_kwargs["ref_images"]["ref_image_1"].shape[0] == 1
-        assert h3_kwargs["ref_images"]["ref_image_2"].shape[0] == 1
-        assert torch.equal(h3_kwargs["ref_images"]["ref_image_1"], pose[index:index + 1])
-        assert torch.equal(h3_kwargs["ref_images"]["ref_image_2"], character[:1])
+        assert h3_kwargs["vae"] == "image_vae"
+        assert list(h3_kwargs["images"]) == ["image_1", "image_2"]
+        assert h3_kwargs["images"]["image_1"].shape[0] == 1
+        assert h3_kwargs["images"]["image_2"].shape[0] == 1
+        assert torch.equal(h3_kwargs["images"]["image_1"], pose[index:index + 1])
+        assert torch.equal(h3_kwargs["images"]["image_2"], character[:1])
     assert result.shape == (2, 8, 8, 3)
     assert result.device.type == "cpu"
     assert torch.equal(result[0:1], decoded[:1])
     assert torch.equal(result[1:2], decoded[:1])
-
-
-def test_h3_first_frame_cpu_copy_does_not_retain_video_storage():
-    torch = pytest.importorskip("torch")
-    decoded_video = torch.rand(124, 8, 8, 3)
-
-    first_frame = cg.VNCCS_CharacterGenerator()._h3_first_frame_to_cpu(decoded_video)
-
-    assert first_frame.shape == (1, 8, 8, 3)
-    assert first_frame.device.type == "cpu"
-    assert first_frame.untyped_storage().nbytes() == first_frame.numel() * first_frame.element_size()
-    assert first_frame.untyped_storage().data_ptr() != decoded_video.untyped_storage().data_ptr()
-
-
-def test_h3_uses_minimum_frame_count_from_reference_workflow():
-    assert cg.H3_FRAME_COUNT == 5
 
 
 def test_h3_pose_generation_requires_control_center_lora():
@@ -1125,7 +1094,7 @@ def test_h3_pose_generation_requires_control_center_lora():
             object(),
             object(),
             object(),
-            {"status": "missing", "exists": False, "message": "PoseStudio: not downloaded"},
+            {"status": "missing", "exists": False, "message": "VNCCS Lucid Dreams H3: not downloaded"},
         )
 
 
@@ -1144,28 +1113,28 @@ def test_comfy_v3_node_output_is_unwrapped_for_h3_nodes(monkeypatch):
     monkeypatch.setattr(
         cg,
         "comfy_nodes",
-        types.SimpleNamespace(NODE_CLASS_MAPPINGS={"MiniMaxH3ReferenceToVideo": FakeH3Node}),
+        types.SimpleNamespace(NODE_CLASS_MAPPINGS={"MiniMaxH3ImageConditioning": FakeH3Node}),
     )
 
-    assert cg._call_comfy_node("MiniMaxH3ReferenceToVideo") == ("positive", "latent")
+    assert cg._call_comfy_node("MiniMaxH3ImageConditioning") == ("positive", "latent")
 
 
 def test_h3_custom_pose_lora_must_be_enabled_in_control_center(monkeypatch):
     monkeypatch.setattr(
         cg,
-        "_find_model_on_disk",
-        lambda path: ("/models/loras/MiniMax/H3_PoseStudioV1.safetensors", True),
+        "_model_file_for_load",
+        lambda entry, category: ("/models/loras/MiniMax/VNCCS_H3_LucidDreamsV1.safetensors", True),
     )
     pipe = types.SimpleNamespace(
         model_entry={"kind": "MiniMaxH3"},
         model_kind="minimaxh3",
         lora_entries=[{
-            "name": "H3_PoseStudioV1",
-            "local_path": "models/loras/MiniMax/H3_PoseStudioV1.safetensors",
+            "name": cg.H3_LUCID_DREAMS,
+            "local_path": "models/loras/MiniMax/VNCCS_H3_LucidDreamsV1.safetensors",
             "kind": "MiniMaxH3",
             "custom": True,
         }],
-        lora_states=[{"name": "H3_PoseStudioV1", "auto_apply": False, "strength": 1.0}],
+        lora_states=[{"name": cg.H3_LUCID_DREAMS, "auto_apply": False, "strength": 1.0}],
     )
 
     disabled = cg.VNCCS_CharacterGenerator()._find_pose_lora(pipe)
