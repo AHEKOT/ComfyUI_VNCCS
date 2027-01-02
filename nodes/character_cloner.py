@@ -257,7 +257,14 @@ Return all keys in a raw JSON object. Do not output the word 'tag' as a value.""
             )
             with Image.open(image_path) as source:
                 image = _composite_pil_alpha(ImageOps.exif_transpose(source))
-                image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                # Some Pillow versions round the shorter edge down to zero.
+                limit = 512
+                lanczos = getattr(Image, "Resampling", Image).LANCZOS
+                if max(image.size) > limit * min(image.size):
+                    size = (limit, 1) if image.width > image.height else (1, limit)
+                    image = image.resize(size, lanczos)
+                else:
+                    image.thumbnail((limit, limit), lanczos)
                 reference = pil2tensor(image)
             log_stage("describing_reference", component="Cloner")
             log_prompts("Character reference description", system=system_prompt, user=prompt_instruction)

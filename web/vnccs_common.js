@@ -42,26 +42,37 @@ const RESOLUTION_SCALE_PRESETS = new Map([
     [1.3, 1344],
     [1.5, 1536],
 ]);
-export const resolutionScaleMegapixels = value => {
-    const numeric = Number(value);
-    const megapixels = Number.isFinite(numeric) ? numeric / RESOLUTION_SCALE_BASE : RESOLUTION_SCALE_MIN_MP;
-    return Math.max(RESOLUTION_SCALE_MIN_MP, Math.min(RESOLUTION_SCALE_MAX_MP, megapixels));
-};
-export const resolutionScaleValue = megapixels => {
-    const clamped = Math.max(
-        RESOLUTION_SCALE_MIN_MP,
-        Math.min(RESOLUTION_SCALE_MAX_MP, Number(megapixels) || RESOLUTION_SCALE_MIN_MP)
-    );
-    const stepped = Number((Math.round(clamped / RESOLUTION_SCALE_STEP_MP) * RESOLUTION_SCALE_STEP_MP).toFixed(1));
-    return RESOLUTION_SCALE_PRESETS.get(stepped) ?? Math.round(stepped * RESOLUTION_SCALE_BASE);
-};
-export const resolutionScaleText = value => `${resolutionScaleMegapixels(value).toFixed(1)} MP`;
+function createResolutionScale(defaultMP, maxMP) {
+    const resolutionScaleMegapixels = value => {
+        const numeric = Number(value);
+        const megapixels = Number.isFinite(numeric) ? numeric / RESOLUTION_SCALE_BASE : RESOLUTION_SCALE_MIN_MP;
+        return Math.max(RESOLUTION_SCALE_MIN_MP, Math.min(maxMP, megapixels));
+    };
+    const resolutionScaleValue = megapixels => {
+        const clamped = Math.max(
+            RESOLUTION_SCALE_MIN_MP,
+            Math.min(maxMP, Number(megapixels) || RESOLUTION_SCALE_MIN_MP)
+        );
+        const stepped = Number((Math.round(clamped / RESOLUTION_SCALE_STEP_MP) * RESOLUTION_SCALE_STEP_MP).toFixed(1));
+        return RESOLUTION_SCALE_PRESETS.get(stepped) ?? Math.round(stepped * RESOLUTION_SCALE_BASE);
+    };
+    const resolutionScaleText = value => `${resolutionScaleMegapixels(value).toFixed(1)} MP`;
 
-// Generator restoration falls back to the minimum for non-finite values.
-export function finiteResolutionScaleValue(megapixels) {
-    const numeric = Number(megapixels);
-    return resolutionScaleValue(Number.isFinite(numeric) ? numeric : RESOLUTION_SCALE_MIN_MP);
+    // Generator restoration falls back to the minimum for non-finite values.
+    function finiteResolutionScaleValue(megapixels) {
+        const numeric = Number(megapixels);
+        return resolutionScaleValue(Number.isFinite(numeric) ? numeric : RESOLUTION_SCALE_MIN_MP);
+    }
+    return { defaultSize: defaultMP * RESOLUTION_SCALE_BASE, maxMP, resolutionScaleMegapixels,
+        resolutionScaleValue, resolutionScaleText, finiteResolutionScaleValue };
 }
+
+export const STANDARD_SCALE = createResolutionScale(1, RESOLUTION_SCALE_MAX_MP);
+export const H3_IMAGE_SCALE = createResolutionScale(16, 32);
+export const resolutionScaleMegapixels = STANDARD_SCALE.resolutionScaleMegapixels;
+export const resolutionScaleValue = STANDARD_SCALE.resolutionScaleValue;
+export const resolutionScaleText = STANDARD_SCALE.resolutionScaleText;
+export const finiteResolutionScaleValue = STANDARD_SCALE.finiteResolutionScaleValue;
 
 export function normalizeUploadFile(file, prefix = "vnccs_upload") {
     const originalName = String(file?.name || "").trim();

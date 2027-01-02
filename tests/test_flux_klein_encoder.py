@@ -191,9 +191,9 @@ def test_three_images_chain_reference_conditioning_in_input_order(monkeypatch):
         "conditioned-2",
     ]
     assert [call["latent"] for call in reference_calls] == [
-        "latent-scaled-image-1",
-        "latent-scaled-image-2",
-        "latent-scaled-image-3",
+        "latent-image-1",
+        "latent-image-2",
+        "latent-image-3",
     ]
     zero_call = next(kwargs for name, kwargs in calls if name == "ConditioningZeroOut")
     assert zero_call["conditioning"] == "base-positive"
@@ -203,7 +203,7 @@ def test_three_images_chain_reference_conditioning_in_input_order(monkeypatch):
 
 
 @pytest.mark.parametrize("height,width", [(836, 1254), (2243, 935), (1152, 768)])
-def test_clothes_alignment_applies_after_scaling_image1_only(monkeypatch, height, width):
+def test_clothes_alignment_applies_only_to_output_latent(monkeypatch, height, width):
     calls = []
     image1 = object()
     image2 = SimpleNamespace(shape=(1, 677, 999, 4))
@@ -216,10 +216,6 @@ def test_clothes_alignment_applies_after_scaling_image1_only(monkeypatch, height
             assert kwargs["image"] is image1
             assert kwargs["megapixels"] == 1.5
             return (scaled1,)
-        if name == "ImageScale":
-            assert kwargs["image"] is scaled1
-            assert kwargs["crop"] == "disabled"
-            return (SimpleNamespace(shape=(1, kwargs["height"], kwargs["width"], 3)),)
         return (name,)
 
     monkeypatch.setattr(encoder_module, "_call_comfy_node", call)
@@ -227,13 +223,13 @@ def test_clothes_alignment_applies_after_scaling_image1_only(monkeypatch, height
         "clip", "prompt", "vae", image1, image2, image3, megapixels=1.5, align_image1=True,
     )
     pixels = [kwargs["pixels"] for name, kwargs in calls if name == "VAEEncode"]
-    assert pixels[0].shape == (1, height // 32 * 32, width // 32 * 32, 3)
+    assert pixels[0] is image1
     assert pixels[1] is image2
     assert pixels[2] is image3
     assert dict(calls)["EmptyFlux2LatentImage"] == {
         "width": width // 32 * 32, "height": height // 32 * 32, "batch_size": 1,
     }
-    assert sum(name == "ImageScale" for name, _ in calls) == int(width % 32 != 0 or height % 32 != 0)
+    assert "ImageScale" not in dict(calls)
     assert sum(name == "ImageScaleToTotalPixels" for name, _ in calls) == 1
 
 

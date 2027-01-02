@@ -448,18 +448,18 @@ class TestModuleStatusHelpers:
         assert _registered_node_class(spec, mappings={"FaceDetailer": FaceDetailer}) is FaceDetailer
 
     def test_registered_node_class_supports_v3_node_id(self):
-        class EasySam3Loader:
+        class ExampleLoader:
             pass
 
         spec = {
-            "node_id": "easy sam3ModelLoader",
-            "class_names": ["LoadSam3Model"],
+            "node_id": "example modelLoader",
+            "class_names": ["LoadExampleModel"],
         }
 
         assert _registered_node_class(
             spec,
-            mappings={"easy sam3ModelLoader": EasySam3Loader},
-        ) is EasySam3Loader
+            mappings={"example modelLoader": ExampleLoader},
+        ) is ExampleLoader
 
     def test_dependency_status_exposes_registry_ids_for_manager_installation(self):
         path = os.path.join(
@@ -473,7 +473,7 @@ class TestModuleStatusHelpers:
         assert '"manager_id": "ComfyUI-GGUF"' not in source
         assert '"manager_id": "comfyui-impact-pack"' in source
         assert '"manager_id": "comfyui-impact-subpack"' in source
-        assert '"manager_id": "comfyui-easy-sam3"' in source
+        assert "comfyui-easy-sam3" not in source.lower()
         assert '"manager_version": "latest"' in source
         assert '"darwin_compatibility_warning"' in source
 

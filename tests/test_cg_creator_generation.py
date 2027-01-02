@@ -438,6 +438,8 @@ def test_resolution_scale_drives_native_latent_dimensions_and_saves_decoded_size
     image, metadata = generation.generate_image({"resolution_mp": megapixels}, "scaled-frame", threading.Event(), runtime.reference, runtime.background)
     calls = dict(runtime.calls)
     assert calls["TextEncodeQwenImage21"]["resolution"] == resolution
+    assert calls["TextEncodeQwenImage21"]["images"]["image_1"][1] == runtime.background.size
+    assert calls["TextEncodeQwenImage21"]["images"]["image_2"][1] == runtime.reference.size
     assert runtime.reference.size == (1888, 1056)
     assert calls["ImageScaleToTotalPixels"] == {"image": calls["TextEncodeQwenImage21"]["images"]["image_2"],
         "upscale_method": "nearest-exact", "megapixels": 1.3 if megapixels == 1.25 else megapixels, "resolution_steps": 1}

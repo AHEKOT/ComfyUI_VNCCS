@@ -1,51 +1,11 @@
 """Shared image processing and the standalone VNCCS Chroma Key node."""
-from ..operation_logger import log_event, log_stage, log_prompts
+from ..operation_logger import log_event
+from .runtime_cleanup import node_outputs
 
-import os
-from .runtime_cleanup import invoke_node, node_outputs, NodeUnavailable
-import math
-import platform
-import threading
 import torch
 import numpy as np
 import cv2
 import torch.nn.functional as F
-
-try:
-    from ..utils import get_full_path_agnostic
-except Exception:
-    from utils import get_full_path_agnostic
-
-try:
-    import folder_paths
-except ImportError:
-    folder_paths = None
-
-try:
-    from huggingface_hub import hf_hub_download
-except ImportError:
-    hf_hub_download = None
-
-# Device selection for optional SAM3 recovery
-def _select_torch_device():
-    if torch.cuda.is_available():
-        return "cuda"
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        return "xpu"
-    return "cpu"
-
-# Register the optional SAM3 model directory
-if folder_paths:
-    folder_paths.add_model_folder_path("sam3", os.path.join(folder_paths.models_dir, "sam3"))
-
-SAM3_MODEL_REPO_ID = "yolain/sam3-safetensors"
-SAM3_MODEL_FILENAME = "sam3-fp16.safetensors"
-SAM3_MODEL_REVISION = "eb174af94625028887dfe92d2d8483ca5a5d3336"
-_SAM3_DOWNLOAD_LOCK = threading.Lock()
-
-def _sam3_recovery_runtime_supported():
-    """Easy SAM3 currently requires Triton/decord and cannot run on macOS/MPS."""
-    return platform.system().lower() != "darwin"
 
 # --- Shared helpers ---
 
@@ -149,153 +109,11 @@ def _as_bool(value, default=False):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return bool(value)
 
-def _get_comfy_node_class(class_names):
-    try:
-        import nodes as comfy_nodes
-    except Exception:
-        comfy_nodes = None
-    mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}) if comfy_nodes else {}
-    for class_name in class_names:
-        cls = mappings.get(class_name)
-        if cls is not None:
-            return cls
-    return None
-
 def _unwrap_node_result(value):
     result = value if isinstance(value, tuple) else node_outputs(value)
     return result[0] if len(result) == 1 else result
 
 
-def _call_registered_node(class_names, method_names=None, **kwargs):
-    cls = _get_comfy_node_class(class_names)
-    methods = (*tuple(method_names or ()), "segment", "segment_image")
-    result = invoke_node(cls, "/".join(class_names), kwargs, methods=methods)
-    return _unwrap_node_result(result)
-
-
-def _sam3_model_dir():
-    if folder_paths is None or not getattr(folder_paths, "models_dir", None):
-        return os.path.join("models", "sam3")
-    try:
-        folders = folder_paths.get_folder_paths("sam3") or []
-        for folder in folders:
-            if folder:
-                return folder
-    except Exception:
-        pass
-    return os.path.join(folder_paths.models_dir, "sam3")
-
-def _find_sam3_model_file(filename):
-    if folder_paths is not None:
-        try:
-            path = get_full_path_agnostic(folder_paths, "sam3", filename, require_exists=True)
-            if path and os.path.exists(path):
-                return path
-        except Exception:
-            pass
-    target = os.path.join(_sam3_model_dir(), filename)
-    return target if os.path.exists(target) else None
-
-def _ensure_sam3_model_available():
-    filename = SAM3_MODEL_FILENAME
-    filename = os.path.basename(str(filename or SAM3_MODEL_FILENAME))
-    existing = _find_sam3_model_file(filename)
-    if existing:
-        return filename
-    if hf_hub_download is None:
-        raise NodeUnavailable(
-            "SAM3 model is missing and huggingface_hub is not installed. "
-            f"Install huggingface_hub or place '{filename}' in '{_sam3_model_dir()}'."
-        )
-
-    with _SAM3_DOWNLOAD_LOCK:
-        existing = _find_sam3_model_file(filename)
-        if existing:
-            return filename
-
-        repo_id = SAM3_MODEL_REPO_ID
-        revision = SAM3_MODEL_REVISION
-        target_dir = _sam3_model_dir()
-        os.makedirs(target_dir, exist_ok=True)
-        log_stage("download", component="SAM3", file=filename, repository=repo_id)
-        try:
-            path = hf_hub_download(
-                repo_id=repo_id,
-                filename=filename,
-                revision=revision,
-                local_dir=target_dir,
-                token=False,
-            )
-        except OSError as exc:
-            raise NodeUnavailable(
-                "Failed to download SAM3 model. "
-                f"Place '{filename}' in '{target_dir}' manually or check access to Hugging Face repo '{repo_id}'. "
-                f"Original error: {exc}"
-            ) from exc
-
-        if not os.path.exists(path):
-            raise NodeUnavailable(f"SAM3 download completed but '{path}' was not created")
-        log_event("asset_ready", component="SAM3", file=os.path.basename(path))
-        return filename
-
-def _normalize_mask_batch(value, target_hw, batch_size, stage="mask"):
-    tensors = []
-
-    def collect(item):
-        if isinstance(item, tuple):
-            if item:
-                collect(item[0])
-            return
-        if isinstance(item, list):
-            for child in item:
-                collect(child)
-            return
-        if torch.is_tensor(item):
-            tensors.append(item)
-
-    collect(value)
-    if not tensors:
-        raise RuntimeError(f"VNCCS Chroma Key: {stage} did not return a tensor mask")
-
-    masks = []
-    for tensor in tensors:
-        t = _ensure_float01(tensor.detach() if tensor.requires_grad else tensor)
-        if t.ndim == 2:
-            t = t.unsqueeze(0)
-        elif t.ndim == 3:
-            if t.shape[0] == batch_size and tuple(t.shape[-2:]) == tuple(target_hw):
-                pass
-            elif t.shape[-1] <= 4 and tuple(t.shape[:2]) == tuple(target_hw):
-                t = t[..., 0].unsqueeze(0)
-            elif t.shape[0] <= 4 and tuple(t.shape[-2:]) == tuple(target_hw):
-                t = t[0:1]
-        elif t.ndim == 4:
-            if t.shape[-1] <= 4:
-                t = t[..., 0]
-            elif t.shape[1] <= 4:
-                t = t[:, 0, :, :]
-        if t.ndim != 3:
-            continue
-        if tuple(t.shape[-2:]) != tuple(target_hw):
-            t = F.interpolate(
-                t.unsqueeze(1),
-                size=target_hw,
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(1)
-        masks.append(t.clamp(0.0, 1.0))
-
-    if not masks:
-        raise RuntimeError(f"VNCCS Chroma Key: {stage} mask shape is unsupported")
-
-    mask = torch.cat(masks, dim=0)
-    if mask.shape[0] == 1 and batch_size > 1:
-        mask = mask.expand(batch_size, -1, -1)
-    if mask.shape[0] < batch_size:
-        raise RuntimeError(f"VNCCS Chroma Key: {stage} returned {mask.shape[0]} masks for {batch_size} images")
-    return mask[:batch_size].clamp(0.0, 1.0)
-
-# --- Guided Filter Helper ---
 class VNCCS_MaskExtractor:
     """Fill alpha with the selected background color, defaulting to bright green."""
     
@@ -349,9 +167,6 @@ class VNCCS_MaskExtractor:
 class VNCCSChromaKey:
     """VNCCS Chroma Key - soft chroma key with edge decontamination."""
 
-    SAM3_RECOVERY_ERODE_RADIUS = 4
-    SAM3_RECOVERY_MIN_FOREGROUND_OVERLAP = 0.55
-
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -368,10 +183,6 @@ class VNCCSChromaKey:
                 "matte_method": (["chroma_soft", "guided_edge", "pymatting_if_available", "screen_matte"], {"default": "screen_matte"}),
                 "screen_mode": (["auto", "green", "blue", "red"], {"default": "auto"}),
                 "output_mode": (["straight_rgba", "premultiplied_rgba"], {"default": "straight_rgba"}),
-                "use_sam3_recovery_mask": (
-                    "BOOLEAN",
-                    {"default": False, "label_on": "enabled", "label_off": "disabled", "display_name": "Use SAM3 Recovery Mask"},
-                ),
             }
         }
 
@@ -403,36 +214,11 @@ class VNCCSChromaKey:
         matte_method,
         screen_mode,
         output_mode,
-        use_sam3_recovery_mask=False,
-        sam3_settings=None,
     ):
         image = _normalize_image_batch(image, stage="chroma key input")
         log_event("matte_settings", component="ImageProcessing", images=image.shape[0],
                   method=matte_method, output_mode=output_mode, tolerance=tolerance,
-                  softness=softness, despill=despill_strength, edge_width=edge_width,
-                  recovery_mask=_as_bool(use_sam3_recovery_mask, False))
-        if _as_bool(use_sam3_recovery_mask, False):
-            if not _sam3_recovery_runtime_supported():
-                log_event("fallback", component="ImageProcessing", level="warning", message='SAM3 recovery is unsupported on macOS; using chroma key without recovery')
-            else:
-                try:
-                    return self._chroma_key_with_sam3_recovery(
-                        image=image,
-                        tolerance=tolerance,
-                        softness=softness,
-                        despill_strength=despill_strength,
-                        edge_width=edge_width,
-                        matte_cleanup=matte_cleanup,
-                        foreground_recover=foreground_recover,
-                        edge_decontaminate=edge_decontaminate,
-                        edge_choke=edge_choke,
-                        matte_method=matte_method,
-                        screen_mode=screen_mode,
-                        output_mode=output_mode,
-                        sam3_settings=sam3_settings,
-                    )
-                except (NodeUnavailable, ImportError, FileNotFoundError, NotImplementedError) as exc:
-                    log_event('fallback', component='ImageProcessing', level='warning', message=f'SAM3 recovery failed; using chroma key without recovery: {type(exc).__name__}: {exc}', error=str(exc))
+                  softness=softness, despill=despill_strength, edge_width=edge_width)
 
         if len(image.shape) == 4 and matte_method == "screen_matte":
             from .chroma_screen_matte import screen_matte_batch
@@ -484,273 +270,6 @@ class VNCCSChromaKey:
             output_mode,
         )
         return (rgba.unsqueeze(0), alpha.unsqueeze(0), debug.unsqueeze(0))
-
-    def _chroma_key_with_sam3_recovery(
-        self,
-        image,
-        tolerance,
-        softness,
-        despill_strength,
-        edge_width,
-        matte_cleanup,
-        foreground_recover,
-        edge_decontaminate,
-        edge_choke,
-        matte_method,
-        screen_mode,
-        output_mode,
-        sam3_settings=None,
-    ):
-        sam3_settings = sam3_settings if isinstance(sam3_settings, dict) else {}
-        batch = _normalize_image_batch(image, stage="sam3 recovery chroma key input")
-        target_hw = (int(batch.shape[1]), int(batch.shape[2]))
-        recovery_candidates = self._run_sam3_recovery_masks(batch, target_hw, sam3_settings)
-
-        rgba_list = []
-        matte_list = []
-        debug_list = []
-        for index, frame in enumerate(batch):
-            rgba, alpha, debug = self._process_single(
-                frame,
-                tolerance,
-                softness,
-                despill_strength,
-                edge_width,
-                matte_cleanup,
-                foreground_recover,
-                edge_decontaminate,
-                edge_choke,
-                matte_method,
-                screen_mode,
-                output_mode,
-            )
-            recovery_mask = self._select_sam3_recovery_mask(
-                recovery_candidates[index],
-                alpha,
-                sam3_settings,
-            )
-            rgba, alpha, debug = self._restore_recovery_details(
-                original=frame,
-                rgba=rgba,
-                alpha=alpha,
-                debug=debug,
-                recovery_mask=recovery_mask,
-                output_mode=output_mode,
-                erode_radius=int(sam3_settings.get("sam3_erode_radius", self.SAM3_RECOVERY_ERODE_RADIUS)),
-            )
-            rgba_list.append(rgba)
-            matte_list.append(alpha)
-            debug_list.append(debug)
-
-        return (torch.stack(rgba_list), torch.stack(matte_list), torch.stack(debug_list))
-
-    def _run_sam3_recovery_masks(self, image: torch.Tensor, target_hw, settings=None):
-        settings = settings if isinstance(settings, dict) else {}
-        sam3_model_name = str(settings.get("sam3_model", "") or "").strip() or _ensure_sam3_model_available()
-        requested_device = str(settings.get("sam3_device", "auto") or "auto").strip()
-        device = _select_torch_device() if requested_device.lower() == "auto" else requested_device
-        sam3_model = _call_registered_node(
-            ["LoadSam3Model", "easy sam3ModelLoader"],
-            method_names=("load_model", "loadmodel", "load"),
-            model=sam3_model_name,
-            segmentor=str(settings.get("sam3_segmentor", "image") or "image"),
-            device=device,
-            precision=str(settings.get("sam3_precision", "bf16") or "bf16"),
-        )
-        log_event("model_loaded", component="ImageProcessing", role="SAM3", model=sam3_model_name,
-                  device=device, precision=settings.get("sam3_precision") or "bf16")
-        batch_size = int(image.shape[0])
-        recovery_candidates = []
-        prompt = str(settings.get("sam3_prompt", "face, clothes, accessories, hat, boots, eyes"))
-        log_prompts("SAM3 recovery segmentation", component="ImageProcessing", positive=prompt)
-        # Older Easy-SAM3 releases stack variable-length detection boxes across
-        # a batch. Segment frames individually while keeping the model loaded.
-        for index in range(batch_size):
-            result = _call_registered_node(
-                ["Sam3ImageSegmentation", "easy sam3ImageSegmentation"],
-                method_names=("segment", "segment_image", "process", "execute"),
-                sam3_model=sam3_model,
-                images=image[index:index + 1, ..., :3],
-                prompt=prompt,
-                threshold=float(settings.get("sam3_threshold", 0.40)),
-                keep_model_loaded=index < batch_size - 1,
-                add_background=str(settings.get("sam3_add_background", "none") or "none"),
-                detection_limit=int(settings.get("sam3_detection_limit", -1)),
-                coordinates_positive=None,
-                coordinates_negative=None,
-                bboxes=None,
-                mask=None,
-            )
-            recovery_candidates.append(
-                self._sam3_recovery_candidates_from_result(
-                    result,
-                    target_hw=target_hw,
-                    stage=f"SAM3 recovery image {index + 1}/{batch_size}",
-                )
-            )
-        return recovery_candidates
-
-    def _sam3_recovery_candidates_from_result(self, result, target_hw, stage="SAM3 recovery"):
-        raw_masks = None
-        if isinstance(result, (tuple, list)) and len(result) > 2 and torch.is_tensor(result[2]):
-            raw_masks = result[2]
-        if raw_masks is not None:
-            candidates = self._canonicalize_sam3_mask_candidates(raw_masks, target_hw)
-            if candidates is not None:
-                return candidates
-
-            log_event("fallback", component="ImageProcessing", level="warning",
-                      message=f"{stage} could not interpret individual mask shape {tuple(raw_masks.shape)}; using the combined SAM3 mask")
-
-        combined_source = result[0] if isinstance(result, (tuple, list)) and result else result
-        combined = _normalize_mask_batch(
-            combined_source,
-            target_hw=target_hw,
-            batch_size=1,
-            stage=stage,
-        )
-        return combined[:1]
-
-    def _canonicalize_sam3_mask_candidates(self, raw_masks, target_hw):
-        """Convert tensor masks of arbitrary rank to canonical [objects, H, W]."""
-        masks = raw_masks.detach() if raw_masks.requires_grad else raw_masks
-        if masks.ndim < 2 or masks.numel() == 0:
-            return None
-
-        target_h, target_w = (int(target_hw[0]), int(target_hw[1]))
-        if target_h <= 0 or target_w <= 0:
-            return None
-        shape = tuple(int(size) for size in masks.shape)
-
-        # Locate the spatial plane by meaning rather than by a fixed tensor
-        # layout. Every other axis may represent a batch, object, channel, or
-        # a singleton wrapper added by a third-party node version; all of them
-        # can safely become the candidate-mask axis because SAM3 is invoked for
-        # one source image at a time.
-        spatial_planes = []
-        for axis in range(masks.ndim - 1):
-            first = shape[axis]
-            second = shape[axis + 1]
-            if first <= 0 or second <= 0:
-                continue
-            direct_cost = abs(math.log(first / target_h)) + abs(math.log(second / target_w))
-            transposed_cost = abs(math.log(second / target_h)) + abs(math.log(first / target_w))
-            if direct_cost <= transposed_cost:
-                cost = direct_cost
-                transpose = False
-            else:
-                cost = transposed_cost
-                transpose = True
-            # Resolution similarity identifies the spatial plane even when a
-            # model emits masks at its native size. Area and later placement
-            # only break ties; they do not encode a particular layout.
-            spatial_planes.append((cost, -(first * second), -axis, axis, axis + 1, transpose))
-
-        if not spatial_planes:
-            return None
-        _, _, _, spatial_y, spatial_x, transpose_spatial = min(spatial_planes)
-
-        source_h = shape[spatial_y]
-        source_w = shape[spatial_x]
-        if source_h <= 0 or source_w <= 0:
-            return None
-
-        non_spatial_axes = [
-            axis for axis in range(masks.ndim)
-            if axis not in (spatial_y, spatial_x)
-        ]
-        candidate_count = 1
-        for axis in non_spatial_axes:
-            candidate_count *= shape[axis]
-        if candidate_count <= 0:
-            return None
-
-        axis_order = non_spatial_axes + [spatial_y, spatial_x]
-        if axis_order != list(range(masks.ndim)):
-            masks = masks.permute(axis_order)
-        masks = masks.reshape(candidate_count, source_h, source_w)
-        if transpose_spatial:
-            masks = masks.transpose(-2, -1)
-
-        masks = _ensure_float01(masks)
-        if tuple(masks.shape[-2:]) != (target_h, target_w):
-            masks = F.interpolate(
-                masks.unsqueeze(1),
-                size=(target_h, target_w),
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(1)
-        return masks.clamp(0.0, 1.0)
-
-    def _select_sam3_recovery_mask(
-        self,
-        candidates: torch.Tensor,
-        alpha: torch.Tensor,
-        settings=None,
-    ) -> torch.Tensor:
-        settings = settings if isinstance(settings, dict) else {}
-        min_overlap = max(
-            0.0,
-            min(
-                1.0,
-                float(settings.get("sam3_min_foreground_overlap", self.SAM3_RECOVERY_MIN_FOREGROUND_OVERLAP)),
-            ),
-        )
-        candidates = candidates.to(device=alpha.device, dtype=alpha.dtype).clamp(0.0, 1.0)
-        confident_foreground = (alpha >= 0.5).to(dtype=alpha.dtype)
-        kept = []
-        for candidate in candidates:
-            # Accept or reject each SAM3 object as a whole. Do not clip it to
-            # the chroma matte: that would manufacture a visible contour.
-            hard_candidate = (candidate >= 0.5).to(dtype=alpha.dtype)
-            candidate_area = hard_candidate.sum()
-            if float(candidate_area.item()) <= 0:
-                continue
-            foreground_overlap = (hard_candidate * confident_foreground).sum() / candidate_area
-            if float(foreground_overlap.item()) >= min_overlap:
-                kept.append(candidate)
-        log_event("sam3_recovery", component="ImageProcessing", level="debug", kept=len(kept), candidates=int(candidates.shape[0]))
-        if not kept:
-            return torch.zeros_like(alpha)
-        return torch.stack(kept, dim=0).amax(dim=0).clamp(0.0, 1.0)
-
-    def _restore_recovery_details(
-        self,
-        original: torch.Tensor,
-        rgba: torch.Tensor,
-        alpha: torch.Tensor,
-        debug: torch.Tensor,
-        recovery_mask: torch.Tensor,
-        output_mode: str,
-        erode_radius=None,
-    ):
-        erode_radius = self.SAM3_RECOVERY_ERODE_RADIUS if erode_radius is None else max(0, int(erode_radius))
-        shrunk = _morph(
-            recovery_mask.clamp(0.0, 1.0),
-            erode_radius,
-            "erode",
-        ).clamp(0.0, 1.0)
-        if shrunk.max() <= 0:
-            return rgba, alpha, debug
-
-        original = _ensure_float01(original)
-        original_rgb = original[..., :3]
-        restored_alpha = torch.maximum(alpha, shrunk).clamp(0.0, 1.0)
-        if original.shape[-1] >= 4:
-            restored_alpha = torch.minimum(restored_alpha, original[..., 3])
-        current_rgb = rgba[..., :3]
-        if output_mode == "premultiplied_rgba":
-            current_rgb = current_rgb / torch.where(alpha > 0, alpha, 1).unsqueeze(-1)
-        restored_rgb = torch.lerp(
-            current_rgb,
-            original_rgb,
-            shrunk.unsqueeze(-1),
-        ).clamp(0.0, 1.0)
-        if output_mode == "premultiplied_rgba":
-            restored_rgb = restored_rgb * restored_alpha.unsqueeze(-1)
-        restored_rgba = torch.cat([restored_rgb, restored_alpha.unsqueeze(-1)], dim=-1)
-        restored_debug = torch.stack([debug[..., 0], restored_alpha, 1.0 - restored_alpha], dim=-1).clamp(0.0, 1.0)
-        return restored_rgba, restored_alpha, restored_debug
 
     def _process_single(
         self,

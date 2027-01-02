@@ -236,7 +236,8 @@ def test_bg_remove_disables_sam3_details_recovery_by_default(monkeypatch):
     class CapturingChromaKey:
         def chroma_key(self, *args, **kwargs):
             seen["tolerance"] = args[1]
-            seen["use_sam3_recovery_mask"] = args[12]
+            seen["extra_args"] = args[12:]
+            assert not kwargs
             return (args[0], None, None)
 
     monkeypatch.setattr(cg, "VNCCSChromaKey", CapturingChromaKey)
@@ -250,7 +251,7 @@ def test_bg_remove_disables_sam3_details_recovery_by_default(monkeypatch):
 
     assert seen == {
         "tolerance": 0.15,
-        "use_sam3_recovery_mask": False,
+        "extra_args": (),
     }
 
 
@@ -260,7 +261,8 @@ def test_bg_remove_can_disable_sam3_details_recovery(monkeypatch):
 
     class CapturingChromaKey:
         def chroma_key(self, *args, **kwargs):
-            seen["use_sam3_recovery_mask"] = args[12]
+            seen["extra_args"] = args[12:]
+            assert not kwargs
             return (args[0], None, None)
 
     monkeypatch.setattr(cg, "VNCCSChromaKey", CapturingChromaKey)
@@ -272,10 +274,10 @@ def test_bg_remove_can_disable_sam3_details_recovery(monkeypatch):
         background="Green",
     )
 
-    assert seen["use_sam3_recovery_mask"] is False
+    assert seen["extra_args"] == ()
 
 
-def test_bg_remove_custom_settings_reach_chroma_and_sam3(monkeypatch):
+def test_bg_remove_passes_custom_chroma_settings_and_ignores_legacy_sam3(monkeypatch):
     torch = pytest.importorskip("torch")
     seen = {}
 
@@ -306,12 +308,16 @@ def test_bg_remove_custom_settings_reach_chroma_and_sam3(monkeypatch):
         "sam3_threshold": 0.63,
     }
 
-    cg.VNCCS_CharacterGenerator()._run_bg_remove(images, settings, background="Green")
+    generator = cg.VNCCS_CharacterGenerator()
+    restored = generator._settings(json.dumps({"bg_remove": settings}))["bg_remove"]
+    assert not any("sam3" in key for key in restored)
+    assert restored["tolerance"] == 0.31
+    generator._run_bg_remove(images, settings, background="Green")
 
     args = seen["args"]
     assert args[1:9] == pytest.approx((0.31, 0.22, 0.77, 6, 0.44, 0.66, 0.88, 0.12))
-    assert args[9:13] == ("chroma_soft", "blue", "premultiplied_rgba", True)
-    assert seen["kwargs"]["sam3_settings"] is settings
+    assert args[9:] == ("chroma_soft", "blue", "premultiplied_rgba")
+    assert "sam3_settings" not in seen["kwargs"]
 
 
 def test_generator_internal_node_settings_are_forwarded(monkeypatch):
@@ -971,6 +977,34 @@ def test_h3_clothes_resolution_rounds_scaled_pixels_down_without_changing_other_
     assert generator._resolution_scale_dimensions(source, 1024) == (672, 1600)
 
 
+@pytest.mark.parametrize("align", [False, True])
+def test_h3_image_scale_changes_only_latent_dimensions(monkeypatch, align):
+    torch = pytest.importorskip("torch")
+    generator = cg.VNCCS_CharacterGenerator()
+    pose = torch.rand(1, 96, 64, 3)
+    character = torch.rand(1, 66, 83, 3)
+    sizes = []
+
+    def encode(clip, vae, prompt, width, height, images):
+        torch.testing.assert_close(images[0], pose)
+        torch.testing.assert_close(images[1], character)
+        sizes.append((width, height))
+        return "conditioning", "latent"
+
+    monkeypatch.setattr(generator, "_apply_pose_lora_to_model", lambda model, *args: model)
+    monkeypatch.setattr(cg.h3_image, "encode", encode)
+    monkeypatch.setattr(cg.h3_image, "sample", lambda *args: "samples")
+    monkeypatch.setattr(cg.h3_image, "decode", lambda *args: pose)
+    for mp in (1, 16):
+        generator._run_h3_pose_generation(
+            [pose], character, None, {"model": "model", "clip": "clip", "vae": "vae"},
+            "pose", {"target_size": mp * 1024}, {}, {"steps": 1}, {}, align_image1=align,
+        )
+        width, height = sizes[-1]
+        assert width * height == pytest.approx(mp * 1024 ** 2, rel=0.06)
+        assert width % 32 == height % 32 == 0
+
+
 def test_h3_pose_generation_follows_reference_workflow_and_returns_first_frame(monkeypatch):
     torch = pytest.importorskip("torch")
     calls = []
@@ -1055,7 +1089,7 @@ def test_h3_pose_generation_follows_reference_workflow_and_returns_first_frame(m
         assert h3_kwargs["width"] == h3_kwargs["height"]
         assert h3_kwargs["width"] * h3_kwargs["height"] == pytest.approx(2048 * 1024, rel=0.025)
         assert h3_kwargs["length"] == 5
-        assert h3_kwargs["ref_image_size"] == "match"
+        assert h3_kwargs["ref_image_size"] == "max"
         assert list(h3_kwargs["ref_images"]) == ["ref_image_1", "ref_image_2"]
         assert h3_kwargs["ref_images"]["ref_image_1"].shape[0] == 1
         assert h3_kwargs["ref_images"]["ref_image_2"].shape[0] == 1

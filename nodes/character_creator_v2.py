@@ -43,7 +43,7 @@ from .character_styles import (
     square_style_resolution, save_style_preview, save_user_style_preview,
     STYLE_PREVIEWS_DIR,
 )
-from . import ideogram
+from . import h3_image, ideogram
 from . import vnccs_control_center as control_center
 
 # --------------------------------------------------------------------
@@ -352,7 +352,7 @@ ALL_CHARACTER_STYLE_ALIASES = {**CHARACTER_STYLE_ALIASES, **_ANIMA_STYLE_ALIASES
 
 def _style_catalog_for_mode(mode):
     mode = str(mode or "qi2").lower()
-    if mode in {"qi2", "ideogram4.6"}:
+    if mode in {"qi2", "ideogram4.6", "minimaxh3"}:
         return CHARACTER_STYLE_CATALOG
     if mode in {"anima", "illustrious"}:
         return ANIMA_STYLE_CATALOG
@@ -379,12 +379,15 @@ ANIMA_RESOLUTION_PRESETS = {
 }
 
 
-def _normalize_resolution_scale(value, default=1024):
+def _normalize_resolution_scale(value, default=1024, *, mode=None):
+    maximum = RESOLUTION_SCALE_MAX
+    if mode == "minimaxh3":
+        default, maximum = h3_image.DEFAULT_TARGET_SIZE, h3_image.MAX_TARGET_SIZE
     try:
         scale = int(round(float(value)))
     except (TypeError, ValueError, OverflowError):
         scale = int(default)
-    return max(RESOLUTION_SCALE_MIN, min(RESOLUTION_SCALE_MAX, scale))
+    return max(RESOLUTION_SCALE_MIN, min(maximum, scale))
 
 
 def safe_filename_list(category):
@@ -655,7 +658,9 @@ def normalize_gen_settings(gen_settings):
         or isinstance(mode_profile, dict) and "target_size" in mode_profile
     )
     defaults = (
-        ideogram.DEFAULTS
+        h3_image.DEFAULTS
+        if generation_mode == "minimaxh3"
+        else ideogram.DEFAULTS
         if generation_mode == "ideogram4.6"
         else QI2_DEFAULTS
         if generation_mode == "qi2"
@@ -686,9 +691,19 @@ def normalize_gen_settings(gen_settings):
         )
         legacy_megapixels = (legacy_width * legacy_height) / float(1024 * 1024)
         merged["target_size"] = int(round(round(legacy_megapixels, 1) * 1024))
-    merged["target_size"] = _normalize_resolution_scale(merged.get("target_size", 1024))
+    merged["target_size"] = _normalize_resolution_scale(merged.get("target_size"), mode=generation_mode)
     if generation_mode == "anima":
         merged.pop("resolution_preset", None)
+    elif generation_mode == "minimaxh3":
+        merged.update(clip_type="minimax", turbo_enabled=False)
+        if basename_agnostic(merged.get("diffusion_model_name")).lower() == "minimax_h3_image_pruned_nvfp4.safetensors":
+            merged["diffusion_model_name"] = h3_image.DEFAULTS["diffusion_model_name"]
+        for key in ("age_lora_name", "dmd_lora_name", "qi2_cache", "qi2_overhaul_strength", "qi2_prompt_enhancement"):
+            merged.pop(key, None)
+        lucid = basename_agnostic(h3_image.lucid_dreams_entry()["local_path"]).lower()
+        merged["lora_stack"] = [
+            item for item in merged["lora_stack"] if basename_agnostic(item.get("name")).lower() != lucid
+        ]
     elif generation_mode == "ideogram4.6":
         merged.update(clip_type="ideogram4", scheduler="ideogram4", cfg=1.0, turbo_enabled=False)
         for key in ("age_lora_name", "dmd_lora_name", "qi2_cache", "qi2_overhaul_strength"):
@@ -720,6 +735,8 @@ def normalize_gen_settings(gen_settings):
 # The per-mode keys that decide how a character looks. Mirrors MODE_SETTING_KEYS in
 # web/vnccs_character_creator_v2.js; keep the two in step.
 GENERATION_SETTING_KEYS = {
+    "minimaxh3": ("target_size", "diffusion_model_name", "clip_name", "vae_name", "clip_type", "sampler",
+                  "scheduler", "steps", "cfg", "seed", "seed_mode", "turbo_enabled", "lora_stack"),
     "illustrious": ("target_size", "ckpt_name", "sampler", "scheduler", "steps", "cfg", "seed",
                     "seed_mode", "dmd_lora_name", "dmd_lora_strength", "age_lora_name", "lora_stack"),
     "anima": ("target_size", "diffusion_model_name", "clip_name", "vae_name", "sampler", "scheduler",
@@ -861,7 +878,7 @@ def _write_character_config(character_name, info, gen_settings, prompt_modes=Non
 
 def _generation_asset_signatures(settings):
     mode = settings.get("generation_mode", "illustrious")
-    if mode in {"anima", "qi2", "ideogram4.6"}:
+    if mode in {"anima", "qi2", "ideogram4.6", "minimaxh3"}:
         fields = (("diffusion_models", "diffusion_model_name"),
                   ("text_encoders", "clip_name"), ("vae", "vae_name"))
     else:
@@ -883,6 +900,8 @@ def _generation_file_signatures(settings):
     lora_names = [settings.get("dmd_lora_name"), settings.get("age_lora_name"),
                   *(item.get("name") for item in settings.get("lora_stack", []))]
     paths = [get_lora_full_path(name) for name in lora_names if name and name != "None"]
+    if mode == "minimaxh3":
+        paths.append(control_center._find_model_on_disk(h3_image.lucid_dreams_entry()["local_path"])[0])
     if mode == "ideogram4.6":
         managed = ideogram.managed_loras()
         names = [ideogram.RGBA_LORA_NAME]
@@ -925,7 +944,7 @@ def _preview_cache_key(info, gen_settings):
 
 def _log_creator_generation_settings(character, info, settings, width=None, height=None):
     mode = settings.get("generation_mode", "illustrious")
-    family = {"qi2": "Qwen Image 2.1", "ideogram4.6": "Ideogram 4.6"}.get(mode, mode.title())
+    family = {"qi2": "Qwen Image 2.1", "ideogram4.6": "Ideogram 4.6", "minimaxh3": "MiniMax H3 Image"}.get(mode, mode.title())
     lines = [
         f"Character: {character}",
         f"Generation mode: {family}",
@@ -937,7 +956,7 @@ def _log_creator_generation_settings(character, info, settings, width=None, heig
         f"Seed: {settings.get('seed', 0)} ({settings.get('seed_mode', 'fixed')})",
         f"Sampler: {settings.get('sampler', '')} | Scheduler: {settings.get('scheduler', '')}",
         f"Steps: {settings.get('steps', '')} | CFG: {settings.get('cfg', '')}",
-        f"Style: {info.get('style_label') or info.get('style', DEFAULT_CHARACTER_STYLE if mode in ('qi2', 'ideogram4.6') else 'None')}",
+        f"Style: {info.get('style_label') or info.get('style', DEFAULT_CHARACTER_STYLE if mode in ('qi2', 'ideogram4.6', 'minimaxh3') else 'None')}",
         f"Background: {_effective_character_background(info.get('background_color', ''), mode)}",
     ])
     if mode == "ideogram4.6":
@@ -1073,7 +1092,7 @@ def load_generation_assets(gen_settings):
     log_stage("loading generation models")
     generation_mode = str(gen_settings.get("generation_mode", "illustrious")).lower()
 
-    if generation_mode in {"anima", "qi2", "ideogram4.6"}:
+    if generation_mode in {"anima", "qi2", "ideogram4.6", "minimaxh3"}:
         asset_key = (
             generation_mode,
             gen_settings.get("diffusion_model_name", ""),
@@ -1081,6 +1100,8 @@ def load_generation_assets(gen_settings):
             gen_settings.get("vae_name", ""),
         )
         loader = ideogram.load_assets if generation_mode == "ideogram4.6" else load_anima_assets
+        if generation_mode == "minimaxh3":
+            loader = h3_image.load_assets
         model, clip, vae = loader(gen_settings)
         return asset_key, model, clip, vae
 
@@ -1125,9 +1146,9 @@ def acquire_preview_assets(gen_settings):
 
     if PREVIEW_CACHE["asset_key"] == asset_key and PREVIEW_CACHE["asset_obj"]:
         model, clip, vae = PREVIEW_CACHE["asset_obj"]
-        if generation_mode in {"anima", "qi2"}:
+        if generation_mode in {"anima", "qi2", "minimaxh3"}:
             log_event("model_loaded", role="Diffusion model", model=gen_settings.get("diffusion_model_name"), cache="hit")
-            if generation_mode == "anima":
+            if generation_mode in {"anima", "minimaxh3"}:
                 log_event("model_loaded", role="Text encoder", model=gen_settings.get("clip_name"), cache="hit")
             log_event("model_loaded", role="VAE", model=gen_settings.get("vae_name"), cache="hit")
         else:
@@ -1152,9 +1173,9 @@ def acquire_preview_assets(gen_settings):
 
 
 def get_generation_resolution(gen_settings):
-    target_size = _normalize_resolution_scale(gen_settings.get("target_size", 1024))
+    target_size = _normalize_resolution_scale(gen_settings.get("target_size"), mode=gen_settings.get("generation_mode"))
     target_pixels = float(target_size * 1024)
-    if gen_settings.get("generation_mode") == "ideogram4.6":
+    if gen_settings.get("generation_mode") in {"ideogram4.6", "minimaxh3"}:
         # Round the portrait dimensions to the model grid after applying the requested MP scale.
         ratio = LATENT_ASPECT_WIDTH / LATENT_ASPECT_HEIGHT
         return round(math.sqrt(target_pixels * ratio) / 32) * 32, round(math.sqrt(target_pixels / ratio) / 32) * 32
@@ -2067,10 +2088,12 @@ Example:
             generation_mode = gen_settings.get("generation_mode", "illustrious")
 
             # Resolution
-            width, height = (
-                square_style_resolution(gen_settings["target_size"])
-                if style_preview is not None else get_generation_resolution(gen_settings)
-            )
+            if style_preview is not None and generation_mode == "minimaxh3":
+                width = height = round(math.sqrt(gen_settings["target_size"] * 1024) / 32) * 32
+            elif style_preview is not None:
+                width, height = square_style_resolution(gen_settings["target_size"])
+            else:
+                width, height = get_generation_resolution(gen_settings)
             if generation_mode == "ideogram4.6" and style_preview is not None:
                 width = height = round(width / 32) * 32
             _log_creator_generation_settings(character_name, char_info, gen_settings, width, height)
@@ -2095,7 +2118,7 @@ Example:
                     lora_stack = gen_settings.get("lora_stack", [])
                     for l_item in lora_stack:
                         model, clip = apply_lora_cached(model, clip, l_item.get("name"), float(l_item.get("strength", 1.0)))
-                elif generation_mode in {"qi2", "ideogram4.6"}:
+                elif generation_mode in {"qi2", "ideogram4.6", "minimaxh3"}:
                     # Viggle Turbo is installed by the dedicated execution wrapper
                     # below. Ordinary user LoRAs keep the standard loader.
                     lora_stack = gen_settings.get("lora_stack", [])
@@ -2118,7 +2141,11 @@ Example:
                     for l_item in lora_stack:
                         model, clip = apply_lora_cached(model, clip, l_item.get("name"), float(l_item.get("strength", 1.0)))
 
-                if generation_mode == "ideogram4.6":
+                if generation_mode == "minimaxh3":
+                    vae_decoded = h3_image.generate_character(
+                        model, clip, vae, positive_text, gen_settings, width, height,
+                    )
+                elif generation_mode == "ideogram4.6":
                     vae_decoded = _generate_ideogram_character(
                         model, clip, vae, positive_text, gen_settings, width, height,
                     )
@@ -2321,7 +2348,7 @@ class CharacterCreatorV2:
         age = int(info.get("age", 18))
         generation_mode = str(generation_mode or "illustrious").lower()
         framing_key = _character_framing_key(info)
-        if generation_mode in {"qi2", "ideogram4.6"}:
+        if generation_mode in {"qi2", "ideogram4.6", "minimaxh3"}:
             framing = QI2_NATURAL_FRAMING[framing_key]
         else:
             framing = {
@@ -2569,7 +2596,7 @@ class CharacterCreatorV2:
                      with Image.open(cache_path) as cached:
                          saved_key = cached.info.get("vnccs_preview_key")
                          # shortcut: legacy PNGs trust preview_valid until a new preview records its inputs.
-                         if saved_key == cache_key or (saved_key is None and generation_mode not in {"qi2", "ideogram4.6"}):
+                         if saved_key == cache_key or (saved_key is None and generation_mode not in {"qi2", "ideogram4.6", "minimaxh3"}):
                              image = pil2tensor(cached)
                              log_event("preview_cache", component="Creator", character=character_name, cache="hit")
                          else:
@@ -2627,7 +2654,7 @@ class CharacterCreatorV2:
                     stack = gen_settings.get("lora_stack", [])
                     for item in stack:
                         model, clip = apply_lora_safe(model, clip, item.get("name"), float(item.get("strength", 1.0)))
-                elif generation_mode in {"qi2", "ideogram4.6"}:
+                elif generation_mode in {"qi2", "ideogram4.6", "minimaxh3"}:
                     # The Viggle adapter is applied by prepare_qi2_model so its custom
                     # execution wrapper and sigma schedule remain intact.
                     stack = gen_settings.get("lora_stack", [])
@@ -2652,7 +2679,12 @@ class CharacterCreatorV2:
                     for item in stack:
                         model, clip = apply_lora_safe(model, clip, item.get("name"), float(item.get("strength", 1.0)))
 
-                if generation_mode == "ideogram4.6":
+                if generation_mode == "minimaxh3":
+                    stage = "generating the MiniMax H3 Image character"
+                    image = h3_image.generate_character(
+                        model, clip, vae, positive_prompt, gen_settings, width, height,
+                    )
+                elif generation_mode == "ideogram4.6":
                     stage = "generating the Ideogram character"
                     image = _generate_ideogram_character(
                         model, clip, vae, positive_prompt, gen_settings, width, height,
@@ -2724,7 +2756,7 @@ class CharacterCreatorV2:
             background_color = "Alpha"
 
         # Resize full sheet (1024x3072) to single character size (512x1536)
-        if generation_mode not in {"qi2", "ideogram4.6"} and torch.is_tensor(image) and image.shape[1] == 3072 and image.shape[2] == 1024:
+        if generation_mode not in {"qi2", "ideogram4.6", "minimaxh3"} and torch.is_tensor(image) and image.shape[1] == 3072 and image.shape[2] == 1024:
             pil_img = tensor2pil(image)
             pil_img = pil_img.resize((512, 1536), Image.LANCZOS)
             image = pil2tensor(pil_img)

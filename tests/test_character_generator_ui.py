@@ -26,10 +26,12 @@ def test_emotions_generator_hides_face_denoise_slider_for_qi2():
     assert 'textarea("emotion_generation", "qi2_prompt_template", "prompt template")' in SOURCE
 
 
-def test_sam_defaults_are_disabled_and_native_hides_recovery_controls():
+def test_sam_analysis_defaults_off_and_generators_do_not_request_sam3():
     assert "use_sam: false" in SOURCE
-    assert "use_sam3_details_recovery: false" in SOURCE
-    assert "if (!this.isNativeBgRemove())" in SOURCE
+    assert "Use SAM3 Details Recovery" not in SOURCE
+    assert "LoadSam3Model" not in SOURCE
+    assert "Sam3ImageSegmentation" not in SOURCE
+    assert "easy sam3" not in SOURCE
     assert 'this.block("BG Remove", this.bgRemoveFields())' in SOURCE
 
 

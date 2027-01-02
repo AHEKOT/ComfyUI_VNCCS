@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { createSakuraInteractions } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON, storage, refreshPreviewImage, watchConnection, workflowScope } from "./vnccs_transport.js";
-import { createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, animateWizardRows, resolutionScaleMegapixels, resolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
+import { createQwenVLModelLoader, SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, registerCleanup, injectStyles, showModal as showCommonModal, showMessage, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, createSpritePreviewNavigator, createRequestGuard, requestWizard, animateWizardRows, STANDARD_SCALE, H3_IMAGE_SCALE, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_STEP_MP, normalizeUploadFile, normalizeAgeValue } from "./vnccs_common.js";
 
 const STYLE = `
 @import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
@@ -913,6 +913,7 @@ app.registerExtension({
                     gen_settings: { ...defaultState.gen_settings, ...(saved.gen_settings || {}) }
                 };
                 if (state.gen_settings.target_size != null) {
+                    const { resolutionScaleValue, resolutionScaleMegapixels } = STANDARD_SCALE;
                     state.gen_settings.target_size = resolutionScaleValue(
                         resolutionScaleMegapixels(state.gen_settings.target_size)
                     );
@@ -1277,8 +1278,14 @@ app.registerExtension({
                     return entryKind === selectedKind;
                 };
 
+                const usesClothesCore = () => {
+                    const kind = getConnectedModelKind().toLowerCase();
+                    return kind !== "ideogram4.6" && !(["h3", "minimaxh3"].includes(kind)
+                        && getConnectedControlCenterWidget()?._hasH3Image?.() !== false);
+                };
+
                 const findConnectedClothesCoreLora = (preferredPath = "") => {
-                    if (getConnectedModelKind().toLowerCase() === "ideogram4.6") return null;
+                    if (!usesClothesCore()) return null;
                     const entries = getConnectedControlCenterWidget()?.config?.lora || [];
                     const preferred = normalizeLoraPath(preferredPath).toLowerCase();
                     const compatible = entries.filter(entry =>
@@ -1580,12 +1587,26 @@ app.registerExtension({
                 const syncResolutionControl = () => {
                     if (!els.target_size) return;
                     const kind = getConnectedModelKind().toLowerCase().replace(/[^a-z0-9]/g, "");
-                    const defaultSize = kind === "ideogram46" ? 3072 : ["h3", "minimaxh3"].includes(kind) ? 1536 : 1024;
-                    const size = state.gen_settings.target_size == null ? defaultSize : state.gen_settings.target_size;
-                    els.target_size.value = resolutionScaleMegapixels(size).toFixed(1);
+                    const isH3 = ["h3", "minimaxh3"].includes(kind);
+                    const imageMode = isH3 && getConnectedControlCenterWidget()?._hasH3Image?.() !== false;
+                    const scale = imageMode ? H3_IMAGE_SCALE : STANDARD_SCALE;
+                    const defaultSize = imageMode ? scale.defaultSize : kind === "ideogram46" ? 3072 : isH3 ? 1536 : scale.defaultSize;
+                    if (imageMode) state.gen_settings.h3_image_target_size ??= null;
+                    const selected = imageMode ? state.gen_settings.h3_image_target_size : state.gen_settings.target_size;
+                    const size = selected ?? defaultSize;
+                    els.target_size.max = String(scale.maxMP);
+                    els.target_size.value = scale.resolutionScaleMegapixels(size).toFixed(1);
+                    els.target_size.oninput = () => {
+                        const { resolutionScaleValue, resolutionScaleText } = scale;
+                        const resolutionSlider = els.target_size;
+                        const key = imageMode ? "h3_image_target_size" : "target_size";
+                        state.gen_settings[key] = resolutionScaleValue(resolutionSlider.value);
+                        els.target_size_value.textContent = resolutionScaleText(state.gen_settings[key]);
+                        saveState();
+                    };
                     if (els.target_size_value) {
-                        const suffix = state.gen_settings.target_size == null ? " · Auto" : "";
-                        els.target_size_value.textContent = `${resolutionScaleText(size)}${suffix}`;
+                        const suffix = selected == null ? " · Auto" : "";
+                        els.target_size_value.textContent = `${scale.resolutionScaleText(size)}${suffix}`;
                     }
                 };
 
@@ -1643,9 +1664,9 @@ app.registerExtension({
                 const renderClothesCoreLoraCard = (entryOrPath = null) => {
                     const card = els.clothesCoreLoraCard;
                     if (!card) return;
-                    const isIdeogram = getConnectedModelKind().toLowerCase() === "ideogram4.6";
-                    card.parentElement.style.display = isIdeogram ? "none" : "";
-                    if (isIdeogram) return;
+                    const show = usesClothesCore();
+                    card.parentElement.style.display = show ? "" : "none";
+                    if (!show) return;
                     let rel = normalizeLoraPath(entryOrPath) || state.gen_settings.lora_name || "";
                     let entry = entryOrPath && typeof entryOrPath === "object"
                         ? entryOrPath
@@ -1678,7 +1699,7 @@ app.registerExtension({
                 const createResolutionControl = () => {
                     const resolutionWrap = document.createElement("label");
                     resolutionWrap.className = "vnccs-clothes-field vnccs-clothes-resolution-field";
-                    setHelpText(resolutionWrap, "Sets the generated image area from 1.0 to 4.0 megapixels while preserving aspect ratio. Auto uses 3.0 MP for Ideogram 4.6, 1.5 MP for H3 and 1.0 MP for other models.");
+                    setHelpText(resolutionWrap, "Sets the generated image area while preserving aspect ratio. Auto uses 16 MP for MiniMax H3 Image, 3 MP for Ideogram 4.6 and 1 MP for other models.");
                     const resolutionHead = document.createElement("div");
                     resolutionHead.className = "vnccs-clothes-resolution-head";
                     const resolutionLabel = document.createElement("div");
@@ -1691,14 +1712,8 @@ app.registerExtension({
                     resolutionSlider.type = "range";
                     resolutionSlider.className = "vnccs-clothes-resolution-slider";
                     resolutionSlider.min = String(RESOLUTION_SCALE_MIN_MP);
-                    resolutionSlider.max = String(RESOLUTION_SCALE_MAX_MP);
                     resolutionSlider.step = String(RESOLUTION_SCALE_STEP_MP);
                     resolutionSlider.setAttribute("aria-label", "Resolution scale in megapixels");
-                    resolutionSlider.oninput = () => {
-                        state.gen_settings.target_size = resolutionScaleValue(resolutionSlider.value);
-                        resolutionValue.textContent = resolutionScaleText(state.gen_settings.target_size);
-                        saveState();
-                    };
                     els.target_size = resolutionSlider;
                     els.target_size_value = resolutionValue;
                     resolutionWrap.append(resolutionHead, resolutionSlider);

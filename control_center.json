@@ -12,6 +12,18 @@
       "kind": "Klein9b"
     },
     {
+      "name": "MiniMax H3 Image Pruned INT8 ConvRot",
+      "type": "unet",
+      "kind": "MiniMaxH3Image",
+      "hf_repo": "Comfy-Org/MiniMax-H3-Image",
+      "revision": "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
+      "sha256": "83eb140f1ff95c068f8a6886e6d3f3d0d4ab2e07bb2fe6d2ef992a51146ee622",
+      "hf_path": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+      "local_path": "models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+      "version": "1.0",
+      "description": "MiniMax H3 Image for image generation and editing."
+    },
+    {
       "name": "MiniMax H3 Ref2VA Pruned FP8 Scaled",
       "type": "unet",
       "hf_repo": "Comfy-Org/MiniMax-H3",
@@ -119,13 +131,15 @@
     {
       "name": "MiniMax H3 Qwen3-VL 32B NVFP4 Text Encoder",
       "clip_type": "minimax",
-      "hf_repo": "Comfy-Org/MiniMax-H3",
+      "hf_repo": "Comfy-Org/MiniMax-H3-Image",
       "hf_path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
       "local_path": "models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
       "version": "1.0",
       "description": "Qwen3-VL 32B NVFP4 text encoder.",
       "type": "TextEncoder",
-      "kind": "minimaxh3"
+      "kind": "minimaxh3",
+      "revision": "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
+      "sha256": "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6"
     },
     {
       "name": "QI2 Qwen3-VL 8B Text Encoder",
@@ -173,6 +187,18 @@
       "description": "VAE used by the FLUX.2 Klein 9B workflow.",
       "type": "VAE",
       "kind": "Klein9b"
+    },
+    {
+      "name": "MiniMax H3 Image VAE",
+      "type": "VAE",
+      "kind": "MiniMaxH3Image",
+      "hf_repo": "Comfy-Org/MiniMax-H3-Image",
+      "revision": "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
+      "sha256": "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af",
+      "hf_path": "vae/minimax_h3_image_vae_fp16.safetensors",
+      "local_path": "models/vae/minimax_h3_image_vae_fp16.safetensors",
+      "version": "1.0",
+      "description": "FP16 image VAE for MiniMax H3 Image."
     },
     {
       "name": "MiniMax H3 Video VAE",
@@ -247,6 +273,18 @@
       "description": "Klein9b LoRA for VNCCS Pose Studio.",
       "type": "Helper",
       "kind": "Klein9b"
+    },
+    {
+      "name": "VNCCS Lucid Dreams H3",
+      "type": "Helper",
+      "kind": "MiniMaxH3Image",
+      "hf_repo": "MIUProject/VNCCS_v3.0",
+      "revision": "4035ecbf28b97e1f598e214ad36accbfa682ce8a",
+      "sha256": "ff1dd426cdd5d71e84b588bae408477cf154db211326662b01cdbc1ca6c4ad60",
+      "hf_path": "models/loras/MiniMaxH3/VNCCS/VNCCS_H3_LucidDreamsV1.safetensors",
+      "local_path": "models/loras/MiniMaxH3/VNCCS/VNCCS_H3_LucidDreamsV1.safetensors",
+      "version": "1.0",
+      "description": "Lucid Dreams for MiniMax H3 Image characters and poses."
     },
     {
       "name": "MiniMax H3 Pose Studio",

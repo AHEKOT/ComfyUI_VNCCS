@@ -80,6 +80,7 @@ IDEOGRAM_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"
 DEFAULT_QI2_MODEL = "Qwen Image 2.1 INT8 ConvRot"
 QI2_TURBO_MODEL_NAME = "qwen_image_2.1_turbo_int8_convrot.safetensors"
 QI2_CACHE_DEFAULTS = {"device": "gpu", "dtype": "int8"}
+H3_LUCID_DREAMS = "VNCCS Lucid Dreams H3"
 _PIPELINE_LOCAL_LORAS = {
     "clothescore",
     "vnccs clothes core",
@@ -832,6 +833,20 @@ def _without_gan_upscalers(config):
     return result
 
 
+def _active_h3_catalog(config):
+    """Expose H3 Image under the existing MiniMaxH3 tab, without mixing in Ref2VA weights."""
+    if not any(_entry_kind(e) == "minimaxh3image" for e in config.get("models", [])):
+        return config
+    result = dict(config)
+    for category in ("models", "clip", "vae", "lora"):
+        result[category] = [
+            {**entry, "kind": "minimaxh3", "h3_image": True} if _entry_kind(entry) == "minimaxh3image" else entry
+            for entry in config.get(category, [])
+            if _entry_kind(entry) != "minimaxh3" or category == "clip" or entry.get("custom")
+        ]
+    return result
+
+
 def _get_cc_config(repo_id, prefer_remote=False):
     cached = _CC_CONFIG_CACHE.get(repo_id)
     now = time.time()
@@ -868,19 +883,24 @@ def _get_cc_config(repo_id, prefer_remote=False):
             data = dict(data)
             for category in ("models", "clip", "vae", "lora"):
                 remote_entries = [e for e in data.get(category, []) if _entry_kind(e) != "qie2511"]
+                if category == "models" and any(_entry_kind(e) == "minimaxh3image" for e in packaged.get("models", [])):
+                    remote_entries = [e for e in remote_entries if _entry_kind(e) != "minimaxh3image"]
+                if category == "clip" and any(e.get("hf_repo") == "Comfy-Org/MiniMax-H3-Image" for e in packaged.get("clip", [])):
+                    remote_entries = [e for e in remote_entries if _entry_kind(e) != "minimaxh3"]
                 names = {e.get("name") for e in remote_entries}
                 additions = [
                     e for e in packaged.get(category, [])
-                    if _entry_kind(e) in {"qi2", "ideogram4.6"} and e.get("name") not in names
+                    if _entry_kind(e) in {"qi2", "ideogram4.6", "minimaxh3", "minimaxh3image"} and e.get("name") not in names
                 ]
                 data[category] = remote_entries + additions if category == "models" else additions + remote_entries
+    active = _active_h3_catalog(data)
     # An older remote response must not undo a newer refresh on disk or in memory.
     with _CC_CONFIG_SYNC_LOCK:
         if _CC_CONFIG_REQUESTS.get(repo_id) is request_id:
             if source == "huggingface":
                 _sync_packaged_cc_config(repo_id, data)
-            _CC_CONFIG_CACHE[repo_id] = {"ts": now, "data": data, "source": source}
-    return _dedupe_config_by_name(_merge_custom_loras(data))
+            _CC_CONFIG_CACHE[repo_id] = {"ts": now, "data": active, "source": source}
+    return _dedupe_config_by_name(_merge_custom_loras(active))
 
 
 def _get_cc_config_source(repo_id):
@@ -1391,6 +1411,13 @@ def _load_gguf(full_path):
 
 def _model_file_for_load(entry, category):
     path, exists = _find_model_on_disk(entry["local_path"])
+    if not exists and _entry_kind(entry) == "minimaxh3" and entry.get("revision") and entry.get("sha256"):
+        from .runtime_model_download import ensure_runtime_model
+        ensure_runtime_model(
+            category, _rel_within_folder(entry["local_path"]), repo_id=entry["hf_repo"],
+            filename=entry["hf_path"], revision=entry["revision"], sha256=entry["sha256"],
+        )
+        return _find_model_on_disk(entry["local_path"])
     if not exists and _entry_kind(entry) == "ideogram4.6":
         from .ideogram import ensure_ideogram_asset
         return ensure_ideogram_asset(category, _rel_within_folder(entry["local_path"])), True
@@ -1554,7 +1581,8 @@ def _apply_loras(model, clip, lora_states, config, model_type, type_settings=Non
 
         identity = f"{name} {basename_agnostic(entry.get('local_path', ''))}".lower()
         normalized_name = "".join(char for char in identity if char.isalnum())
-        if any("".join(char for char in target if char.isalnum()) in normalized_name for target in _PIPELINE_LOCAL_LORAS):
+        h3_lucid = _entry_kind(model_entry) == "minimaxh3" and "vnccsh3luciddreams" in normalized_name
+        if h3_lucid or any("".join(char for char in target if char.isalnum()) in normalized_name for target in _PIPELINE_LOCAL_LORAS):
             log_event("lora_deferred", component="ControlCenter", model=name)
             continue
         state = state_by_name.get(name, {})
@@ -2032,6 +2060,9 @@ def _control_center_selection(repo_id, node_state):
         raise RuntimeError("[VNCCS Control Center] Invalid node_state; repair the saved workflow before running.") from exc
 
     active_kind = str(state.get("active_kind", "") or "").strip()
+    if not active_kind and str(state.get("selected_model", "")).startswith(("MiniMax H3 Ref2VA ", "MiniMax H3 Image ")):
+        active_kind = "MiniMaxH3"
+        state = {**state, "active_kind": active_kind}
     if active_kind.lower() == "qie2511" or state.get("unsupported_model_kind") == "QIE2511":
         raise RuntimeError("[VNCCS Control Center] QIE2511 is no longer supported. Select a QI2 model in Control Center.")
     if not active_kind and "qwen-image-edit-2511" in str(state.get("selected_model", "")).lower():
@@ -2062,6 +2093,10 @@ def _control_center_selection(repo_id, node_state):
         selection_kind = _normalize_model_kind(active_kind) or _entry_kind(model_entry)
         if not selection_kind and model_entry is None:
             selection_kind = "qi2"
+        if selection_kind == "minimaxh3" and selected_type in {"", "unet"}:
+            image_model = next((entry for entry in config.get("models", []) if entry.get("h3_image")), None)
+            if image_model and not (model_entry or {}).get("h3_image"):
+                model_entry = image_model
         if selection_kind == "ideogram4.6" and selected_type in {"", "unet"}:
             if not model_entry or _entry_kind(model_entry) != selection_kind:
                 model_entry = next((entry for entry in config.get("models", [])
@@ -2104,7 +2139,7 @@ def _control_center_selection(repo_id, node_state):
         compatible_clips = _filter_entries_by_kind(config.get("clip", []), model_kind)
         compatible_vaes = _filter_entries_by_kind(config.get("vae", []), model_kind)
         all_clip_names = [entry["name"] for entry in compatible_clips]
-        if model_kind == "minimaxh3":
+        if model_kind == "minimaxh3" and not (model_entry or {}).get("h3_image"):
             video_vaes = [entry for entry in compatible_vaes if not _is_audio_vae_entry(entry)]
             audio_vaes = [entry for entry in compatible_vaes if _is_audio_vae_entry(entry)]
             if not video_vaes or not audio_vaes:
@@ -2123,6 +2158,7 @@ def _control_center_selection(repo_id, node_state):
             continue
         identity = "".join(c for c in (entry.get("name", "") + basename_agnostic(entry.get("local_path", ""))).lower() if c.isalnum())
         if (entry.get("name") in active or "posestudio" in identity or "clothescore" in identity
+                or entry.get("name") == H3_LUCID_DREAMS
                 or (_entry_kind(entry) == "ideogram4.6" and _entry_type(entry) == "helper")):
             adapters.append(entry)
     adapter_names = {entry.get("name") for entry in adapters}
@@ -2156,7 +2192,8 @@ def _build_control_center_pipe(
     model_entry, type_settings = cache_key["model"], cache_key["type_settings"]
     all_clip_names, first_vae_name = selection["clip_names"], selection["vae_name"]
     selected_audio_vae_name, loras = selection["audio_name"], selection["loras"]
-    if model_kind == "minimaxh3":
+    h3_image = model_kind == "minimaxh3" and (model_entry or {}).get("h3_image")
+    if model_kind == "minimaxh3" and not h3_image:
         require_h3_still_support()
         if selected_type == "custom" and custom_audio_vae is None:
             raise RuntimeError("[VNCCS Control Center] Custom MiniMax H3 audio VAE input is not connected.")
@@ -2171,7 +2208,7 @@ def _build_control_center_pipe(
         custom_clip=custom_clip,
         custom_vae=custom_vae,
     )
-    audio_vae = custom_audio_vae if selected_type == "custom" else None
+    audio_vae = custom_audio_vae if selected_type == "custom" and not h3_image else None
     if selected_audio_vae_name:
         audio_vae = _load_vae(config.get("vae", []), selected_audio_vae_name)
     if selected_type != "custom":
@@ -2216,6 +2253,8 @@ def _build_control_center_pipe(
     if model_kind == "qi2" and is_qi2_turbo_model(model_entry.get("local_path")):
         default_steps, default_cfg = 8, 1.0
     default_sampler = "res_multistep" if model_kind == "minimaxh3" else None
+    if h3_image:
+        default_steps, default_sampler = 6, "euler"
     if model_kind == "ideogram4.6":
         default_steps, default_sampler = 12, "euler"
     pipe.sample_steps = int(model_params.get("steps") or default_steps)
@@ -2650,17 +2689,6 @@ async def vnccs_module_status(request):
             "folders": ["ComfyUI-Impact-Subpack"],
             "nodes": [
                 {"class_names": ["UltralyticsDetectorProvider"]},
-            ],
-        },
-        "easy_sam3": {
-            "label": "Easy SAM3",
-            "github_url": "https://github.com/yolain/ComfyUI-Easy-Sam3",
-            "manager_id": "comfyui-easy-sam3",
-            "darwin_compatibility_warning": "The current Easy SAM3 release requires decord and Triton. Neither supports the macOS/MPS Desktop runtime, so installation or import may fail until the upstream package adds macOS support.",
-            "folders": ["ComfyUI-Easy-Sam3", "comfyui-easy-sam3"],
-            "nodes": [
-                {"node_id": "easy sam3ModelLoader", "class_names": ["LoadSam3Model"]},
-                {"node_id": "easy sam3ImageSegmentation", "class_names": ["Sam3ImageSegmentation"]},
             ],
         },
     }

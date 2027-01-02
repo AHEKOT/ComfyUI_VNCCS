@@ -54,7 +54,7 @@ class VNCCS_Flux_Klein_Encoder:
                 "image3": ("IMAGE", {"tooltip": "Third optional reference image."}),
                 "upscale_method": (
                     cls.UPSCALE_METHODS,
-                    {"default": "lanczos", "tooltip": "Reference image scaling method."},
+                    {"default": "lanczos", "tooltip": "Scaling method for sizing the output latent."},
                 ),
                 "megapixels": (
                     "FLOAT",
@@ -63,7 +63,7 @@ class VNCCS_Flux_Klein_Encoder:
                         "min": 0.01,
                         "max": 16.0,
                         "step": 0.01,
-                        "tooltip": "Target area for each connected reference image.",
+                        "tooltip": "Output latent area at the first reference's aspect ratio. References keep their own sizes.",
                     },
                 ),
                 "resolution_steps": (
@@ -133,43 +133,25 @@ class VNCCS_Flux_Klein_Encoder:
         negative = _call_comfy_node("ConditioningZeroOut", conditioning=positive)[0]
 
         conditioned = positive
-        first_scaled_image = None
-        references = (image for image in (image1, image2, image3) if image is not None)
-        for index, image in enumerate(references):
-            # Generation aligns the first available reference and keeps later references native.
-            align_reference = align_image1 and index == 0
-            scaled = image
-            if not align_image1 or align_reference:
-                scaled = _call_comfy_node(
-                    "ImageScaleToTotalPixels",
-                    image=image,
-                    upscale_method=upscale_method,
-                    megapixels=float(megapixels),
-                    resolution_steps=int(resolution_steps),
-                )[0]
-            if align_reference:
-                width, height = _image_dimensions(scaled, multiple=32)
-                if (width, height) != _image_dimensions(scaled):
-                    scaled = _call_comfy_node(
-                        "ImageScale", image=scaled, upscale_method=upscale_method,
-                        width=width, height=height, crop="disabled",
-                    )[0]
-            latent = _call_comfy_node("VAEEncode", pixels=scaled, vae=vae)[0]
+        references = [image for image in (image1, image2, image3) if image is not None]
+        for image in references:
+            latent = _call_comfy_node("VAEEncode", pixels=image, vae=vae)[0]
             conditioned = _call_comfy_node(
                 "ReferenceLatent",
                 conditioning=conditioned,
                 latent=latent,
             )[0]
-            if first_scaled_image is None:
-                first_scaled_image = scaled
-
         width = int(empty_width)
         height = int(empty_height)
-        if first_scaled_image is not None:
-            width, height = _image_dimensions(first_scaled_image)
+        if references:
+            # Only the empty latent uses the scaled dimensions.
+            width, height = _image_dimensions(_call_comfy_node(
+                "ImageScaleToTotalPixels", image=references[0], upscale_method=upscale_method,
+                megapixels=float(megapixels), resolution_steps=int(resolution_steps),
+            )[0], multiple=32 if align_image1 else 1)
 
         log_event("encoder_resolution", component="Flux Klein Encoder", encoder="Flux Klein",
-                  megapixels=megapixels if first_scaled_image is not None else None,
+                  megapixels=megapixels if references else None,
                   width=width, height=height, batch_size=batch_size)
         latent = _call_comfy_node(
             "EmptyFlux2LatentImage",

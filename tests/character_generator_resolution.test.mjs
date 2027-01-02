@@ -313,24 +313,30 @@ test("serialization preserves Native with a non-QI2 Creator and QI2 Control Cent
     assert.equal(JSON.parse(serialized.widgets_values[0]).bg_remove.preset, "Native");
 });
 
-test("Native BG Remove is detected for conditional SAM recovery controls", () => {
-    const { widget } = setup({ kind: "QI2" });
-    widget.data.bg_remove.preset = "Native";
-    assert.equal(widget.isNativeBgRemove(), true);
-    const nativeGroups = widget.generatorSettingsGroups();
-    assert.equal(nativeGroups.some(group => group.title.includes("SAM3")), false);
-    assert.equal(nativeGroups.flatMap(group => group.fields).some(field => field.key === "use_sam3_details_recovery"), false);
-    widget.data.bg_remove.preset = "balanced";
-    assert.equal(widget.isNativeBgRemove(), false);
-    const chromaGroups = widget.generatorSettingsGroups();
-    assert.equal(chromaGroups.some(group => group.title.includes("SAM3")), true);
-    assert.equal(chromaGroups.flatMap(group => group.fields).some(field => field.key === "use_sam3_details_recovery"), true);
+test("Native and chroma BG Remove omit SAM3 in both generator panels", () => {
+    for (const options of [{}, { clone: true }, { clothes: true }, { emotions: true }, { isAdditionalPoses: true }]) {
+        const { widget } = setup({ kind: "QI2", ...options });
+        widget.isAdditionalPoses = Boolean(options.isAdditionalPoses);
+        widget.field = (section, key) => ({ section, key });
+        for (const preset of ["Native", "balanced"]) {
+            widget.data.bg_remove.preset = preset;
+            assert.equal(widget.isNativeBgRemove(), preset === "Native");
+            const groups = widget.generatorSettingsGroups();
+            assert.equal(groups.some(group => group.title.includes("SAM3")), false);
+            const fields = [...widget.bgRemoveFields(), ...groups.flatMap(group => group.fields)];
+            assert.equal(fields.some(field => field.key.includes("sam3")), false);
+            assert.equal(fields.some(field => field.key === "preset"), true);
+        }
+    }
 });
 
-test("SAM analysis and SAM3 recovery are disabled by default", () => {
-    const { widget } = setup({ kind: "Klein9b" });
+test("SAM analysis defaults off and saved SAM3 recovery settings are discarded", () => {
+    const { widget } = setup({ kind: "Klein9b", saved: { bg_remove: {
+        use_sam3_details_recovery: true, sam3_threshold: 0.7, sam3_prompt: "hair", tolerance: 0.23,
+    } } });
     assert.equal(widget.data.emotion_generation.use_sam, false);
-    assert.equal(widget.data.bg_remove.use_sam3_details_recovery, false);
+    assert.equal(Object.keys(widget.data.bg_remove).some(key => key.includes("sam3")), false);
+    assert.equal(widget.data.bg_remove.tolerance, 0.23);
 });
 
 test("connected QI2 Emotion Studio selects Native BG Remove and restores the prior mode", () => {

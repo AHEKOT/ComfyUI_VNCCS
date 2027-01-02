@@ -1107,6 +1107,12 @@ class CGCreatorWidget {
         editor.add(Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join(""));
         this.commitGesture(); this.updateControls();
     }
+    captureCGReference(cameraState) {
+        // Render the camera reference at the source's pixel budget, independent of the sampling frame.
+        const source = selectedSource(this.document, this.state)?.image;
+        const area = (source?.width * source?.height) / 1e6 || 2;
+        return this.captureScene({ ...frameDimensions(this.state.settings.aspect, area), cameraState });
+    }
     captureScene(options, mode) {
         if (options.cameraState && this.selectedScene()?.background_settings?.provider === "moge") {
             const { cameraState, ...liveOptions } = options;
@@ -1956,7 +1962,7 @@ class CGCreatorWidget {
                 const size = clone(this.state.frame), camera = clone(this.viewer.getCameraState());
                 this.commitGesture(); this.sync(); this.busy = true; this.updateControls();
                 this.pendingCG = { ...size, camera, name }; this.render();
-                const raw = await this.captureScene({ ...size, cameraState: camera });
+                const raw = await this.captureCGReference(camera);
                 if (epoch !== this.epoch || this.disposed) return;
                 this.pendingCG.url = URL.createObjectURL(raw); this.render();
                 await this.runJob("cg", { name, camera, characters: this.characters?.snapshot() || [], model_id: this.state.model_id }, raw); return;
@@ -2056,7 +2062,7 @@ class CGCreatorWidget {
                 if (action === "cg" && this.state.frame && this.state.camera && this.viewer && this.scene?.model_id === this.state.model_id) {
                     this.pendingCG = { ...clone(this.state.frame), camera: clone(this.state.camera), name: savedJob.name };
                     this.render();
-                    const preview = await this.captureScene({ ...this.state.frame, cameraState: this.state.camera });
+                    const preview = await this.captureCGReference(this.state.camera);
                     if (epoch !== this.epoch || this.disposed) return;
                     this.pendingCG.url = URL.createObjectURL(preview); this.render(); this.restorePreview();
                 }

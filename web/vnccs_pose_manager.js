@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { mountManager } from "./pose_manager_ui.mjs?v=pose-manager-17";
+import { mountManager } from "./pose_manager_ui.mjs?v=pose-manager-18";
 
 function finishAnalysis(widget, token = widget?.container?.dataset.vnccsPmAnalysis) {
     if (!token || widget?.container?.dataset.vnccsPmAnalysis !== token) return;

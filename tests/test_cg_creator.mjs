@@ -1584,7 +1584,9 @@ test("Generate CG captures its camera and frame then selects the finished CG", a
     completion.resolve(response({ status: "completed", progress: 100, result: { document: completed } })); await generating;
     assert.equal(payload.name, "Desk");
     assert.equal(payload.action, "cg"); assert.equal(payload.model_id, MODEL); assert.deepEqual(payload.camera, savedCamera);
-    assert.equal(h.widget.viewer.captureOptions.width, size.width); assert.equal(h.widget.viewer.captureOptions.height, size.height);
+    const reference = frameDimensions("4:3", 1600 * 900 / 1e6);
+    assert.equal(h.widget.viewer.captureOptions.width, reference.width);
+    assert.equal(h.widget.viewer.captureOptions.height, reference.height);
     assert.deepEqual(clone(h.widget.state.frame), size); assert.equal(h.widget.state.selected_cg_id, cgId);
     assert.equal(h.widget.viewer.settings.width, size.width); assert.equal(h.widget.viewer.settings.height, size.height);
     const cards = gallery.querySelectorAll("[data-cg-id]"); assert.equal(cards.length, 2);
@@ -1805,6 +1807,10 @@ test("resolution changes keep viewport proportions stable while updating the cap
         assert.equal(viewport.style.aspectRatio, undefined);
         assert.deepEqual(clone(h.widget.state.frame), frameDimensions("16:9", mp));
         assert.deepEqual(clone(viewer.settings), { ...frameDimensions("16:9", mp), show_camera_frame: true });
+        await h.widget.captureCGReference(camera);
+        const expectedReference = frameDimensions("16:9", 1600 * 900 / 1e6);
+        assert.equal(viewer.captureOptions.width, expectedReference.width);
+        assert.equal(viewer.captureOptions.height, expectedReference.height);
         assert.equal(JSON.parse(h.data.value).settings.resolution_mp, mp);
         assert.equal(h.widget.viewer, viewer); assert.deepEqual(h.widget.state.camera, camera);
     }

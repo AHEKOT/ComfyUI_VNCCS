@@ -1649,7 +1649,7 @@ class VNCCSControlCenterWidget {
         sync("model", "MODEL", this._getCustomModelInputIndex, isCustom);
         sync("clip", "CLIP", this._getCustomClipInputIndex, isCustom);
         sync("vae", "VAE", this._getCustomVaeInputIndex, isCustom);
-        sync("audio_vae", "VAE", this._getCustomAudioVaeInputIndex, isCustom && this._activeKind() === "MiniMaxH3");
+        sync("audio_vae", "VAE", this._getCustomAudioVaeInputIndex, isCustom && this._activeKind() === "MiniMaxH3" && !this._hasH3Image());
     }
 
     _setSelectedType(nextType) {
@@ -1697,8 +1697,14 @@ class VNCCSControlCenterWidget {
         return MODEL_FAMILIES.some(entry => entry.kind === kind) ? kind : "QI2";
     }
 
+    _hasH3Image() {
+        return this.config?.models?.some(entry => entry.h3_image);
+    }
+
     _familyDefinition(kind = this._activeKind()) {
-        return MODEL_FAMILIES.find(entry => entry.kind === kind) || MODEL_FAMILIES[0];
+        const family = MODEL_FAMILIES.find(entry => entry.kind === kind) || MODEL_FAMILIES[0];
+        return kind === "MiniMaxH3" && this._hasH3Image()
+            ? { ...family, label: "MiniMax H3 Image", steps: 6, sampler: "euler" } : family;
     }
 
     _getSelectedType(){
@@ -1720,6 +1726,7 @@ class VNCCSControlCenterWidget {
         const selected = findVariant(savedName) || (!selectedByType[familyKey] && !isCustom && this._activeKind() === "QI2"
             ? findVariant(selectedByType[type]) : null);
         if (selected) return selected.name;
+        if (this._activeKind() === "MiniMaxH3" && this._hasH3Image() && type === "unet") return variants[0]?.name || "";
         if (selectedByType[familyKey]) return selectedByType[familyKey];
         if (this._activeKind() === "QI2") {
             return type === "unet" ? (variants[0]?.name || DEFAULT_QI2_MODEL) : "";
@@ -1995,6 +2002,9 @@ class VNCCSControlCenterWidget {
         if (this.state.selected_model && !this.state.selected_models) {
             const selectedType = this.state.selected_type;
             this.state.selected_models = selectedType ? { [selectedType]: this.state.selected_model } : {};
+        }
+        if (!this.state.active_kind && /^MiniMax H3 (Ref2VA|Image) /.test(this.state.selected_model)) {
+            this.state.active_kind = "MiniMaxH3";
         }
         if (this.state.active_kind === "QIE2511" ||
             (!this.state.active_kind && String(this.state.selected_model || "").includes("2511"))) {
@@ -2609,7 +2619,7 @@ class VNCCSControlCenterWidget {
 
     _checkH3Compatibility() {
         if (this._removed || !this._h3Runtime) return;
-        if (this._activeKind() !== "MiniMaxH3" || this._h3Runtime?.h3_still_supported === true) {
+        if (this._activeKind() !== "MiniMaxH3" || this._hasH3Image() || this._h3Runtime?.h3_still_supported === true) {
             this._h3UpdateOverlay?.remove();
             this._h3WarningShown = false;
             return;
@@ -3203,6 +3213,7 @@ class VNCCSControlCenterWidget {
             }
             if (!isCurrent() || serverRegistry("VNCCS_CC_REGISTRY")[repoId] !== data) return;
             this.config = data;
+            this._checkH3Compatibility();
             this.statusText.textContent = data.name || "Control Center";
             storage.setItem(cacheKey, JSON.stringify(data));
             this._syncCnetSlots(data);
@@ -3491,7 +3502,8 @@ class VNCCSControlCenterWidget {
         tabs.className = "vnccs-cc-family-tabs";
         tabs.setAttribute("role", "tablist");
         const activeKind = this._activeKind();
-        MODEL_FAMILIES.forEach((family, index) => {
+        MODEL_FAMILIES.forEach(({ kind }, index) => {
+            const family = this._familyDefinition(kind);
             const button = document.createElement("button");
             button.type = "button";
             button.className = "vnccs-cc-family-tab";
@@ -4057,7 +4069,7 @@ class VNCCSControlCenterWidget {
 
         const text = document.createElement("div");
         text.className = "vnccs-cc-model-card-placeholder-text";
-        text.textContent = this._activeKind() === "MiniMaxH3"
+        text.textContent = this._activeKind() === "MiniMaxH3" && !this._hasH3Image()
             ? "Pass-through mode is enabled. Connect MODEL, CLIP, video VAE, and audio VAE to the node inputs."
             : "Pass-through mode is enabled. Connect MODEL, CLIP, and VAE to the node inputs.";
         card.appendChild(text);

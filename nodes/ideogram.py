@@ -153,21 +153,12 @@ def generate(model, clip, vae, prompt, width, height, seed, steps=12, sampler_na
         positive = _call_comfy_node("CLIPTextEncode", clip=clip, text=prompt)[0]
         references = {f"image{i}": image for i, image in enumerate(_references(images))}
         if references:
-            source = references["image0"]
-            if source.shape[1:3] != (height, width):
-                source = _call_comfy_node(
-                    "ImageScale", image=source, width=width, height=height,
-                    upscale_method="lanczos", crop="disabled",
-                )[0]
-                references["image0"] = source
-            # The first reference determines the sampling canvas. Keep VNCCS's
-            # selected pixel count when scaling additional references.
-            positive, _, latent = _call_comfy_node(
+            # ReferenceMultiLatent's own latent follows image0, not the requested output.
+            positive, _, _ = _call_comfy_node(
                 "ReferenceMultiLatent", positive=positive, vae=vae, images=references,
-                resolution={"resolution": "resize", "megapixels": width * height / (1024 ** 2)},
+                resolution={"resolution": "keep resolution"},
             )
-        else:
-            latent = _call_comfy_node("EmptyFlux2LatentImage", width=width, height=height, batch_size=1)[0]
+        latent = _call_comfy_node("EmptyFlux2LatentImage", width=width, height=height, batch_size=1)[0]
         schedule = dict(mu=1.25, std=2.25, alpha=0.25)
         sigmas = _call_comfy_node(
             "Ideogram4Scheduler", steps=steps, width=width, height=height, **schedule,
@@ -188,6 +179,12 @@ def generate(model, clip, vae, prompt, width, height, seed, steps=12, sampler_na
         log_event("decoded", component="Ideogram", format="RGBA", width=decoded.shape[2], height=decoded.shape[1])
         if references and snapback:
             # Snapback uses LAB color matching, which accepts exactly three channels.
+            source = references["image0"]
+            if source.shape[1:3] != decoded.shape[1:3]:
+                source = _call_comfy_node(
+                    "ImageScale", image=source, width=decoded.shape[2], height=decoded.shape[1],
+                    upscale_method="lanczos", crop="disabled",
+                )[0]
             rgb = _call_comfy_node(
                 "Ideogram46Snapback", image=decoded[..., :3], reference=source[..., :3],
                 change_threshold=15.0, blur=8.0, feather=60.0, shade_match=True,

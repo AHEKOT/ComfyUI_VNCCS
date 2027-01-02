@@ -223,6 +223,14 @@ class TestCloneReferencePreparation:
 # ── Clothes Core LoRA resolution ──────────────────────────────────────────────
 
 class TestClothesCoreLoraResolution:
+    @pytest.mark.parametrize("entries", [[], [{
+        "name": "VNCCS Clothes Core MiniMaxH3", "kind": "MiniMaxH3",
+        "local_path": "models/loras/MiniMax/ClothesCore.safetensors",
+    }]])
+    def test_h3_image_skips_legacy_clothes_lora(self, entries):
+        pipe = types.SimpleNamespace(model_entry={"kind": "MiniMaxH3", "h3_image": True}, lora_entries=entries)
+        assert _resolve_pipe_clothes_core_lora(pipe) == ""
+
     def test_qi2_does_not_reuse_legacy_clothes_lora(self):
         pipe = types.SimpleNamespace(
             model_entry={"kind": "QI2"},
@@ -384,7 +392,9 @@ def test_preview_resolution_reaches_model_encoder(tmp_path, monkeypatch, caplog,
         width, height = encoder["width"], encoder["height"]
         scale = (expected * 1024 / (64 * 96)) ** 0.5
         assert (width, height) == (round(64 * scale) // 32 * 32, round(96 * scale) // 32 * 32)
-        assert encoder["ref_images"]["ref_image_1"].shape[1:3] == (height, width)
+        assert encoder["ref_images"]["ref_image_1"].shape[1:3] == (96, 64)
+        assert encoder["ref_image_size"] == "max"
+        assert "ImageScale" not in calls
         assert width % 32 == height % 32 == 0
         assert width * height == pytest.approx(expected * 1024, rel=0.04)
         assert width / height == pytest.approx(64 / 96, rel=0.04)

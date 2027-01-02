@@ -45,15 +45,16 @@ def test_standalone_loading_uses_ideogram_clip_and_rgba_vae(monkeypatch, caplog)
     assert "Applied LoRA: alpha.safetensors  |  Model weight: 1.0  |  CLIP weight: 0.0" in caplog.text
 
 
-@pytest.mark.parametrize("editing", [False, True])
-def test_prompt_writer_is_isolated_and_snapback_preserves_decoded_alpha(monkeypatch, editing, caplog):
+@pytest.mark.parametrize("editing,ref_size", [(False, (64, 96)), (True, (64, 96)), (True, (128, 192))])
+def test_prompt_writer_is_isolated_and_snapback_preserves_decoded_alpha(monkeypatch, editing, ref_size, caplog):
     torch = pytest.importorskip("torch")
     from nodes import character_generator
 
-    source = torch.zeros(1, 64, 96, 4)
+    source = torch.zeros(1, *ref_size, 4)
     donor = torch.ones(1, 32, 64, 3)
     references = (source, donor) if editing else ()
-    decoded = torch.full_like(source, 0.25)
+    decoded = torch.full((1, 64, 96, 4), 0.25)
+    resized = torch.zeros_like(decoded)
     writer_path = "demo/writer.safetensors"
     monkeypatch.setattr(ideogram.cc, "_get_cc_config", lambda repo: {"lora": [{
         "kind": "Ideogram4.6", "name": ideogram.MAGIC_LORA_NAME, "local_path": f"models/loras/{writer_path}",
@@ -82,16 +83,21 @@ def test_prompt_writer_is_isolated_and_snapback_preserves_decoded_alpha(monkeypa
         if name == "ReferenceMultiLatent":
             assert editing and kwargs["images"]["image0"] is source and kwargs["images"]["image1"] is donor
             assert kwargs["vae"] == "rgba"
+            assert kwargs["resolution"] == {"resolution": "keep resolution"}
             return "conditioned", None, "edit"
         if name == "EmptyFlux2LatentImage":
-            assert not editing
+            assert kwargs == {"width": 96, "height": 64, "batch_size": 1}
             return ("empty",)
         if name == "BasicGuider":
             assert kwargs["conditioning"] == ("conditioned" if editing else "text")
         if name == "SamplerCustomAdvanced":
-            assert kwargs["latent_image"] == ("edit" if editing else "empty")
+            assert kwargs["latent_image"] == "empty"
         if name == "VAEDecode":
             return (decoded,)
+        if name == "ImageScale":
+            assert kwargs["image"] is source
+            assert (kwargs["width"], kwargs["height"]) == (96, 64)
+            return (resized,)
         if name == "Ideogram46Snapback":
             assert editing and kwargs["image"].shape == kwargs["reference"].shape == (1, 64, 96, 3)
             return (kwargs["reference"],)
@@ -117,4 +123,4 @@ def test_prompt_writer_is_isolated_and_snapback_preserves_decoded_alpha(monkeypa
     assert "Seed: 7" in caplog.text and "Format: RGBA" in caplog.text
     assert not any(token in caplog.text for token in ("operation=", "event=", "positive_chars="))
     assert torch.equal(output[..., 3], decoded[..., 3])
-    assert torch.equal(output[..., :3], (source if editing else decoded)[..., :3])
+    assert torch.equal(output[..., :3], (resized if editing else decoded)[..., :3])

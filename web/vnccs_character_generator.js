@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { fitPreviewGrid } from "./preview_grid_layout.mjs?v=pose-manager-11";
 import { createSakuraInteractions, mountSakuraDialogMotion } from "./sakura_interactions.mjs";
 import { vnccsApi as api, mediaURL, checkedJSON, storage, workflowScope, cacheIdentity, watchConnection } from "./vnccs_transport.js";
-import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, showModelDownloadDialog, registerCleanup, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, resolutionScaleMegapixels, finiteResolutionScaleValue, resolutionScaleText, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_MAX_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
+import { SAKURA_THEME_CSS, SAKURA_INTERACTION_CSS, showModal as showCommonModal, showModelDownloadDialog, registerCleanup, syncDOMWidgetWidth, syncDOMWidgetWidthSoon, enableMiddleMouseCanvasPan, attachHelpTooltips, installQueuePreparation, setHelpText, STANDARD_SCALE, H3_IMAGE_SCALE, RESOLUTION_SCALE_MIN_MP, RESOLUTION_SCALE_STEP_MP } from "./vnccs_common.js";
 
 const CHARACTER_MANNEQUIN_URL = new URL("./assets/VNCCS_Character_Mannequin.png", import.meta.url).href;
 const CHARACTER_MANNEQUIN_MALE_URL = new URL("./assets/VNCCS_Character_Mannequin_Male.png", import.meta.url).href;
@@ -155,7 +155,6 @@ const DEFAULT_DATA = {
     },
     bg_remove: {
         preset: "balanced",
-        use_sam3_details_recovery: false,
         use_preset_values: true,
         tolerance: 0.15,
         softness: 0.12,
@@ -168,16 +167,6 @@ const DEFAULT_DATA = {
         matte_method: "screen_matte",
         screen_mode: "from_background",
         output_mode: "straight_rgba",
-        sam3_model: "",
-        sam3_segmentor: "image",
-        sam3_device: "auto",
-        sam3_precision: "bf16",
-        sam3_prompt: "face, clothes, accessories, hat, boots, eyes",
-        sam3_threshold: 0.40,
-        sam3_add_background: "none",
-        sam3_detection_limit: -1,
-        sam3_erode_radius: 4,
-        sam3_min_foreground_overlap: 0.55,
     },
     ui: {
         selected_preview: "pose_generation",
@@ -1263,6 +1252,9 @@ function readData(node) {
             if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${section} settings must be an object.`);
         }
         const data = deepMerge(DEFAULT_DATA, parsed);
+        for (const key of Object.keys(data.bg_remove)) {
+            if (key === "use_sam3_details_recovery" || key.startsWith("sam3_")) delete data.bg_remove[key];
+        }
         if (
             parsed?.emotion_generation
             && parsed.emotion_generation.use_sam === undefined
@@ -1276,6 +1268,8 @@ function readData(node) {
         if (!SEEDVR_COLOR_CORRECTION_MODES.includes(data.upscaler?.color_correction)) {
             data.upscaler.color_correction = "lab";
         }
+        const { finiteResolutionScaleValue, resolutionScaleMegapixels } =
+            data.ui?.resolution_h3_image ? H3_IMAGE_SCALE : STANDARD_SCALE;
         for (const section of ["common", "pose_generation", "remove_clothes"]) {
             data[section].target_size = finiteResolutionScaleValue(resolutionScaleMegapixels(data[section].target_size));
         }
@@ -1795,7 +1789,6 @@ class CharacterGeneratorWidget {
         const isQI2 = this.data.ui?.resolution_model_kind === "qi2";
         const isIdeogram = this.data.ui?.resolution_model_kind === "ideogram4.6";
         const useCrop = isQI2 || isIdeogram;
-        const isNativeBgRemove = this.isNativeBgRemove();
         const number = (section, key, label, min, max, step = 1, extra = {}) => ({
             section, key, label, type: "number", min, max, step, ...extra,
         });
@@ -1892,7 +1885,7 @@ class CharacterGeneratorWidget {
                         text("remove_clothes", "image3_name", "image3_name"),
                         textarea("remove_clothes", "instruction", "instruction"),
                     ],
-                    note: "target_size is shared with the clone pose-generation encoder.",
+                    note: "Resolution scale sets the output size for both clone stages.",
                 });
                 groups.push({
                     title: "KSampler · Remove Clothes",
@@ -2043,32 +2036,9 @@ class CharacterGeneratorWidget {
                 select("bg_remove", "screen_mode", "screen_mode", ["from_background", "auto", "green", "blue", "red"],
                     { help: "Screen matte detects the background color automatically. This choice applies to the other matte methods." }),
                 select("bg_remove", "output_mode", "output_mode", ["straight_rgba", "premultiplied_rgba"]),
-                ...(!isNativeBgRemove ? [check("bg_remove", "use_sam3_details_recovery", "Use SAM3 recovery mask")] : []),
             ],
             note: "When preset values are enabled, the individual chroma parameters are retained but the preset controls processing.",
         });
-        if (!isNativeBgRemove) {
-            groups.push({
-                title: "Easy SAM3 · Model Loader",
-                fields: [
-                    text("bg_remove", "sam3_model", "model (blank = managed VNCCS model)", { wide: true }),
-                    select("bg_remove", "sam3_segmentor", "segmentor", ["image"], { nodeName: "LoadSam3Model", inputName: "segmentor" }),
-                    select("bg_remove", "sam3_device", "device", ["auto", "cuda", "cpu", "mps"], { nodeName: "LoadSam3Model", inputName: "device" }),
-                    select("bg_remove", "sam3_precision", "precision", ["bf16", "fp16", "fp32"], { nodeName: "LoadSam3Model", inputName: "precision" }),
-                ],
-            });
-            groups.push({
-                title: "Easy SAM3 · Image Segmentation / Recovery",
-                fields: [
-                    textarea("bg_remove", "sam3_prompt", "prompt"),
-                    number("bg_remove", "sam3_threshold", "threshold", 0, 1, 0.01),
-                    select("bg_remove", "sam3_add_background", "add_background", ["none", "black", "white", "green", "blue"], { nodeName: "Sam3ImageSegmentation", inputName: "add_background" }),
-                    number("bg_remove", "sam3_detection_limit", "detection_limit", -1, 10000, 1),
-                    number("bg_remove", "sam3_erode_radius", "recovery erode radius", 0, 256, 1),
-                    number("bg_remove", "sam3_min_foreground_overlap", "minimum foreground overlap", 0, 1, 0.01),
-                ],
-            });
-        }
         if (this.isAdditionalPoses) {
             return groups.map(group => ({ ...group, fields: group.fields.filter(field =>
                 !(field.section === "pose_generation" && field.key === "background_color")
@@ -2103,6 +2073,8 @@ class CharacterGeneratorWidget {
             };
             wrap.append(input, caption);
         } else if (field.type === "resolution_scale") {
+            const { maxMP, resolutionScaleMegapixels, finiteResolutionScaleValue, resolutionScaleText } =
+                this.resolutionScaleForSection(field.section);
             wrap.classList.add("is-wide");
             const value = document.createElement("span");
             value.className = "vnccs-pipe-settings-field-label";
@@ -2110,7 +2082,7 @@ class CharacterGeneratorWidget {
             input = document.createElement("input");
             input.type = "range";
             input.min = String(RESOLUTION_SCALE_MIN_MP);
-            input.max = String(RESOLUTION_SCALE_MAX_MP);
+            input.max = String(maxMP);
             input.step = String(RESOLUTION_SCALE_STEP_MP);
             input.value = resolutionScaleMegapixels(current).toFixed(1);
             input.oninput = () => {
@@ -2250,6 +2222,9 @@ class CharacterGeneratorWidget {
                     draft[field.section] = draft[field.section] || {};
                     draft[field.section][field.key] = sectionDefaults[field.key];
                 }
+            }
+            if (!this.isEmotions && this.data.ui?.resolution_h3_image) {
+                draft[this.isClone ? "common" : "pose_generation"].target_size = H3_IMAGE_SCALE.defaultSize;
             }
             if (this.data.ui?.resolution_model_kind === "ideogram4.6") {
                 if (!this.isEmotions) {
@@ -2512,6 +2487,10 @@ class CharacterGeneratorWidget {
         return null;
     }
 
+    resolutionScaleForSection(section) {
+        return section !== "emotion_generation" && this.data.ui?.resolution_h3_image ? H3_IMAGE_SCALE : STANDARD_SCALE;
+    }
+
     rememberModelResolution(edited = false) {
         if (this.isEmotions || !this.data.ui?.resolution_model_key) return;
         const section = this.isClone ? "common" : "pose_generation";
@@ -2532,6 +2511,7 @@ class CharacterGeneratorWidget {
         const source = this.controlCenterWidgetNode();
         let kind = "";
         let modelKey = "";
+        let h3Image = false;
         if (source) {
             if (sourceId != null && String(source.id) !== String(sourceId)) return false;
             const stateWidget = source.widgets?.find(widget => widget.name === "node_state");
@@ -2540,7 +2520,12 @@ class CharacterGeneratorWidget {
             kind = String(state.active_kind || "QI2").trim().toLowerCase();
             const family = state.active_kind || "QI2";
             const type = state.selected_types_by_kind?.[family] || (kind === "qi2" && state.selected_type) || "unet";
-            const model = state.selected_models?.[`${family}:${type}`] || state.selected_model || "";
+            let model = state.selected_models?.[`${family}:${type}`] || state.selected_model || "";
+            if (kind === "minimaxh3") {
+                const imageModel = source._cc_widget?.config?.models?.find(entry => entry.h3_image);
+                h3Image = Boolean(imageModel || model.startsWith("MiniMax H3 Image"));
+                if (imageModel) model = imageModel.name;
+            }
             modelKey = JSON.stringify([kind, type, model]);
         } else if (this.isEmotions && sourceId == null) {
             kind = this.connectedEmotionStudioMode();
@@ -2560,20 +2545,26 @@ class CharacterGeneratorWidget {
             this.qi2EmotionDefaultsPending = false;
             changed = true;
         }
-        if (!this.isEmotions && this.data.ui?.resolution_model_key !== modelKey) {
+        if (!this.isEmotions && (this.data.ui?.resolution_model_key !== modelKey
+                || Boolean(this.data.ui?.resolution_h3_image) !== h3Image)) {
             const section = this.isClone ? "common" : "pose_generation";
             const settings = this.data[section];
             const previousKey = this.data.ui?.resolution_model_key;
             this.rememberModelResolution();
             const saved = this.data.ui?.resolution_by_model?.[modelKey];
             const savedSize = saved?.target_size ?? saved;
-            if (Number.isFinite(savedSize)) {
+            const imageDefault = h3Image && savedSize === 1536 && !saved?.updated_at;
+            if (Number.isFinite(savedSize) && !imageDefault) {
+                const { finiteResolutionScaleValue, resolutionScaleMegapixels } = h3Image ? H3_IMAGE_SCALE : STANDARD_SCALE;
                 settings.target_size = finiteResolutionScaleValue(resolutionScaleMegapixels(savedSize));
-            } else if (previousKey || (previousKind && previousKind !== kind) || (!previousKind && Number(settings.target_size) === 1024)) {
+            } else if (h3Image || previousKey || (previousKind && previousKind !== kind) || (!previousKind && Number(settings.target_size) === 1024)) {
                 // Use family defaults only for a model without a saved choice.
-                settings.target_size = kind === "ideogram4.6" ? 3072 : kind === "minimaxh3" ? 1536 : 1024;
+                settings.target_size = h3Image ? H3_IMAGE_SCALE.defaultSize
+                    : kind === "ideogram4.6" ? 3072 : kind === "minimaxh3" ? 1536 : 1024;
             }
             this.data.ui = { ...this.data.ui, resolution_model_key: modelKey };
+            if (h3Image) this.data.ui.resolution_h3_image = true;
+            else delete this.data.ui.resolution_h3_image;
             if (this.isClone) {
                 this.data.pose_generation.target_size = settings.target_size;
                 this.data.remove_clothes.target_size = settings.target_size;
@@ -3114,10 +3105,6 @@ class CharacterGeneratorWidget {
             "UltralyticsDetectorProvider",
             "SAMLoader",
             "FaceDetailer",
-            "LoadSam3Model",
-            "easy sam3ModelLoader",
-            "Sam3ImageSegmentation",
-            "easy sam3ImageSegmentation",
         ];
         let allNodeDefs = null;
         await Promise.all(names.map(async name => {
@@ -3260,7 +3247,7 @@ class CharacterGeneratorWidget {
         const wrap = document.createElement("label");
         wrap.className = "vnccs-pipe-field";
         const help = {
-            target_size: "Sets the generated image area from 1.0 to 4.0 megapixels while preserving aspect ratio.",
+            target_size: "Sets the generated image area in megapixels while preserving aspect ratio.",
             prompt: "Prompt text used for the remove-clothes/preparation stage.",
             model: "SeedVR diffusion model used for the upscaler stage.",
             resolution: "Target size of the shortest output edge in pixels.",
@@ -3268,7 +3255,6 @@ class CharacterGeneratorWidget {
             color_correction: "SeedVR color correction mode. Try adain, wavelet, or none if lab causes color shifts on your GPU.",
             attention_mode: "Attention backend for SeedVR. Auto-detected from installed ComfyUI packages until changed manually.",
             preset: "Strength preset for chroma/background removal.",
-            use_sam3_details_recovery: "Uses Easy SAM3 to restore character details after background removal.",
             use_sam: "Passes SAM and the optional segmentation detector into FaceDetailer."
         }[key];
         setHelpText(wrap, help);
@@ -3355,9 +3341,11 @@ class CharacterGeneratorWidget {
     }
 
     resolutionScaleSlider(section, key = "target_size") {
+        const { maxMP, resolutionScaleMegapixels, finiteResolutionScaleValue, resolutionScaleText } =
+            this.resolutionScaleForSection(section);
         const wrap = document.createElement("label");
         wrap.className = "vnccs-pipe-slider-field";
-        setHelpText(wrap, "Sets the generated image area from 1.0 to 4.0 megapixels while preserving aspect ratio.");
+        setHelpText(wrap, `Sets the generated image area from 1.0 to ${maxMP.toFixed(1)} megapixels while preserving aspect ratio.`);
         const head = document.createElement("div");
         head.className = "vnccs-pipe-slider-head";
         const caption = document.createElement("div");
@@ -3372,16 +3360,18 @@ class CharacterGeneratorWidget {
         slider.className = "vnccs-pipe-slider";
         slider.type = "range";
         slider.min = String(RESOLUTION_SCALE_MIN_MP);
-        slider.max = String(RESOLUTION_SCALE_MAX_MP);
+        slider.max = String(maxMP);
         slider.step = String(RESOLUTION_SCALE_STEP_MP);
         slider.value = resolutionScaleMegapixels(this.data[section][key]).toFixed(1);
-        slider.style.setProperty("--fill", `${((Number(slider.value) - 1) / 3) * 100}%`);
+        const updateFill = () => slider.style.setProperty("--fill",
+            `${(Number(slider.value) - RESOLUTION_SCALE_MIN_MP) / (maxMP - RESOLUTION_SCALE_MIN_MP) * 100}%`);
+        updateFill();
         slider.setAttribute("aria-label", "Resolution scale in megapixels");
         this.protectNativeControl(slider);
         slider.oninput = () => {
             const targetSize = finiteResolutionScaleValue(slider.value);
             value.textContent = resolutionScaleText(targetSize);
-            slider.style.setProperty("--fill", `${((Number(slider.value) - 1) / 3) * 100}%`);
+            updateFill();
             this.set(section, key, targetSize);
         };
         wrap.append(head, slider);
@@ -3528,13 +3518,9 @@ class CharacterGeneratorWidget {
     }
 
     bgRemoveFields() {
-        const fields = [
+        return [
             this.field("bg_remove", "preset", "mode", "select", this.bgRemoveModes()),
         ];
-        if (!this.isNativeBgRemove()) {
-            fields.push(this.field("bg_remove", "use_sam3_details_recovery", "Use SAM3 Details Recovery", "checkbox"));
-        }
-        return fields;
     }
 
     connectedEmotionStudioMode() {
@@ -4491,12 +4477,13 @@ class CharacterGeneratorWidget {
                 const l = document.createElement("div");
                 l.className = "vnccs-pipe-stage-lora";
                 const kind = this.data.ui?.resolution_model_kind;
-                const poseLora = kind === "ideogram4.6" ? "VNCCS Pose Studio Ideogram 4.6"
+                const poseLora = this.data.ui?.resolution_h3_image ? "VNCCS Lucid Dreams H3"
+                    : kind === "ideogram4.6" ? "VNCCS Pose Studio Ideogram 4.6"
                     : kind === "klein9b" ? "VNCCS Pose Studio Klein9b" : "VNCCS Pose Studio QI2";
                 l.textContent = `LoRA: ${poseLora}`;
                 stage.appendChild(l);
             }
-            if (key === "remove_clothes" && this.data.ui?.resolution_model_kind !== "ideogram4.6") {
+            if (key === "remove_clothes" && !this.data.ui?.resolution_h3_image && this.data.ui?.resolution_model_kind !== "ideogram4.6") {
                 const l = document.createElement("div");
                 l.className = "vnccs-pipe-stage-lora";
                 l.textContent = `LoRA: ${CLOTHES_CORE_LORA_LABEL}`;

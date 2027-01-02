@@ -174,8 +174,6 @@ In **VNCCS Character Generator**, you do not really need to worry about the sett
 
 In **BG Remove**, you can choose a chroma key preset. **Balanced** is a very good preset, but if it is not enough for you, or if it is too much and starts damaging the character, choose a lighter one.
 
-**SAM3 Details Recovery** makes background removal slower, but it lets you worry less about eye color and clothing elements that are the same color as the background. We will talk about clothes a little later.
-
 Ready? Then press **Run**! Now just wait, and the magic will do everything for you!
 ![Header](images/v3/ReadMe5.png)
 

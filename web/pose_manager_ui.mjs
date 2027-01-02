@@ -1,8 +1,8 @@
-import { injectStyles, SAKURA_THEME_CSS } from "./vnccs_common.js";
-import { mountLivePreviews } from "./pose_manager_previews.mjs?v=pose-manager-17";
-import { openSetLibrary } from "./pose_set_library.mjs?v=pose-manager-17";
-import { fitPreviewGrid } from "./preview_grid_layout.mjs?v=pose-manager-17";
-import { mountPoseLibrary, POSE_LIBRARY_CSS } from "./pose_manager_library.mjs?v=pose-manager-17";
+import { injectStyles, SAKURA_THEME_CSS, showModal } from "./vnccs_common.js";
+import { mountLivePreviews } from "./pose_manager_previews.mjs?v=pose-manager-18";
+import { openSetLibrary } from "./pose_set_library.mjs?v=pose-manager-18";
+import { fitPreviewGrid } from "./preview_grid_layout.mjs?v=pose-manager-18";
+import { mountPoseLibrary, POSE_LIBRARY_CSS } from "./pose_manager_library.mjs?v=pose-manager-18";
 
 const CSS = `
 .vnccs-pm-shell,.vnccs-set-library { ${SAKURA_THEME_CSS} }
@@ -14,6 +14,11 @@ const CSS = `
 .vnccs-pm-shell .vnccs-pm-library svg { width:24px; height:24px; flex-shrink:0; }
 .vnccs-pm-shell .vnccs-ps-manager-sidebar .vnccs-ps-section-title { font-size:11px; }
 .vnccs-pm-shell .vnccs-ps-manager-sidebar .vnccs-ps-section-header { background:var(--bg-elevated); }
+.vnccs-pm-links { display:grid; gap:6px; flex-shrink:0; margin-top:auto; padding-top:6px; }
+.vnccs-pm-links a { display:flex; align-items:center; justify-content:center; gap:8px; min-height:34px; padding:0 6px; border:1px solid var(--accent-border); border-radius:9px; background:var(--bg-elevated); color:var(--text-primary); text-decoration:none; text-align:center; font-size:12px; font-weight:600; }
+.vnccs-pm-links a:is(:hover,:focus-visible) { background:var(--bg-hover); border-color:var(--accent); color:var(--accent-hover); }
+.vnccs-pm-links svg { width:16px; height:16px; flex-shrink:0; fill:var(--accent); }
+.vnccs-pm-links a:first-child svg { fill:#ffd479; }
 .vnccs-pm-reset-value { display:flex; align-items:center; gap:6px; }
 .vnccs-pm-shell .vnccs-ps-manager-actions .vnccs-ps-btn { background:var(--bg-secondary); color:var(--text-primary); border:1px solid var(--accent-border); box-shadow:none; }
 .vnccs-pm-shell .vnccs-ps-manager-auto-analysis { margin:6px; white-space:normal; }
@@ -79,6 +84,33 @@ const CSS = `
 ${POSE_LIBRARY_CSS}
 `;
 
+function mountProjectLinks(widget) {
+    const links = document.createElement("div");
+    links.className = "vnccs-pm-links";
+    links.innerHTML = `
+        <a href="https://github.com/AHEKOT/ComfyUI_VNCCS" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 3 6.5 7 .9-5.2 5 .9 7-5.7-3.5-5.7 3.5.9-7-5.2-5 7-.9Z"/></svg>
+            Give VNCCS a star!
+        </a>
+        <a href="https://buymeacoffee.com/miuproject" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21 3.6 12.6A5.7 5.7 0 0 1 12 4.9a5.7 5.7 0 0 1 8.4 7.7Z"/></svg>
+            Support VNCCS
+        </a>`;
+    const star = links.querySelector("a");
+    star.onclick = event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        showModal(widget.container, "Give VNCCS a star!", () =>
+            document.createTextNode("On GitHub, click ★ Star in the top right of the repository page."), [
+            { text: "Cancel" },
+            { text: "Open GitHub", class: "primary", action: () => {
+                window.open(star.href, "_blank", "noopener,noreferrer");
+            } },
+        ]);
+    };
+    widget.managerSidebar.append(links);
+}
+
 export function mountManager(widget) {
     const section = widget?.managerSidebar?.querySelector?.(".vnccs-ps-section-content");
     const title = widget?.managerPanel?.querySelector?.(".vnccs-ps-manager-title");
@@ -97,6 +129,7 @@ export function mountManager(widget) {
     injectStyles(CSS, "vnccs-pose-manager-style");
     widget.container.classList.add("vnccs-pm-shell");
     section.append(checkbox);
+    mountProjectLinks(widget);
     for (const [key, control] of Object.entries(widget.managerControls)) {
         const nativeReset = widget.sliders?.[key]?.slider?.closest(".vnccs-ps-field")?.querySelector(".vnccs-ps-reset-btn");
         const value = control.value || control.input?._vnccsNumberInput;
